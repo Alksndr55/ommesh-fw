@@ -154,7 +154,25 @@ int test_main(void) {
     CHECK_EQ(out[0], MC_ADV_TYPE_CHAT | MC_ADV_LATLON_MASK | MC_ADV_NAME_MASK, "adv_flags");
 
     init_test_node(MC_ADV_TYPE_REPEATER);
+    const u8 *app = g_pkt + PKT_OFF_PAYLOAD + 100u;
+    wr_le32(g_node + NODE_OFF_LON, 42u);
+    g_node[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_NONE;
     CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1, "adv_build");
+    CHECK_EQ(app[0], MC_ADV_TYPE_REPEATER | MC_ADV_NAME_MASK, "adv_none_flags");
+    CHECK_EQ(rd_le16(g_pkt + PKT_OFF_PAYLOAD_LEN), 101u + strlen("AsmTestNode"), "adv_none_len");
+    CHECK_MEM(app + 1, "AsmTestNode", strlen("AsmTestNode"), "adv_none_name");
+
+    const u8 policies[] = { ADVERT_LOC_SHARE, ADVERT_LOC_PREFS };
+    for (u32 i = 0u; i < sizeof(policies); i++) {
+        g_node[NODE_OFF_ADVERT_LOC_POLICY] = policies[i];
+        CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1, "adv_location_build");
+        CHECK(app[0] & MC_ADV_LATLON_MASK, "adv_location_flag");
+        CHECK_EQ(rd_le32(app + 1), 0u, "adv_location_lat");
+        CHECK_EQ(rd_le32(app + 5), 42u, "adv_location_lon");
+    }
+    wr_le32(g_node + NODE_OFF_LON, 0u);
+    CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1, "adv_empty_location_build");
+    CHECK_EQ(app[0] & MC_ADV_LATLON_MASK, 0u, "adv_empty_location_flag");
     CHECK_EQ(mc_advert_verify_packet(g_pkt), 1, "adv_verify_ok");
     g_pkt[PKT_OFF_PAYLOAD + 40] ^= 0x01;
     CHECK_EQ(mc_advert_verify_packet(g_pkt), 0, "adv_verify_tamper_reject");
