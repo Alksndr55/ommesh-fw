@@ -1,4 +1,4 @@
-/* ============================================================================
+﻿/* ============================================================================
  * Comprehensive Console API (CLI) Test Suite (ARM, RV32, Xtensa)
  *
  * Covers EVERY console command across:
@@ -2094,6 +2094,7 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
+    u32  (*radio_lbt_busy)(void);
 } TestTxOps;
 
 typedef struct {
@@ -2293,7 +2294,7 @@ static void test_sec19_issues_regression(void) {
 #endif
 
     /* --- Issues #7, #8, #10, #12: txdelay/direct.txdelay, CAD toggle, CAD retry, fwd_count, log --- */
-    TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb };
+    TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb, 0 };
     mc_txq_init(t_txq);
     memset(t_duty, 0, sizeof(t_duty));
     mc_stats_reset(t_node_r);
@@ -2582,7 +2583,7 @@ static void test_sec20_issues_14_24(void) {
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 100u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t20_duty_force_wait = 0u;
-    TestTxOps ops20 = { t20_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, t19_log_cb };
+    TestTxOps ops20 = { t20_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, t19_log_cb, NULL };
     memset(pkt, 0, sizeof(pkt));
     pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
@@ -2871,7 +2872,7 @@ static void test_sec21_issues_25_30(void) {
     }
     comp_cmd("set cad on");
     comp_cmd("set af 1");
-    TestTxOps ops21 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
+    TestTxOps ops21 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL, NULL };
     g_t20_duty_force_wait = 0u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 2u;
@@ -3401,7 +3402,7 @@ static void test_sec23_issues_33_35(void) {
     mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
     mc_comp_txq_bind_duty(g_comp_txq, t_duty);
 
-    TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
+    TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL, NULL };
     g_t20_duty_force_wait = 0u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 0u;
@@ -3572,7 +3573,7 @@ static void test_sec24_led_off_tx(void) {
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
     pkt[PKT_OFF_PAYLOAD] = 0x55u;
 
-    TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, t24_led_cb, NULL };
+    TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, t24_led_cb, NULL, NULL };
     g_t19_tx_rc = 0u;
 
     /* 1. Repeater TX queue: led on -> led_set(1) called; set led off -> led_set(1) NOT called */
@@ -4230,6 +4231,50 @@ static void test_sec30_gps_guard(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 31. Software LBT: defer TX while receiving / channel above int.thresh
+ * ============================================================================ */
+static u32 g_t31_lbt_busy;
+static u32 t31_lbt_cb(void) { return g_t31_lbt_busy; }
+
+static void test_sec31_software_lbt(void) {
+    sec_begin("31. Software LBT (isReceiving + int.thresh)");
+
+    static TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, NULL, NULL, t31_lbt_cb };
+    static ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 10u);
+    pkt[PKT_OFF_PAYLOAD] = 0x42u;
+
+    u32 wait = 0u;
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    g_t31_lbt_busy = 1u;
+    u32 st = mc_comp_tx_exec(t_node_c, pkt, 1000u, NULL, 0u, (const void *)&ops, &wait);
+    expect_cond("lbt: busy (receiving/hot) defers companion TX",
+                st == 1u && wait > 0u && g_t19_tx_calls == 0u, "comp_defer");
+
+    g_t31_lbt_busy = 0u;
+    wait = 0u;
+    st = mc_comp_tx_exec(t_node_c, pkt, 1400u, NULL, 0u, (const void *)&ops, &wait);
+    expect_cond("lbt: clear channel admits companion TX",
+                st == 0u && wait == 0u && g_t19_tx_calls == 1u, "comp_tx");
+
+    /* Repeater relay queue: busy LBT keeps the item queued and retries. */
+    mc_txq_init(t_txq);
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 1000u);
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u; g_t31_lbt_busy = 1u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0u, NULL);
+    for (u32 tm = 1000u; tm <= 3000u; tm += 100u) (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, (const void *)&ops);
+    expect_cond("lbt: busy keeps relay packet queued (no TX)",
+                g_t19_tx_calls == 0u && g_rptr_txq_len != 0u, "relay_defer");
+    g_t31_lbt_busy = 0u;
+    for (u32 tm = 3000u; tm <= 5000u; tm += 100u) (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, (const void *)&ops);
+    expect_cond("lbt: relay TX proceeds once the channel is clear",
+                g_t19_tx_calls == 1u, "relay_tx");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -4264,6 +4309,7 @@ void test_main(void) {
     test_sec28_cli_prefs();
     test_sec29_rtc_millis();
     test_sec30_gps_guard();
+    test_sec31_software_lbt();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);
@@ -4275,3 +4321,4 @@ void test_main(void) {
 
     sys_exit(g_total_fail == 0u ? 0 : 1);
 }
+

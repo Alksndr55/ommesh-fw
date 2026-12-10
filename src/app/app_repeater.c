@@ -463,6 +463,12 @@ static u32 rep_tx_cad_cb(void) {
     return rep_radio_cad();
 }
 
+/* Software LBT (upstream MeshCore parity). */
+static u32 rep_tx_lbt_cb(void) {
+    mc_cli_prefs_ensure_init();
+    return mc_radio_lbt_busy(g_cli_prefs.int_thresh);
+}
+
 static u32 rep_tx_send_cb(const u8 *buf, u32 len) {
     return rep_radio_tx(buf, len);
 }
@@ -486,6 +492,7 @@ static const McTxOps g_rep_tx_ops = {
     rep_tx_rx_cb,
     rep_tx_led_cb,
     rep_tx_log_cb,
+    rep_tx_lbt_cb,
 };
 
 static void rep_send_v14(const u8 *frame, u32 body_len) {
@@ -543,6 +550,15 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
                 return;
             }
         }
+    }
+
+    /* Software LBT: while a frame is arriving, don't start TX/CAD (avoids
+     * aborting the in-flight reception); defer via the relay queue instead. */
+    if (mc_radio_lbt_busy(g_cli_prefs.int_thresh) != 0u) {
+        u8 qf = (u8)(MC_TXQ_FLAG_CHECK_CAD | (check_duty ? MC_TXQ_FLAG_CHECK_DUTY : 0u));
+        mc_rptr_log_tx_skip(rep_tx_log_cb, "lbt_busy", 40u);
+        mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, 40u, qf, rep_tx_log_cb);
+        return;
     }
 
     if (do_cad) {

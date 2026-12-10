@@ -3064,12 +3064,13 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
+    u32  (*radio_lbt_busy)(void);
 } T19TxOps;
 
 static u8 t19_rptr_txq[2600] __attribute__((aligned(4)));
 
 static void test_19_upstream_dm_ack_parity(void) {
-    static const T19TxOps ops = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL };
+    static const T19TxOps ops = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL, NULL };
 
     init_node(t_node_a, SEED_A, "Alice19", MC_ADV_TYPE_CHAT);
     init_node(t_node_b, SEED_B, "Bob19", MC_ADV_TYPE_CHAT);

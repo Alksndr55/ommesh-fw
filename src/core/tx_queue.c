@@ -376,6 +376,20 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
         }
     }
 
+    /* 1b. Software LBT (upstream parity): defer while a packet is arriving or the
+     *     channel is above int.thresh. Past the item deadline, fall through and TX
+     *     (upstream fail-open after the max busy duration). */
+    if (ops->radio_lbt_busy != NULL && ops->radio_lbt_busy() != 0u) {
+        u32 backoff = 40u + ((u32)(best->cad_retries & 7u) * 30u);
+        if (best->cad_retries < MC_TXQ_CAD_MAX_RETRIES &&
+            (i32)(now_ms + backoff - best->deadline_ms) <= 0) {
+            best->cad_retries++;
+            best->send_at_ms = now_ms + backoff;
+            mc_rptr_log_tx_skip(ops->log_write, "lbt_busy", backoff);
+            return 0u;
+        }
+    }
+
     /* 2. CAD check gated by g_cli_prefs.cad_enabled (#8) with deferred retry (#10).
      *    Busy CAD returns early before duty deduction so no budget is spent (#27). */
     if (do_cad) {
@@ -469,6 +483,12 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
             if (out_wait_ms) *out_wait_ms = wait_ms;
             return 1u;
         }
+    }
+
+    /* 1b. Software LBT: defer while a packet is being received / channel hot. */
+    if (ops->radio_lbt_busy != NULL && ops->radio_lbt_busy() != 0u) {
+        if (out_wait_ms) *out_wait_ms = MC_COMP_CAD_BACKOFF_MS;
+        return COMP_TX_WAIT_CAD;
     }
 
     /* CAD cannot distinguish activity from a failed/incomplete scan. Neither

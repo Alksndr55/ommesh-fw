@@ -178,6 +178,11 @@ u32 mc_radio_match_bw_hz(u32 bw_hz);
 u32 mc_radio_snap_bw_hz(u32 bw_hz);
 u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt);
 
+/* Software LBT (upstream MeshCore parity): IRQ-based "receiving" + RSSI int.thresh */
+u32 mc_radio_is_receiving(void);
+i32 mc_radio_rssi_inst(void);
+u32 mc_radio_lbt_busy(u32 int_thresh);
+
 /* RTC time math: 1024 Hz counter -> monotonic milliseconds (mod 2^32) */
 u32 mc_rtc_to_ms(u32 epoch_ms, u32 counter);
 
@@ -536,6 +541,7 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
+    u32  (*radio_lbt_busy)(void);   /* software LBT: 1 = receiving / channel above int.thresh */
 } McTxOps;
 
 extern u32 g_rptr_txq_len;
