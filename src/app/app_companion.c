@@ -449,6 +449,13 @@ static void comp_tx_led_cb(u32 on) {
 #endif
 }
 
+/* Software LBT (upstream MeshCore parity): defer TX while a packet is being
+ * received or the channel is above the configured int.thresh. */
+static u32 comp_tx_lbt_cb(void) {
+    mc_cli_prefs_ensure_init();
+    return mc_radio_lbt_busy(g_cli_prefs.int_thresh);
+}
+
 static const McTxOps g_comp_tx_ops = {
     mc_dutycycle_allow,
     comp_tx_cad_cb,
@@ -456,6 +463,7 @@ static const McTxOps g_comp_tx_ops = {
     comp_tx_rx_cb,
     comp_tx_led_cb,
     NULL,
+    comp_tx_lbt_cb,
 };
 
 static void comp_flush_pending_tx(void) {
@@ -1741,7 +1749,7 @@ static void comp_poll_serial(u32 now_ms) {
             g_frm_need |= ((u32)b << 8);
             if (g_frm_need == 0u) {
                 g_frm_state = 0u;
-            } else if (g_frm_need > COMP_MAX_FRAME_SIZE) {
+            } else if (g_frm_need > MC_COMP_FRAME_IN_MAX) {
                 /* PR #56: discard complete oversized payload so embedded delimiters cannot inject commands */
                 g_frm_state = 4u;
             } else {
