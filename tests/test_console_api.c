@@ -3025,6 +3025,9 @@ static void test_sec21_issues_25_30(void) {
         if (n != 13u || frame_out[3] != RESP_CODE_SENT) ok7 = 0u;
         mc_comp_txq_poll(g_comp_txq, t_node_c, 2000u + qi, t_duty, &ops21, g_comp_tx_pkt);
     }
+    extern u32 mc_comp_txq_non_ack_full(const void *);
+    expect_cond("queue: background producers wait when the only free slot is for ACK",
+                mc_comp_txq_non_ack_full(g_comp_txq), "background_wait");
     wr_le32(tracked + 2u, 199u);
     n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
     expect_cond("queue: seven accepted, eighth text returns TABLE_FULL",
@@ -3061,6 +3064,9 @@ static void test_sec21_issues_25_30(void) {
         if (g_t21_tx_cap_lens[i - 1u] >= g_t21_tx_cap_lens[i]) fifo = 0u;
     expect_cond("queue: seven data frames once, in FIFO order after the reserved ACK",
                 all_sent && g_t19_tx_calls == 8u && fifo, "queue_drain_once");
+
+    expect_cond("queue: background producers can resume after the queue drains",
+                !mc_comp_txq_non_ack_full(g_comp_txq), "background_resume");
 
     /* Timeout ages from admission, even if a duty/collision retry is pending. */
     mc_comp_txq_init(g_comp_txq);

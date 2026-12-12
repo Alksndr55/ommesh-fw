@@ -2540,7 +2540,10 @@ void app_main(void) {
 
         /* Poll Companion OTA check, fwpull, TimeSync auto-request & pending flags */
         mc_companion_ota_check_poll(&g_node_state);
-        if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u && g_comp_txq.count < MC_COMP_TXQ_CAP) {
+        /* Both producers advance their retry state when they emit. Do not
+         * poll them unless capture can admit another non-ACK packet. */
+        if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u &&
+            !mc_comp_txq_non_ack_full(&g_comp_txq)) {
             if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_comp_tx_pkt) != 0u) {
                 g_node_state.flags |= NODE_FLAG_TX_PENDING;
             } else if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
