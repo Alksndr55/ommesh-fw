@@ -159,6 +159,18 @@ _Static_assert(offsetof(NodeState, temp_dc)            == NODE_OFF_TEMP_DC,     
 _Static_assert(offsetof(NodeState, seen)               == NODE_OFF_SEEN,               "NODE_OFF_SEEN");
 _Static_assert(sizeof(NodeState)                       == NODE_STRUCT_SIZE,            "NODE_STRUCT_SIZE");
 
+/* Apply a fresh MCU temperature HAL sample: MC_TEMP_INVALID clears validity
+ * (preserving temp_dc as last-good), any other sample updates value+validity. */
+static inline void mc_node_temp_sample(NodeState *node, i32 temp_dc) {
+    if (!node) return;
+    if (temp_dc == (i32)MC_TEMP_INVALID) {
+        node->temp_valid = 0u;
+    } else {
+        node->temp_dc    = (i16)temp_dc;
+        node->temp_valid = 1u;
+    }
+}
+
 /* Crypto (ASM) */
 void mc_sha256(const u8 *data, u32 len, u8 *out32);
 void mc_sha256_init(void *ctx);

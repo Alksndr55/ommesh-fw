@@ -192,10 +192,7 @@ void app_rt_sample_telemetry(u32 sample_temp, u32 poll_sensors) {
     u32 pos = mc_lpp_add_volt(g_telem_buf, (u32)sizeof(g_telem_buf), 0u, 1u, (i32)mv);
     if (sample_temp) {
         i32 t = hal_read_temp_dC();
-        if (t != (i32)MC_TEMP_INVALID) {
-            g_node_state.temp_dc = (i16)t;
-            g_node_state.temp_valid = 1u;
-        }
+        mc_node_temp_sample(&g_node_state, t);
     }
     if (g_node_state.temp_valid != 0u) {
         pos = mc_lpp_add_temp(g_telem_buf, (u32)sizeof(g_telem_buf), pos, 1u, (i32)g_node_state.temp_dc);

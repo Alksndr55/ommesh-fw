@@ -570,8 +570,8 @@ u32 hal_sensors_format_readings(void *node_ptr, u8 *out, u32 cap) {
 
     if (temp_fn) {
         i32 td = temp_fn();
-        if (td != (i32)(i16)MC_TEMP_INVALID) {
-            if (node) { node->temp_dc = (i16)td; node->temp_valid = 1u; }
+        mc_node_temp_sample(node, td);
+        if (td != (i32)MC_TEMP_INVALID) {
             sf_puts(&sb, " mcu=");
             sf_tenths(&sb, td);
             sf_putc(&sb, (u8)'C');

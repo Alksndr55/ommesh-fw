@@ -188,6 +188,10 @@ static const u8 SCOPE_KEY[16] = {
 };
 static const u8 REACT_PAY[5] = { 0x42, 0xF0, 0x9F, 0x91, 0x8D };
 
+/* Controllable MCU temperature HAL sample (default: no valid MCU sample). */
+static i32 t_sim_temp_dc = MC_TEMP_INVALID;
+i32 hal_read_temp_dC(void) { return t_sim_temp_dc; }
+
 /* Helpers */
 static u32 send_cmd(u8 *node, const u8 *payload, u32 len) {
     t_in[0] = COMP_FRAME_IN;
@@ -666,6 +670,7 @@ static void test_5_repeater_air_and_pushes(void) {
     t_node_a[NODE_OFF_TEMP_VALID] = 1;
     t_node_a[NODE_OFF_TEMP_DC + 0] = (u8)(365u & 0xFFu);
     t_node_a[NODE_OFF_TEMP_DC + 1] = (u8)((365u >> 8) & 0xFFu);
+    t_sim_temp_dc = 365; /* self telemetry samples the fresh HAL temperature */
     cmd[0] = CMD_SEND_TELEMETRY_REQ; cmd[1] = 0; cmd[2] = 0; cmd[3] = 0;
     CHECK_EQ(send_cmd(t_node_a, cmd, 4), 19u, "t5_telem_self_temp_len");
     CHECK_EQ(t_out[15], 1u, "t5_telem_self_temp_ch");
@@ -687,6 +692,31 @@ static void test_5_repeater_air_and_pushes(void) {
     CHECK_EQ(t_push[18], 0x83u, "t5_telem_rem_t_lo");
     t_node_a[NODE_OFF_TEMP_VALID] = 0;
     t_node_r[NODE_OFF_TEMP_VALID] = 0;
+
+    /* 3c. Fresh HAL samples: good -> explicit INVALID -> good (no stale cache) */
+    cmd[0] = CMD_SEND_TELEMETRY_REQ; cmd[1] = 0; cmd[2] = 0; cmd[3] = 0;
+    t_sim_temp_dc = 265; /* 26.5 C */
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 19u, "t5_telem_temp_good_len");
+    CHECK_EQ(t_out[15], 1u, "t5_telem_temp_good_ch");
+    CHECK_EQ(t_out[16], (u8)LPP_TEMPERATURE, "t5_telem_temp_good_type");
+    CHECK_EQ(t_out[17], 0x01u, "t5_telem_temp_good_hi");
+    CHECK_EQ(t_out[18], 0x09u, "t5_telem_temp_good_lo");
+    CHECK_EQ(t_node_a[NODE_OFF_TEMP_VALID], 1u, "t5_telem_temp_good_valid");
+
+    t_sim_temp_dc = MC_TEMP_INVALID;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 15u, "t5_telem_temp_invalid_len");
+    CHECK_EQ(t_node_a[NODE_OFF_TEMP_VALID], 0u, "t5_telem_temp_invalid_cleared");
+    CHECK_EQ(rd_le16(t_node_a + NODE_OFF_TEMP_DC), 265u, "t5_telem_temp_invalid_last_good");
+
+    t_sim_temp_dc = 281; /* 28.1 C */
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 19u, "t5_telem_temp_recovered_len");
+    CHECK_EQ(t_out[15], 1u, "t5_telem_temp_recovered_ch");
+    CHECK_EQ(t_out[16], (u8)LPP_TEMPERATURE, "t5_telem_temp_recovered_type");
+    CHECK_EQ(t_out[17], 0x01u, "t5_telem_temp_recovered_hi");
+    CHECK_EQ(t_out[18], 0x19u, "t5_telem_temp_recovered_lo");
+    CHECK_EQ(t_node_a[NODE_OFF_TEMP_VALID], 1u, "t5_telem_temp_recovered_valid");
+    t_sim_temp_dc = MC_TEMP_INVALID;
+    t_node_a[NODE_OFF_TEMP_VALID] = 0;
 
     /* LOGOUT -> HAS_CONNECTION ERR */
     cmd[0] = CMD_LOGOUT; memcpy(cmd + 1, t_node_r + NODE_OFF_PUB_KEY, 32);

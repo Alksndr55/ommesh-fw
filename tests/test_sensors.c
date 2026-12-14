@@ -48,7 +48,8 @@ static u32 g_sim_delay_ms = 0;
 void hal_delay_ms(u32 ms) { g_sim_delay_ms += ms; }
 u32  hal_is_sim(void) { return 0u; }
 u32  hal_read_batt_mv(void) { return 4120; }
-i32  hal_read_temp_dC(void) { return 265; } /* 26.5 C */
+static i32 g_sim_temp_dc = 265; /* 26.5 C */
+i32  hal_read_temp_dC(void) { return g_sim_temp_dc; }
 
 /* ---------- Sensirion CRC-8 (poly=0x31, init=0xFF) ---------- */
 static u8 sens_crc8(u8 b0, u8 b1) {
@@ -800,6 +801,47 @@ static void test_5_repeater_cli_sensors(void) {
 }
 
 /* ============================================================================
+ * Test 5b: Repeater CLI/Telemetry MCU Temperature Validity (good->invalid->good)
+ * ============================================================================ */
+static void test_5_mcu_temp_validity(void) {
+    sim_bus_reset();
+    memset(g_node, 0, sizeof(g_node));
+    wr_le16(g_node + NODE_OFF_BATT_MV, 4000);
+    g_bus.en_bme_76 = 1;
+    hal_sensors_init(g_node);
+
+    u8 out[320];
+    u32 n;
+
+    g_sim_temp_dc = 265; /* 26.5 C */
+    memset(out, 0, sizeof(out));
+    n = mc_repeater_cli(g_node, (const u8 *)"telemetry", 9, out, sizeof(out) - 1);
+    CHECK(n > 10, "cli_temp_good_len");
+    CHECK(t_strfind((const char *)out, n, "mcu=26.5C") >= 0, "cli_temp_good_shows");
+    CHECK_EQ(g_node[NODE_OFF_TEMP_VALID], 1u, "cli_temp_good_valid");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_TEMP_DC), 265u, "cli_temp_good_value");
+
+    g_sim_temp_dc = MC_TEMP_INVALID;
+    memset(out, 0, sizeof(out));
+    n = mc_repeater_cli(g_node, (const u8 *)"sensors", 7, out, sizeof(out) - 1);
+    CHECK(n > 10, "cli_temp_invalid_len");
+    CHECK(t_strfind((const char *)out, n, "mcu=") < 0, "cli_temp_invalid_hidden");
+    CHECK_EQ(g_node[NODE_OFF_TEMP_VALID], 0u, "cli_temp_invalid_cleared");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_TEMP_DC), 265u, "cli_temp_invalid_keeps_last_good");
+
+    g_sim_temp_dc = 281; /* 28.1 C */
+    memset(out, 0, sizeof(out));
+    n = mc_repeater_cli(g_node, (const u8 *)"telemetry", 9, out, sizeof(out) - 1);
+    CHECK(n > 10, "cli_temp_recovered_len");
+    CHECK(t_strfind((const char *)out, n, "mcu=28.1C") >= 0, "cli_temp_recovered_shows");
+    CHECK_EQ(g_node[NODE_OFF_TEMP_VALID], 1u, "cli_temp_recovered_valid");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_TEMP_DC), 281u, "cli_temp_recovered_value");
+
+    g_sim_temp_dc = 265;
+    t_pass("repeater_cli_mcu_temp_good_invalid_good");
+}
+
+/* ============================================================================
  * Test 6: MCRS Flash Repeater Prefs Calibration Persistence (lat/lon/adc_mult/loc)
  * ============================================================================ */
 static void test_6_mcrs_calibration_persistence(void) {
@@ -948,6 +990,7 @@ void test_main(void) {
     test_3_bmp280_sht3x_and_osf_reject();
     test_4_fault_injection_and_bounds();
     test_5_repeater_cli_sensors();
+    test_5_mcu_temp_validity();
     test_6_mcrs_calibration_persistence();
 #if defined(ARCH_ARM)
     test_t096_adc_prefs();

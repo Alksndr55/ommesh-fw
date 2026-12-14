@@ -1398,10 +1398,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             i32 (*temp_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)hal_read_temp_dC);
             if (temp_fn) {
                 i32 td = temp_fn();
-                if (td != (i32)MC_TEMP_INVALID) {
-                    node->temp_dc    = (i16)td;
-                    node->temp_valid = 1u;
-                }
+                mc_node_temp_sample(node, td);
             }
             cmp_put8(&w, PUSH_CODE_TELEM_RESP);
             cmp_put8(&w, 0u);
