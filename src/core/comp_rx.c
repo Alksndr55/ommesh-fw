@@ -351,6 +351,15 @@ static u32 emit_msg_waiting(u8 *out_push) {
     return 4u;
 }
 
+/* A local routed packet is marked seen before companion admission. If the
+ * direct inbox rejects it, drop only this packet's own hash so a retry after
+ * draining the queue can be admitted instead of silently deduplicated. */
+static void rx_unsee_rejected_local(NodeState *node, const Packet *pkt) {
+    u8 hash8[MC_MAX_HASH_SIZE];
+    mc_mesh_dedup_hash(pkt, hash8);
+    mc_seen_remove(&node->seen, hash8);
+}
+
 u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                            u8 *out_push_frame, Packet *out_ack_pkt) {
     if (out_ack_pkt) out_ack_pkt->payload_len = 0u;
@@ -482,7 +491,10 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 } else if (mc_mcep_queue_peer_data) {
                     admitted = mc_mcep_queue_peer_data(msg_body, (u32)pay_len + 17u);
                 }
-                if (!admitted) return 0u;
+                if (!admitted) {
+                    rx_unsee_rejected_local(node, pkt);
+                    return 0u;
+                }
                 if (mc_flood_guard_peer_mark_seen) {
                     mc_flood_guard_peer_mark_seen(g_comp_fg_state, rc.peer_pub32,
                                                   sender_ts, app_id, rc.plain + 8u, pay_len);
@@ -547,7 +559,10 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         while (tend < (u32)dlen && pos < COMP_MAX_FRAME_SIZE && rc.plain[tend] != 0u) {
             msg_body[pos++] = rc.plain[tend++];
         }
-        if (!mc_companion_push_msg(msg_body, pos)) return 0u;
+        if (!mc_companion_push_msg(msg_body, pos)) {
+            rx_unsee_rejected_local(node, pkt);
+            return 0u;
+        }
         {
             McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
             if (mcli && mc_spool_pkt_hash8 && mc_mcsp_client_note_delivered_pkt) {

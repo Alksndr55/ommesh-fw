@@ -3046,6 +3046,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     u32 en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
     memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t18_drop_plain_no_push_route");
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t18_drop_plain_no_push");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t18_drop_plain_no_ack");
     CHECK_EQ(g_ui_msg_count, ui_before, "t18_drop_plain_no_ui");
@@ -3059,6 +3060,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 14u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
     memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t18_drop_signed_no_push_route");
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t18_drop_signed_no_push");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t18_drop_signed_no_ack");
     CHECK_EQ(g_ui_msg_count, ui_before, "t18_drop_signed_no_ui");
@@ -3068,9 +3070,14 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK(send_cmd(t_node_b, cmd, 1) > 4u, "t18_pop_one");
     CHECK_EQ(g_msgq_count, 31u, "t18_q31");
     memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t18_accept_after_room_route");
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_accept_after_room");
     CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_accept_ack");
     CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t18_accept_ui");
+
+    /* An accepted message must stay in the mesh dedup table. */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_DROP, "t18_retry_delivered_once");
+    CHECK_EQ(g_msgq_count, 32u, "t18_retry_q32");
 
     /* --- 18b (PR #63/#65): Channel-first eviction preserves DMs; full channel queue still admits peer data --- */
     g_msgq_head = 0u;
