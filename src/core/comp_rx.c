@@ -30,6 +30,19 @@ typedef struct {
     CompContact *slot;
 } RxPeerCtx;
 
+/* Use the first eight bytes of the attempt-zero ACK digest as a bounded
+ * admission history. No message bodies or additional peer records are kept. */
+static u8 plain_history[8][8];
+static u8 plain_count, plain_next;
+
+static void rx_text_digest(const RxPeerCtx *rc, u32 len, const u8 *pub, u8 *out) {
+    u8 ctx[108];
+    mc_sha256_init(ctx);
+    mc_sha256_update(ctx, rc->plain, len);
+    mc_sha256_update(ctx, pub, 32u);
+    mc_sha256_final(ctx, out);
+}
+
 static i32 rx_decrypt_peer_dg(const NodeState *node, const Packet *pkt,
                               RxPeerCtx *rc, i32 min_dec_len) {
     u32 plen = pkt->payload_len;
@@ -524,6 +537,27 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             return 0u;
         }
 
+        u8 ack_hash[32], plain_key[8];
+        if (txt_type == MC_TXT_TYPE_PLAIN) {
+            u32 end = text_start;
+            while (end < (u32)dlen && rc.plain[end]) end++;
+            /* Extended attempts are stored after the text terminator. */
+            if (end + 1u < (u32)dlen && rc.plain[end + 1u] > 3u) is_retry = 1u;
+            u8 type_attempt = rc.plain[4];
+            rc.plain[4] &= 0xFCu;
+            rx_text_digest(&rc, end, rc.peer_pub32, ack_hash);
+            memcpy(plain_key, ack_hash, sizeof(plain_key));
+            rc.plain[4] = type_attempt;
+            if (is_retry) {
+                if (type_attempt & 3u) rx_text_digest(&rc, end, rc.peer_pub32, ack_hash);
+                for (u32 i = 0u; i < plain_count; i++) {
+                    if (memcmp(plain_history[i], plain_key, sizeof(plain_key)) != 0) continue;
+                    rx_build_return_pkt(node, pkt, &rc, out_ack_pkt, MC_PT_ACK, ack_hash, 4u, 1u);
+                    return 0u;
+                }
+            }
+        }
+
         u32 pos = 0;
         if (g_comp_app_ver >= 3u) {
             msg_body[pos++] = RESP_CODE_CONTACT_MSG_V3;
@@ -575,14 +609,14 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             u32 ts = node->rtc_sec ? node->rtc_sec : sender_ts;
             mc_companion_record_ui_msg(ts, rc.peer_name, rc.plain + text_start, tend - text_start);
 
-            u8 sha_ctx[108], hash[32];
-            mc_sha256_init(sha_ctx);
-            mc_sha256_update(sha_ctx, rc.plain, tend);
-            mc_sha256_update(sha_ctx,
-                             (txt_type == MC_TXT_TYPE_SIGNED_PLAIN) ? node->pub_key : rc.peer_pub32,
-                             32u);
-            mc_sha256_final(sha_ctx, hash);
-            rx_build_return_pkt(node, pkt, &rc, out_ack_pkt, MC_PT_ACK, hash, 4u, is_retry);
+            if (txt_type == MC_TXT_TYPE_PLAIN) {
+                memcpy(plain_history[plain_next], plain_key, sizeof(plain_key));
+                plain_next = (plain_next + 1u) & 7u;
+                if (plain_count < 8u) plain_count++;
+            } else {
+                rx_text_digest(&rc, tend, node->pub_key, ack_hash);
+            }
+            rx_build_return_pkt(node, pkt, &rc, out_ack_pkt, MC_PT_ACK, ack_hash, 4u, is_retry);
         }
         return emit_msg_waiting(out_push_frame);
     }

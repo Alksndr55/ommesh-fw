@@ -3823,17 +3823,23 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     u32 enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 10u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
 
+    u32 ui_before = g_ui_msg_count;
+    u32 q_before = g_msgq_count;
     CHECK(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2) > 0u, "t20_k_rx_att0");
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_DIRECT, "t20_k_att0_direct_ack");
     CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 2u, "t20_k_att0_path2");
+    CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t20_k_att0_ui");
+    CHECK_EQ(g_msgq_count, q_before + 1u, "t20_k_att0_q");
 
-    /* Retry attempt = 1 -> Bob replies with FLOOD ACK */
+    /* Retry attempt = 1 -> Bob replies with FLOOD ACK, coalescing UI/push/notify */
     dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 1u);
     enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 10u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
-    CHECK(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2) > 0u, "t20_k_rx_att1");
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t20_k_rx_att1_coalesced");
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t20_k_att1_flood_ack");
     CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t20_k_att1_flood_plen0");
+    CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t20_k_att1_no_dup_ui");
+    CHECK_EQ(g_msgq_count, q_before + 1u, "t20_k_att1_no_dup_q");
 
     /* Repeater admin PR #3260: direct CLI TXT_MSG attempt=0 -> DIRECT ACK; attempt=1 -> FLOOD ACK */
     init_node(t_node_b, SEED_B, "Rptr20", MC_ADV_TYPE_REPEATER);
@@ -3934,6 +3940,119 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     t_pass("direct_resend_2670_retry_ack_3260_stickiness_2569");
 }
 
+/* ============================================================================
+ * TEST 21: Normal Companion PLAIN Text Retry Coalescing (QEMU regression)
+ * ============================================================================ */
+static void test_21_plain_retry_coalescing(void) {
+    ALIGN4 u8 cmd[180];
+    const char *txt_long_a = "RetryMe-long-prefix-0123456789-A";
+    const char *txt_long_b = "RetryMe-long-prefix-0123456789-B";
+
+    init_node(t_node_a, SEED_A, "Alice21", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob21",   MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770030000u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770030000u);
+    g_comp_contact_cnt = 0u;
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    mc_ack_table_init(0);
+    mc_comp_txq_init(g_comp_txq);
+    add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+    add_contact_cmd(t_node_b, t_node_a, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+
+    u32 ui_base = g_ui_msg_count;
+
+    /* Fresh attempt 0 via normal CMD_SEND_TXT_MSG traffic -> admitted */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_PLAIN; cmd[2] = 0u;
+    wr_le32(cmd + 3, 1770030010u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "RetryMe", 7);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a0");
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t21_sent_a0");
+    u32 ack0 = rd_le32(t_out + 5);
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_a0");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a0");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a0");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack0, "t21_ack_a0");
+
+    /* Attempt 1 retry -> ACK repeated for attempt 1, no duplicate UI/queue/push */
+    cmd[2] = 1u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a1");
+    u32 ack1 = rd_le32(t_out + 5);
+    CHECK(ack1 != ack0, "t21_ack1_distinct");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    memset(t_push, 0, sizeof(t_push));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t21_rx_a1_coalesced");
+    CHECK_EQ(t_push[3], 0u, "t21_a1_no_push");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a1_unchanged");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a1_unchanged");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t21_ack_a1_repeated");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t21_ack_a1_flood");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack1, "t21_ack_a1_current");
+
+    /* Attempt 2 retry -> also coalesced, repeated ACK matches attempt 2 */
+    cmd[2] = 2u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a2");
+    u32 ack2 = rd_le32(t_out + 5);
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t21_rx_a2_coalesced");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a2_unchanged");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a2_unchanged");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack2, "t21_ack_a2_current");
+
+    /* Extended attempt (>3) is still an explicit nonzero retry */
+    cmd[2] = 4u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a4");
+    u32 ack4 = rd_le32(t_out + 5);
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t21_rx_a4_coalesced");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a4_unchanged");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a4_unchanged");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t21_ack_a4_flood");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack4, "t21_ack_a4_current");
+
+    /* Fresh attempt 0 with same sender/ts/text must NOT be falsely deduped */
+    cmd[2] = 0u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_fresh0");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_fresh0");
+    CHECK_EQ(g_msgq_count, 2u, "t21_q_fresh0");
+    CHECK_EQ(g_ui_msg_count, ui_base + 2u, "t21_ui_fresh0");
+
+    /* Attempt 1 with same ts but different full text (long shared prefix) -> admitted */
+    cmd[2] = 1u;
+    memcpy(cmd + 13, txt_long_a, 32u);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 45u), 13u, "t21_send_long_a1");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_long_a1");
+    CHECK_EQ(g_msgq_count, 3u, "t21_q_long_a1");
+
+    memcpy(cmd + 13, txt_long_b, 32u);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 45u), 13u, "t21_send_long_b1");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_long_b1");
+    CHECK_EQ(g_msgq_count, 4u, "t21_q_long_b1");
+
+    /* Attempt 1 with same text but new timestamp -> admitted */
+    wr_le32(cmd + 3, 1770030011u);
+    memcpy(cmd + 13, "RetryMe", 7);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_newts_a1");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_newts_a1");
+    CHECK_EQ(g_msgq_count, 5u, "t21_q_newts_a1");
+
+    t_pass("normal_companion_plain_text_retry_coalescing");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -3956,6 +4075,7 @@ int test_main(void) {
     test_18_companion_admission_and_backpressure();
     test_19_upstream_dm_ack_parity();
     test_20_direct_resend_and_ack_reliability();
+    test_21_plain_retry_coalescing();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }
