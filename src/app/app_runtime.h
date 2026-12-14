@@ -43,9 +43,6 @@
  * Shared Core/Proto/Net Externs
  * ============================================================================ */
 extern u32  mc_dutycycle_allow(void *d, u32 now_ms, u32 airtime_ms, u32 factor);
-extern u32  mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
-extern u32  mc_gps_get_fresh_utc(const void *g, u32 now_ms);
-extern u32  mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
 extern u32  mc_timesync_get_clock_state(void) __attribute__((weak));
 extern void mc_timesync_note_set(NodeState *node, u32 state);
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt);
@@ -100,7 +97,9 @@ extern u8            g_batt_low_streak;
 extern u8            g_low_batt_sleep_req;
 extern u32           g_boot_trial;
 
-extern u8            g_gps_st[48];
+extern GpsState      g_gps_st;
+extern u32           g_gps_rx_bytes;
+extern u32           g_gps_nmea_cnt;
 extern u8            g_duty_st[24];
 extern McNoiseFloor  g_nf_st;
 #if !APP_IS_REPEATER

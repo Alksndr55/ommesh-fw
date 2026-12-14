@@ -33,7 +33,7 @@ g_board_desc:
     .byte 0                         /* +7  lfclk_src */
     /* +8..+11  Hardware capability flags */
     .word (HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_BLE | \
-           HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | \
+           HW_CAP_GPS | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | \
            HW_CAP_VEXT_ACT_LOW | HW_CAP_BATT_EN_ACT_HIGH | \
            HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456)
     /* +12..+25 Radio SPI & Control pins */

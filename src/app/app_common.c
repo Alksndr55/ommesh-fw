@@ -1398,13 +1398,14 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     }
     u32 (*wifi_active_fn)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_active);
     u32 wifi_act = (wifi_active_fn && wifi_active_fn() != 0u) ? 1u : 0u;
+    u32 gps_act  = (g_gps_cli_cfg.hw_on != 0u) ? 1u : 0u;
     u32 usb_act  = hal_usb_host_active();
-    u32 dur = wifi_act ? 50u : (usb_act ? 250u : ((now_ms < 120000u) ? 1000u : 2000u));
+    u32 dur = (wifi_act || gps_act) ? 50u : (usb_act ? 250u : ((now_ms < 120000u) ? 1000u : 2000u));
     /* Never drop APB to 10 MHz while USB-Serial/JTAG host or Wi-Fi Modem-Sleep is active:
      * ESP32-S3 USB-Serial/JTAG requires >= 40 MHz APB, and 40 MHz XTAL + waiti already runs cool. */
-    if (!usb_act && !wifi_act) hal_cpu_set_xtal10();
+    if (!usb_act && !wifi_act && !gps_act) hal_cpu_set_xtal10();
     u32 slept = hal_idle_sleep_ms(dur);
-    if (!usb_act && !wifi_act) {
+    if (!usb_act && !wifi_act && !gps_act) {
         void (*rst_clk)(void) = (void (*)(void))mc_weak_ptr((void *)hal_cpu_restore_clock);
         if (rst_clk) rst_clk();
         else hal_cpu_set_xtal40();
@@ -1427,6 +1428,8 @@ void app_plat_low_batt_sleep(u32 sleep_s) {
     g_app_ble_active = 0u;
     void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
     if (wslp) wslp();
+    void (*gpwr)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_gps_set_power);
+    if (gpwr) gpwr(0u);
     hal_display_off();
     hal_delay_ms(10u);
     (void)hal_deep_sleep_sec(sleep_s);
@@ -1479,6 +1482,8 @@ void app_plat_poweroff_hw(void) {
 #if defined(ARCH_XTENSA)
     void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
     if (wslp) wslp();
+    void (*gpwr)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_gps_set_power);
+    if (gpwr) gpwr(0u);
     hal_display_off();
     hal_delay_ms(10u);
 #endif

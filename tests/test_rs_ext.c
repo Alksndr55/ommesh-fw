@@ -701,33 +701,17 @@ int test_main(void) {
     const char *gga_next = "$GNGGA,000000.00,5501.2345,N,07324.5678,E,1,09,0.9,130.5,M,0.0,M,,*4A";
     CHECK_EQ(mc_gps_parse_nmea(gps, (const u8 *)rmc_bad, (u32)strlen(rmc_bad), 1000u), 0u, "gps_bad_cksum");
     mc_gps_parse_nmea(gps, (const u8 *)rmc_apr31, (u32)strlen(rmc_apr31), 1000u);
-#if defined(ARCH_XTENSA)
-    CHECK_EQ(rd_le32(gps + 20), 0u, "gps_bad_date_no_utc");
-#else
     CHECK_EQ(rd_le32(gps + 12), 0u, "gps_bad_date_no_utc");
-#endif
     CHECK_EQ(mc_gps_parse_nmea(gps, (const u8 *)rmc_ok, (u32)strlen(rmc_ok), 1000u), 1u, "gps_rmc_ok");
-#if defined(ARCH_XTENSA)
-    u32 utc1 = rd_le32(gps + 20);
-#else
     u32 utc1 = rd_le32(gps + 12);
-#endif
     CHECK(utc1 > 1790000000u, "gps_utc_valid");
     /* GGA at 00:00:00 MUST NOT corrupt UTC from RMC 23:59:59 (#48 midnight coherence!) */
     mc_gps_parse_nmea(gps, (const u8 *)gga_next, (u32)strlen(gga_next), 1500u);
-#if defined(ARCH_XTENSA)
-    CHECK_EQ(rd_le32(gps + 20), utc1, "gps_gga_preserves_utc");
-#else
     CHECK_EQ(rd_le32(gps + 12), utc1, "gps_gga_preserves_utc");
-#endif
     /* v1.19 (#3972): GpsGuard rejects dates before 2020 (yy < 20) even with valid checksum */
     const char *rmc_2019 = "$GNRMC,120000.00,A,5501.2345,N,07324.5678,E,0.02,,010119,,,A*58";
     CHECK_EQ(mc_gps_parse_nmea(gps, (const u8 *)rmc_2019, (u32)strlen(rmc_2019), 2000u), 1u, "gps_2019_parsed");
-#if defined(ARCH_XTENSA)
-    CHECK_EQ(rd_le32(gps + 20), 0u, "gps_2019_utc_rejected");
-#else
     CHECK_EQ(rd_le32(gps + 12), 0u, "gps_2019_utc_rejected");
-#endif
     t_pass("gps_48_nmea_coherent_utc_and_rejects");
 
     /* 15. UI button state machine & OLED render smoke */

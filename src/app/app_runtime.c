@@ -41,7 +41,14 @@ u8            g_batt_low_streak;
 u8            g_low_batt_sleep_req;
 u32           g_boot_trial;
 
-u8            g_gps_st[48]  __attribute__((aligned(4)));
+GpsState      g_gps_st      __attribute__((aligned(4)));
+u32           g_gps_rx_bytes;
+u32           g_gps_nmea_cnt;
+static u8     s_gps_hw_on;
+static u8     s_gps_cfg_sent;
+static u32    s_gps_on_ms;
+static u8     s_gps_line_buf[128];
+static u32    s_gps_line_len;
 u8            g_duty_st[24] __attribute__((aligned(4)));
 McNoiseFloor  g_nf_st;
 #if !APP_IS_REPEATER
@@ -219,25 +226,91 @@ static void app_rt_check_batt_cutoff(void) {
     }
 }
 
+static void app_rt_gps_sync_power(u32 on, u32 now_ms) {
+    u32 want = on ? 1u : 0u;
+    if (want == s_gps_hw_on) return;
+    s_gps_hw_on = (u8)want;
+    void (*set_pwr)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_gps_set_power);
+    if (set_pwr) set_pwr(want);
+    s_gps_line_len = 0u;
+    if (want) {
+        s_gps_cfg_sent = 0u;
+        s_gps_on_ms = now_ms;
+    } else {
+        memset(&g_gps_st, 0, sizeof(g_gps_st));
+        g_gps_rx_bytes = 0u;
+        g_gps_nmea_cnt = 0u;
+    }
+}
+
+static void app_rt_poll_gps(u32 now_ms) {
+    u32 want = (g_gps_cli_cfg.hw_on != 0u) ? 1u : 0u;
+    app_rt_gps_sync_power(want, now_ms);
+    if (!want) return;
+
+    if (!s_gps_cfg_sent && (now_ms - s_gps_on_ms) >= 250u) {
+        s_gps_cfg_sent = 1u;
+        void (*gwr)(const u8 *, u32) = (void (*)(const u8 *, u32))mc_weak_ptr((void *)hal_gps_write);
+        if (gwr) {
+            /* Enable GPS + BeiDou + GLONASS on L76K (harmless to receivers that ignore it) */
+            static const u8 k_l76k_cfg[] = "$PCAS04,7*1E\r\n";
+            gwr(k_l76k_cfg, 14u);
+        }
+    }
+
+    i32 (*grd)(void) = (i32 (*)(void))mc_weak_ptr((void *)hal_gps_read_byte);
+    if (!grd) return;
+    for (u32 n = 0u; n < 128u; n++) {
+        i32 ch = grd();
+        if (ch < 0) break;
+        u8 b = (u8)ch;
+        g_gps_rx_bytes++;
+        if (b == '\r' || b == '\n') {
+            if (s_gps_line_len > 0u && s_gps_line_buf[0] == '$') {
+                if (mc_gps_parse_nmea(&g_gps_st, s_gps_line_buf, s_gps_line_len, now_ms) != 0u) {
+                    g_gps_nmea_cnt++;
+                }
+            }
+            s_gps_line_len = 0u;
+        } else if (b == '$') {
+            s_gps_line_buf[0] = b;
+            s_gps_line_len = 1u;
+        } else if (s_gps_line_len > 0u) {
+            if (s_gps_line_len < (u32)sizeof(s_gps_line_buf)) {
+                s_gps_line_buf[s_gps_line_len++] = b;
+            } else {
+                s_gps_line_len = 0u;
+            }
+        }
+    }
+}
+
 void app_rt_gps_1hz_tick(u32 now_ms) {
-    u32 utc = mc_gps_get_fresh_utc(g_gps_st, now_ms);
+    u32 utc = mc_gps_get_fresh_utc(&g_gps_st, now_ms);
     u32 (*clk_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
     u32 trust = clk_fn ? clk_fn() : TIME_CLOCK_UNKNOWN;
-    u32 has_fix = (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) ? 1u : 0u;
+    u32 utc_ok = (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) ? 1u : 0u;
+    u32 fresh_fix = (g_gps_st.valid != 0u && (now_ms - g_gps_st.fix_at_ms) < GPS_FRESH_MS) ? 1u : 0u;
+    u32 has_fix = utc_ok ? 1u : fresh_fix;
     u32 gps_on = mc_gps_periodic_tick(now_ms, has_fix, (trust == TIME_CLOCK_TRUSTED) ? 1u : 0u);
+    app_rt_gps_sync_power(gps_on, now_ms);
     if (!g_gps_cli_cfg.enabled && !gps_on) {
         g_ui_gps_valid = 0xFFu;
         g_ui_gps_sats  = 0u;
     } else if (gps_on && has_fix) {
         g_ui_gps_valid = 1u;
-        g_ui_gps_sats  = g_gps_st[25];
-        g_node_state.rtc_sec = utc;
-        mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
-        g_node_state.lat_udeg = (i32)mc_rd_le32(g_gps_st + 0u);
-        g_node_state.lon_udeg = (i32)mc_rd_le32(g_gps_st + 4u);
+        g_ui_gps_sats  = g_gps_st.sats;
+        if (utc_ok) {
+            g_node_state.rtc_sec = utc;
+            mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
+        }
+        if (g_gps_st.lat_udeg != 0 || g_gps_st.lon_udeg != 0) {
+            g_node_state.lat_udeg = g_gps_st.lat_udeg;
+            g_node_state.lon_udeg = g_gps_st.lon_udeg;
+        }
     } else {
         g_ui_gps_valid = 0u;
-        g_ui_gps_sats  = 0u;
+        g_ui_gps_sats  = (gps_on && (now_ms - g_gps_st.fix_at_ms) < GPS_FRESH_MS) ? g_gps_st.sats : 0u;
     }
 }
 
@@ -263,9 +336,10 @@ void app_rt_noise_floor_1hz_tick(u32 now_ms, u32 push_wifi_nf) {
 void app_rt_handle_nmea(const u8 *line, u32 len, u32 now_ms, u32 set_clk_flag) {
     if (app_plat_serial_dollar_cmd(line, len) != 0u) return;
     if (mc_fault_marker_local_command(line, len)) return;
-    u32 ok = mc_gps_parse_nmea(g_gps_st, line, len, now_ms);
-    if (app_plat_gps_uses_direct_nmea_rtc() != 0u && ok && g_gps_st[26] != 0u) {
-        u32 utc = mc_rd_le32(g_gps_st + 12u);
+    u32 ok = mc_gps_parse_nmea(&g_gps_st, line, len, now_ms);
+    if (ok) g_gps_nmea_cnt++;
+    if (app_plat_gps_uses_direct_nmea_rtc() != 0u && ok && g_gps_st.has_utc != 0u) {
+        u32 utc = g_gps_st.utc_sec;
         if (set_clk_flag) {
             i32 diff = (i32)(utc - g_node_state.rtc_sec);
             if (diff < 0) diff = -diff;
@@ -454,6 +528,12 @@ static void app_rt_boot(void) {
         void (*sinit)(NodeState *) = (void (*)(NodeState *))mc_weak_ptr((void *)hal_sensors_init);
         if (sinit) sinit(&g_node_state);
     }
+    {
+        void (*ginit)(void) = (void (*)(void))mc_weak_ptr((void *)hal_gps_init);
+        if (ginit) ginit();
+        s_gps_hw_on = 0u;
+        app_rt_gps_sync_power(g_gps_cli_cfg.hw_on, hal_millis());
+    }
 
     u32 tries = APP_IS_REPEATER ? app_plat_radio_init_tries() : 1u;
     u32 radio_ok = 0u;
@@ -545,6 +625,7 @@ void app_main(void) {
 
         app_rt_poll_button(now_ms);
         app_rt_poll_radio_rx(now_ms);
+        app_rt_poll_gps(now_ms);
         app_rt_poll_serial(now_ms);
         role_apply_ble_req(now_ms);
         role_tick_loop(now_ms, &active_net);

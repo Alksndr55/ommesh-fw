@@ -293,6 +293,28 @@ _Static_assert(sizeof(GpsCliCfg) == 24, "GpsCliCfg size");
 
 extern GpsCliCfg g_gps_cli_cfg;
 
+typedef struct {
+    i32 lat_udeg;
+    i32 lon_udeg;
+    i32 alt_mm;
+    u32 utc_sec;
+    u32 rmc_at_ms;
+    u32 fix_at_ms;
+    u8  valid;
+    u8  sats;
+    u8  has_utc;
+    u8  last_rmc;
+    u32 rmc_cnt;
+    u32 gga_cnt;
+} GpsState;
+
+_Static_assert(offsetof(GpsState, valid) == 24, "GpsState valid offset");
+_Static_assert(sizeof(GpsState) == 36, "GpsState size");
+
+u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms);
+u32 mc_gps_get_fresh_utc(const GpsState *g, u32 now_ms);
+u32 mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
+
 u32 mc_gps_periodic_tick(u32 now_ms, u32 has_valid_fix, u32 time_synced);
 u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 

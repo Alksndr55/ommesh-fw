@@ -98,4 +98,10 @@ extern void hal_wifi_rf_wake(u32 ch)                  __attribute__((weak));
 extern void hal_wifi_deinit(void)                     __attribute__((weak));
 extern void hal_wifi_diag(u32 *out6)                  __attribute__((weak));
 
+/* ---- Hardware GNSS UART HAL (weak; implemented per MCU where GNSS header exists) ---- */
+extern void hal_gps_init(void)                        __attribute__((weak));
+extern void hal_gps_set_power(u32 on)                 __attribute__((weak));
+extern i32  hal_gps_read_byte(void)                   __attribute__((weak));
+extern void hal_gps_write(const u8 *buf, u32 len)     __attribute__((weak));
+
 #endif /* MC_HAL_H */

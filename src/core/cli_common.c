@@ -8,6 +8,8 @@
 
 extern u8   g_ui_gps_valid __attribute__((weak));
 extern u8   g_ui_gps_sats __attribute__((weak));
+extern u32  g_gps_rx_bytes __attribute__((weak));
+extern u32  g_gps_nmea_cnt __attribute__((weak));
 extern u32  g_fem_lna_en   __attribute__((weak));
 extern u32  g_fem_kind     __attribute__((weak));
 extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
@@ -950,14 +952,22 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
     if (mc_str_eq(cmd, len, "gps diag")) {
         u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
         u8 *gs = (u8 *)mc_weak_ptr(&g_ui_gps_sats);
+        u32 *rxp = (u32 *)mc_weak_ptr(&g_gps_rx_bytes);
+        u32 *nmp = (u32 *)mc_weak_ptr(&g_gps_nmea_cnt);
         u32 has_fix = (gv && *gv == 1u) ? 1u : 0u;
-        u32 sats = (has_fix && gs) ? (u32)(*gs) : 0u;
+        u32 sats = (gs && (has_fix || (rxp && *rxp != 0u))) ? (u32)(*gs) : 0u;
         mc_buf_puts(resp, cap, &pos, "req:");
         mc_buf_putc(resp, cap, &pos, g_gps_cli_cfg.enabled ? '1' : '0');
         mc_buf_puts(resp, cap, &pos, " fix:");
         mc_buf_putc(resp, cap, &pos, has_fix ? '1' : '0');
         mc_buf_puts(resp, cap, &pos, " sats:");
         mc_buf_put_u32(resp, cap, &pos, sats);
+        if (rxp && *rxp != 0u) {
+            mc_buf_puts(resp, cap, &pos, " rx:");
+            mc_buf_put_u32(resp, cap, &pos, *rxp);
+            mc_buf_puts(resp, cap, &pos, " nmea:");
+            mc_buf_put_u32(resp, cap, &pos, nmp ? *nmp : 0u);
+        }
         return pos;
     }
 
