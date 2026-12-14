@@ -711,6 +711,15 @@ static void wrt_mct_dns_poll(u32 now_ms) {
     }
 }
 
+/* Three broker letters plus ten key bytes fit a 23-character MQTT client ID. */
+static u32 wrt_mqtt_cid_build(u8 *out, const char *pfx, const u8 *pub) {
+    u32 pos = 0u;
+    mc_buf_puts(out, 23u, &pos, pfx);
+    mc_buf_put_hex(out, 23u, &pos, pub, 10u);
+    out[pos] = 0u;
+    return pos;
+}
+
 static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 now_ms) {
     MqttBrokerCtx *b = &g_mqtt_brk[idx];
     if (!wrt_broker_enabled(idx)) {
@@ -740,25 +749,13 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
         if (tst == TCP_ST_ESTABLISHED) {
             u32 clen = 0u;
             if (idx == MQTT_IDX_MESHCORETEL) {
-                memcpy(g_wifi_cid_buf, "mqtt_meshcoretel-", 17u);
-                for (u32 i = 0; i < 3u; i++) {
-                    u8 v = node->pub_key[i];
-                    g_wifi_cid_buf[17u + i * 2u]     = (u8)k_hex_upper[v >> 4];
-                    g_wifi_cid_buf[17u + i * 2u + 1] = (u8)k_hex_upper[v & 0x0Fu];
-                }
-                g_wifi_cid_buf[23] = 0u;
-                clen = mc_net_mqtt_connect(g_wifi_cid_buf, 23u,
+                clen = wrt_mqtt_cid_build(g_wifi_cid_buf, "mct", node->pub_key);
+                clen = mc_net_mqtt_connect(g_wifi_cid_buf, clen,
                                            (const u8 *)k_mct_cred, 8u,
                                            (const u8 *)k_mct_cred, 8u,
                                            30u, g_wifi_app_tx, sizeof(g_wifi_app_tx));
             } else {
-                memcpy(g_wifi_cid_buf, "mqtt_ommesh-", 12u);
-                for (u32 i = 0; i < 3u; i++) {
-                    u8 v = node->pub_key[i];
-                    g_wifi_cid_buf[12u + i * 2u]     = (u8)k_hex_upper[v >> 4];
-                    g_wifi_cid_buf[12u + i * 2u + 1] = (u8)k_hex_upper[v & 0x0Fu];
-                }
-                g_wifi_cid_buf[18] = 0u;
+                clen = wrt_mqtt_cid_build(g_wifi_cid_buf, "omm", node->pub_key);
 
                 memcpy(g_wifi_usr_buf, "v1_", 3u);
                 for (u32 i = 0; i < 32u; i++) {
@@ -774,7 +771,7 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
                 if (jlen == 0u) return;
                 g_wifi_app_rx[jlen] = 0u;
 
-                clen = mc_net_mqtt_connect(g_wifi_cid_buf, 18u,
+                clen = mc_net_mqtt_connect(g_wifi_cid_buf, clen,
                                            g_wifi_usr_buf, 67u,
                                            g_wifi_app_rx, jlen,
                                            30u, g_wifi_app_tx, sizeof(g_wifi_app_tx));

@@ -1086,7 +1086,10 @@ static void test_wifi_apps(void) {
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3025u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         CHECK(app_l > 400u && mq_rx_app[0] == 0x10u, "Mock broker received MQTT CONNECT (0x10)");
-        CHECK(t_strfind((const char *)mq_rx_app, app_l, "mqtt_ommesh-") >= 0, "CONNECT client_id");
+        /* First ten bytes of the test key derived from the 0x5A seed. */
+        static const char exp_om[] = "\x00\x17" "omm0D7550754E0800A5D237";
+        CHECK(t_memfind(mq_rx_app, app_l, exp_om, sizeof(exp_om) - 1u) >= 0,
+              "CONNECT carries a 23-byte ommesh client ID");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "v1_") >= 0, "CONNECT v1_ user");
 
         /* Broker sends CONNACK (0x20 0x02 0x00 0x00) */
@@ -1190,8 +1193,8 @@ static void test_wifi_apps(void) {
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15125u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
-        CHECK(app_l > 400u && t_strfind((const char *)mq_rx_app, app_l, "mqtt_ommesh-") >= 0,
-              "Dual-MQTT: ommesh sent JWT CONNECT");
+        CHECK(app_l > 400u && t_memfind(mq_rx_app, app_l, exp_om, sizeof(exp_om) - 1u) >= 0,
+              "Dual-MQTT: ommesh sent JWT CONNECT with new client_id");
         u32 om_ca = mc_tcp_send(ap_net, om_srv_sk, connack, 4, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, om_ca, g_hal_rx_buf, sizeof(g_hal_rx_buf));
@@ -1240,22 +1243,27 @@ static void test_wifi_apps(void) {
         u32 mct_srv_sk = app_sk;
         CHECK(mct_srv_sk != om_srv_sk, "Dual-MQTT: meshcoretel uses distinct TCP socket from ommesh");
 
-        /* Feed meshcoretel SYN|ACK -> ACK -> plain CONNECT (mqtt_meshcoretel- + meshcore/meshcore) */
+        /* Feed meshcoretel SYN|ACK -> ACK -> plain CONNECT (mct + 20 hex + meshcore/meshcore) */
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(15180u);
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15185u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        /* Keep the same three-byte prefix but change byte four for this broker. */
+        mq_node[NODE_OFF_PUB_KEY + 3u] ^= 0xFFu;
+        static const char exp_mct[] = "\x00\x17" "mct0D75508A4E0800A5D237";
         mc_wifi_rt_poll(15190u);
         CHECK_EQ(g_hal_tx_qn, 1u, "Dual-MQTT: meshcoretel sent MQTT CONNECT");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15195u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         CHECK(app_l > 40u && app_l < 120u && mq_rx_app[0] == 0x10u, "Dual-MQTT: meshcoretel CONNECT is compact plain auth");
-        CHECK(t_strfind((const char *)mq_rx_app, app_l, "mqtt_meshcoretel-") >= 0, "Dual-MQTT: meshcoretel client_id");
+        CHECK(t_memfind(mq_rx_app, app_l, exp_mct, sizeof(exp_mct) - 1u) >= 0,
+              "Dual-MQTT: meshcoretel client_id = mct + 20 hex from first 10 pubkey bytes");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "meshcore") >= 0, "Dual-MQTT: meshcoretel user/pass");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "v1_") < 0, "Dual-MQTT: meshcoretel does NOT use v1_ JWT");
+        mq_node[NODE_OFF_PUB_KEY + 3u] ^= 0xFFu;
 
         /* Feed meshcoretel CONNACK -> both brokers UP! */
         u32 mct_ca = mc_tcp_send(ap_net, mct_srv_sk, connack, 4, eth_rep);
