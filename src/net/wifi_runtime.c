@@ -136,6 +136,7 @@ static u32           g_wifi_mct_dns_saved;
 static u32           g_wifi_mct_dns_ms;
 static u32           g_wifi_mct_dns_tries;
 static u8            g_wifi_mct_dns_active;
+static u32           g_wifi_om_dns_ms;
 static u8            g_wifi_mqtt_topic[96];
 static u8            g_wifi_mqtt_json[1152];
 
@@ -358,6 +359,7 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_mct_dns_ms     = 0u;
     g_wifi_mct_dns_tries  = 0u;
     g_wifi_mct_dns_active = 0u;
+    g_wifi_om_dns_ms      = 0u;
     g_mqtt_q_tail         = 0u;
     g_wifi_mqtt_nf        = -115;
 #endif
@@ -512,6 +514,7 @@ void mc_wifi_rt_stop(void) {
     g_wifi_mct_dns_active = 0u;
     g_wifi_mct_dns_saved  = 0u;
     g_wifi_mct_dns_tries  = 0u;
+    g_wifi_om_dns_ms      = 0u;
 #endif
     void (*deinit)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_deinit);
     if (deinit) deinit();
@@ -537,10 +540,33 @@ static u32 wrt_om_ip(void) {
 #if !defined(ROLE_COMPANION)
 static void wrt_mct_dns_abort(void) {
     if (!g_wifi_mct_dns_active) return;
+    g_wifi_net.dns_xid++; /* Ignore late replies after returning the shared slot. */
     g_wifi_net.dns_result = g_wifi_mct_dns_saved;
     g_wifi_net.dns_status = (g_wifi_mct_dns_saved != 0u) ? 2u : 0u;
     g_wifi_mct_dns_active = 0u;
 }
+
+#if MC_HAS_WIFI
+static void wrt_mqtt_dns_invalidate(u32 idx, u32 now_ms) {
+    if (idx == MQTT_IDX_MESHCORETEL) {
+        g_wifi_mct_ip        = 0u;
+        g_wifi_mct_dns_tries = 0u;
+        return;
+    }
+    /* The shared resolver may currently hold another host's answer. */
+    if (g_wifi_mct_dns_active) {
+        g_wifi_mct_dns_saved = 0u;
+    } else if (g_fwf_dns_saved) {
+        g_fwf_saved_dns_ip = 0u;
+    } else {
+        g_wifi_net.dns_result = 0u;
+        g_wifi_net.dns_status = 0u;
+        g_wifi_net.dns_xid++;
+    }
+    g_wifi_dns_tries = 0u;
+    g_wifi_om_dns_ms = now_ms - 30000u;
+}
+#endif
 
 static u32 wrt_iata_valid(void) {
     const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
@@ -691,12 +717,16 @@ static void wrt_mct_dns_poll(u32 now_ms) {
         }
         u32 iv = (g_wifi_mct_dns_tries < 5u) ? 2000u : 30000u;
         if ((u32)(now_ms - g_wifi_mct_dns_ms) < iv) return;
-    } else {
-        g_wifi_mct_dns_saved  = g_wifi_net.dns_result;
-        g_wifi_mct_dns_active = 1u;
-        g_wifi_net.dns_status = 0u;
-        g_wifi_net.dns_result = 0u;
+        /* Release the shared DNS slot on timeout so the other broker can refresh. */
+        wrt_mct_dns_abort();
+        return;
     }
+    /* Give a pending primary query time to finish before sharing its slot. */
+    if (g_wifi_net.dns_status == 1u && (u32)(now_ms - g_wifi_om_dns_ms) < 2000u) return;
+    g_wifi_mct_dns_saved  = g_wifi_net.dns_result;
+    g_wifi_mct_dns_active = 1u;
+    g_wifi_net.dns_status = 0u;
+    g_wifi_net.dns_result = 0u;
     g_wifi_mct_dns_ms = now_ms;
     u32 dns_ip = wrt_pick_dns_ip(g_wifi_mct_dns_tries++);
     if (g_wifi_net.mask != 0u && dns_ip != g_wifi_net.gw &&
@@ -790,17 +820,8 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
             wrt_mqtt_drop(idx, now_ms, 5000u);
             if (++b->syn_fails >= 3u) {
                 b->syn_fails = 0u;
-                if (idx == MQTT_IDX_MESHCORETEL) {
-                    g_wifi_mct_ip        = 0u;
-                    g_wifi_mct_dns_tries = 0u;
-                }
-                /* Only recover Wi-Fi if the other broker is NOT healthy and no OTA/fwfetch is active */
-                if (g_mqtt_brk[idx ^ 1u].st != 3u && g_wifi_tcp_ota_until == 0u && g_fwf_st == FWF_IDLE) {
-                    void (*rec)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_recover);
-                    if (rec) rec();
-                    g_wifi_mac.flags &= (u8)~WIFI_FLG_PTK_VALID;
-                    g_wifi_mac.state = WIFI_ST_AUTH;
-                }
+                /* Let the gateway liveness watchdog decide when to rejoin Wi-Fi. */
+                wrt_mqtt_dns_invalidate(idx, now_ms);
             }
 #else
             wrt_mqtt_drop(idx, now_ms, 10000u);
@@ -903,12 +924,12 @@ static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
             wrt_mqtt_close_and_drop(MQTT_IDX_OMMESH, now_ms, 0u);
         }
 #if MC_HAS_WIFI
-        if (!g_wifi_mct_dns_active && g_fwf_st != FWF_DNS && g_wifi_mct_ip != 0u &&
-            (u32)(now_ms - g_wifi_dns_ms) >= 30000u) {
-            g_wifi_dns_ms = now_ms;
+        if (!g_wifi_mct_dns_active && g_fwf_st != FWF_DNS &&
+            (u32)(now_ms - g_wifi_om_dns_ms) >= 30000u) {
             u32 dns_ip = wrt_pick_dns_ip(g_wifi_dns_tries++);
             u32 elen = mc_net_build_dns_to(&g_wifi_net, dns_ip, (const u8 *)k_om_host, 12u, g_wifi_eth_tx);
             wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            g_wifi_om_dns_ms = now_ms;
         }
 #endif
     }
@@ -2450,7 +2471,10 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                 /* Firmware HTTP fetch sent a frame or owns DNS */
             } else if (wrt_om_ip() == 0u
 #if !defined(ROLE_COMPANION)
-                       && !(g_wifi_dns_tries >= 4u && wrt_broker_enabled(MQTT_IDX_MESHCORETEL))
+                       && !g_wifi_mct_dns_active
+                       && g_mqtt_brk[MQTT_IDX_MESHCORETEL].st == 0u
+                       && !((g_wifi_mct_ip != 0u || g_wifi_dns_tries >= 4u) &&
+                            wrt_broker_enabled(MQTT_IDX_MESHCORETEL))
 #endif
             ) {
 #if MC_HAS_WIFI
@@ -2466,6 +2490,9 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                         u32 elen = mc_net_build_dns_to(&g_wifi_net, dns_ip, (const u8 *)k_om_host, 12u, g_wifi_eth_tx);
                         wrt_wrap_and_tx(g_wifi_eth_tx, elen);
                     }
+#if !defined(ROLE_COMPANION)
+                    g_wifi_om_dns_ms = now_ms;
+#endif
                 }
 #endif
             } else if (!wrt_tf_poll(now_ms) && nd) {

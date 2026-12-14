@@ -1300,7 +1300,10 @@ static void test_wifi_apps(void) {
             CHECK(mq_rx_app[0] == 0x32u && t_strfind((const char *)mq_rx_app, app_l, "\"raw\":\"11AABBCC\"") >= 0,
                   "Dual-MQTT: broker received exact packet payload");
             if (app_sk == om_srv_sk)  seen_om_pkt  = 1u;
-            if (app_sk == mct_srv_sk) seen_mct_pkt = 1u;
+            if (app_sk == mct_srv_sk) {
+                seen_mct_pkt = 1u;
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            }
         }
         CHECK(seen_om_pkt && seen_mct_pkt, "Dual-MQTT: BOTH ommesh and meshcoretel sockets received packet");
 
@@ -1314,12 +1317,90 @@ static void test_wifi_apps(void) {
 
         /* Disabling ommesh drops ONLY ommesh while meshcoretel stays UP */
         g_rptr_mqtt_brokers = 0x01u;
-        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        g_hal_tx_qn = 0;
         mc_wifi_rt_poll(15400u);
         CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 0u, "Dual-MQTT: disabling ommesh drops ommesh");
         CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(0u), 3u, "Dual-MQTT: meshcoretel stays UP independently");
-        g_rptr_mqtt_brokers = 0x08u;
         t_pass("Dual-Broker MQTT (meshcoretel.ru DNS + plain auth + dual fan-out + prefs gating)");
+
+#if !defined(ARCH_ARM)
+        /* Acknowledge the queued publish so meshcoretel can remain connected. */
+        g_hal_tx_qn = 0;
+        mc_wifi_rt_poll(15500u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "Queued packet sent to meshcoretel");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15505u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15600u);
+        g_rptr_mqtt_brokers = 0x09u;
+        for (u32 round = 0u; round < 2u; round++) {
+            /* Simulate three unanswered TCP dials, with normal AP unicast traffic. */
+            u32 start = round ? 52000u : 16000u;
+            u32 idx = round ? 0u : 1u;
+            for (u32 i = 0u; i < 6u; i++) {
+                const u8 byte = 0u;
+                u32 len = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, 19999u, 19998u, &byte, 1u, eth_rep);
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                g_hal_tx_qn = 0;
+                mc_wifi_rt_poll(start + i * 5000u);
+                CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(idx), 1u - (i & 1u), "MQTT dial/backoff");
+                CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "AP association preserved");
+                if (!round) CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(0u), 3u, "meshcoretel remains up");
+            }
+            if (!round) {
+                CHECK_EQ(rd_le32(g_wifi_net + NET_OFF_DNS_RESULT), 0u, "Stale ommesh address cleared");
+                g_hal_tx_qn = 0;
+                mc_wifi_rt_poll(41100u);
+                CHECK_EQ(g_hal_tx_qn, 1u, "Refresh ommesh while meshcoretel is up");
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+                CHECK(el > 60 && eth_tmp[23] == 17u &&
+                      t_strfind((const char *)eth_tmp + 54, (u32)el - 54u, "ommesh") >= 0, "Primary DNS query");
+                u32 fin = mc_tcp_close(ap_net, mct_srv_sk, eth_rep);
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, fin, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                mc_wifi_rt_poll(41200u);
+                CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(0u), 0u, "Secondary FIN received");
+            }
+        }
+        /* With neither address known, both names must get a turn. */
+        u32 primary = 0u, secondary = 0u, redial = 0u;
+        for (u32 t = 77100u; t < 147100u; t += 1000u) {
+            g_hal_tx_qn = 0;
+            const u8 byte = 0u;
+            u32 len = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, 19999u, 19998u, &byte, 1u, eth_rep);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(t);
+            if (!g_hal_tx_qn) continue;
+            CHECK_EQ(g_hal_tx_qn, 1u, "One DNS slot at a time");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            if (el <= 60 || eth_tmp[23] != 17u) continue;
+            if (t_strfind((const char *)eth_tmp + 54, (u32)el - 54u, "meshcoretel") >= 0) secondary++;
+            if (t_strfind((const char *)eth_tmp + 54, (u32)el - 54u, "ommesh") < 0) continue;
+            primary++;
+            if (!secondary) continue;
+
+            /* Answer the primary query with a new address, using the earlier A-record fixture. */
+            u32 qlen = (u32)el - 54u;
+            CHECK(qlen <= mqsec, "DNS question fits reply");
+            memcpy(mct_dns_rsp, eth_tmp + 42u, 2u);
+            memcpy(mct_dns_rsp + 12u, eth_tmp + 54u, qlen);
+            memmove(mct_dns_rsp + 12u + qlen, mct_dns_rsp + maoff, 16u);
+            mct_dns_rsp[27u + qlen] = 5u;
+            len = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
+                                   mct_dns_rsp, 28u + qlen, eth_rep);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(t + 10u);
+            g_hal_tx_qn = 0;
+            mc_wifi_rt_poll(t + 20u);
+            CHECK(g_hal_tx_qn > 0u, "Broker dialed after DNS reply");
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            redial = el >= 54 && eth_tmp[23] == 6u && rd_le32(eth_tmp + 30u) == 0x0504A8C0u;
+            break;
+        }
+        CHECK(primary && secondary, "Both DNS names retried while offline");
+        CHECK(redial, "TCP retry uses the refreshed address");
+        t_pass("MQTT per-broker DNS refresh and link continuity");
+#endif
+        g_rptr_mqtt_brokers = 0x08u;
     }
 
     /* 7. WPA2 DEAUTH recovery from stuck EAPOL_M3 (st=5) + Group Key Rekey (GM2=0x0302) */
