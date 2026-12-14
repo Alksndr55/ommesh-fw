@@ -855,7 +855,7 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
         return;
     }
 
-    /* Status publish (on connect / explicit request, or every 300s when mqtt.status is on) */
+    /* Explicit requests bypass mqtt.status. Automatic reports include the first poll after CONNECT. */
     u32 st_en = wrt_mqtt_status_cfg_en();
     if (b->st_due != 0u || (st_en != 0u && (u32)(now_ms - b->st_ms) >= 300000u)) {
         b->st_due = 0u;
@@ -2715,12 +2715,13 @@ rx_poll:;
                             b->st        = 3u;
                             b->rx_ms     = now_ms;
                             b->conn_ms   = now_ms;
-                            b->st_ms     = now_ms;
+                            /* Use the periodic gate for the initial report too. Keep
+                             * st_due reserved for an explicit send mqtt.status. */
+                            b->st_ms     = wrt_mqtt_status_cfg_en() ? now_ms - 300000u : now_ms;
                             b->ms        = now_ms;
                             b->tx_ms     = 0u;
                             b->backoff   = 0u;
                             b->syn_fails = 0u;
-                            b->st_due    = 1u;
                             b->pkt_id    = 1u;
                             b->q_head    = g_mqtt_q_tail;
                         } else {

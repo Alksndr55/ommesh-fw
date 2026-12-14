@@ -1094,12 +1094,19 @@ static void test_wifi_apps(void) {
         u32 cseg = mc_tcp_send(ap_net, (u32)brk_sk, connack, 4, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, cseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        g_test_mqtt_flags = 0x06u; /* automatic status off, packet uplink still enabled */
         mc_wifi_rt_poll(3030u);
 
-        /* Poll 3: Immediately publishes retained QoS1 status JSON on meshcore/OMS/<KEY>/status */
+        /* A connection alone must not publish status when disabled. */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(3035u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "mqtt.status off suppresses initial status");
+        CHECK_EQ(g_wifi_mqtt_pub_cnt, 0u, "no automatic publication after CONNACK");
+        mc_wifi_rt_mqtt_request_status();
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
         mc_wifi_rt_poll(3040u);
-        CHECK_EQ(g_hal_tx_qn, 1u, "STA auto-published online status after CONNACK");
+        CHECK_EQ(g_hal_tx_qn, 1u, "manual status works with mqtt.status off");
+        g_test_mqtt_flags = 0x07u;
         /* Simulate 1st status frame lost in Wi-Fi air -> push LoRa pkt -> ARQ must hold pkt & retransmit status at +650ms! */
         CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_rx, 5, rx_meta), 1u, "LoRa RX packet queued for MQTT");
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
