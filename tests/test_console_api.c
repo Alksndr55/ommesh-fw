@@ -3751,6 +3751,75 @@ static void test_sec23_issues_33_35(void) {
                 sent2 == 1u && g_t21_tx_cap_cnt == 2u && 25050u + to_idle <= 20100u + to_dm2,
                 "dm2_tx_before_timeout");
 
+    /* 33c: MCRS peer-data SUB_SEND_PEER_DATA uses the same dynamic packet +
+     * queue/duty timeout, and refreshes ACK sent_ms on actual radio TX. */
+    {
+        u8 pcmd[32];
+        memset(pcmd, 0, sizeof(pcmd));
+        pcmd[0] = MCEP_OPCODE;
+        pcmd[1] = MCEP_SUB_SEND_PEER_DATA;
+        pcmd[2] = 1u;
+        wr_le32(pcmd + 3u, 1760000804u);
+        memcpy(pcmd + 7u, t_node_r + NODE_OFF_PUB_KEY, 6u);
+        pcmd[13] = 0xEFu;
+        pcmd[14] = 0xBEu;
+        memcpy(pcmd + 15u, "Peer", 4u);
+
+        mc_comp_txq_init(g_comp_txq);
+        mc_ack_table_init(0);
+        memset(t_duty, 0, sizeof(t_duty));
+        mc_comp_txq_bind_duty(g_comp_txq, t_duty);
+        g_t20_duty_force_wait = 0u;
+        g_t21_tx_cap_cnt = 0u;
+        wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 30000u);
+        n = t20_comp_cmd(pcmd, 19u, frame_out, sizeof(frame_out));
+        u32 peer_ack = (n >= 14u && frame_out[3] == MCEP_OPCODE &&
+                        frame_out[4] == MCEP_SUB_SEND_PEER_DATA) ? rd_le32(frame_out + 6u) : 0u;
+        u32 to_peer = (n >= 14u) ? rd_le32(frame_out + 10u) : 0u;
+        u32 peer_base = mc_radio_est_timeout_ms(t_node_c + NODE_OFF_RADIO, g_comp_tx_pkt);
+        u32 peer_wait_idle = mc_comp_txq_est_wait_ms(g_comp_txq, t_node_c, 30000u);
+        expect_cond("#33: peer-data ACK timeout uses dynamic packet estimate (not hardcoded 4000)",
+                    peer_ack != 0u && to_peer == peer_base + peer_wait_idle && to_peer != 4000u,
+                    "peer_dynamic_timeout");
+
+        /* Deplete duty cycle so peer-data packet is deferred in the queue. */
+        (void)mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt);
+        mc_comp_txq_init(g_comp_txq);
+        mc_ack_table_init(0);
+        memset(t_duty, 0, sizeof(t_duty));
+        mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
+        mc_comp_txq_bind_duty(g_comp_txq, t_duty);
+        g_t20_duty_force_wait = 0u;
+        g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+        g_t19_cad_calls = 0u; g_t19_cad_busy_left = 0u;
+        g_t21_tx_cap_cnt = 0u;
+        wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 1000u);
+        u32 peer_dw = mc_comp_txq_est_wait_ms(g_comp_txq, t_node_c, 1000u);
+        wr_le32(pcmd + 3u, 1760000805u);
+        n = t20_comp_cmd(pcmd, 19u, frame_out, sizeof(frame_out));
+        u32 peer_ack2 = (n >= 14u && frame_out[3] == MCEP_OPCODE &&
+                         frame_out[4] == MCEP_SUB_SEND_PEER_DATA) ? rd_le32(frame_out + 6u) : 0u;
+        u32 to_peer2 = (n >= 14u) ? rd_le32(frame_out + 10u) : 0u;
+        u32 peer_base2 = mc_radio_est_timeout_ms(t_node_c + NODE_OFF_RADIO, g_comp_tx_pkt);
+        expect_cond("#33: peer-data ACK timeout includes duty-cycle queue wait (> base + 6000ms)",
+                    peer_ack2 != 0u && peer_dw >= 6000u &&
+                    to_peer2 == peer_base2 + peer_dw, "peer_includes_duty_wait");
+
+        mc_comp_txq_poll(g_comp_txq, t_node_c, 1000u, t_duty, &ops33, g_comp_tx_pkt);
+        u32 peer_mid = 1000u + peer_dw - 500u;
+        mc_comp_txq_poll(g_comp_txq, t_node_c, peer_mid, t_duty, &ops33, g_comp_tx_pkt);
+        expect_cond("#33: peer-data packet still queued during duty wait",
+                    g_t21_tx_cap_cnt == 0u && peer_mid < 1000u + peer_dw, "peer_not_tx_early");
+        u32 peer_tx = 1000u + peer_dw + 50u;
+        u32 peer_sent = mc_comp_txq_poll(g_comp_txq, t_node_c, peer_tx, t_duty, &ops33, g_comp_tx_pkt);
+        u32 peer_sent_ms = 0u;
+        u8 peer_pub32[32];
+        u32 peer_matched = mc_ack_table_match(0, peer_ack2, &peer_sent_ms, peer_pub32);
+        expect_cond("#33: peer-data ACK sent_ms refreshed on actual TX (real radio RTT, not queue time)",
+                    peer_sent == 1u && g_t21_tx_cap_cnt == 1u &&
+                    peer_matched == 1u && peer_sent_ms == peer_tx, "peer_ack_sent_ms_refreshed");
+    }
+
     /* --- Issue #35: Repeater Wi-Fi autostart retries after init error & reports in status --- */
     {
         u8 wout[160];

@@ -625,6 +625,7 @@ void mc_comp_txq_cancel_periodic(McCompTxQueue *q, u32 kinds);
 void mc_comp_txq_init(McCompTxQueue *q);
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
+u32  mc_comp_txq_est_timeout_ms(const McCompTxQueue *q, const NodeState *node, const Packet *pkt);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
 u32  mc_comp_txq_push_delayed(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms);
 u32  mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks);

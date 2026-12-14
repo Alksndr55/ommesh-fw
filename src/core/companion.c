@@ -59,10 +59,7 @@ static inline u32 cmp_txq_full(void) {
 
 /* Estimate total ACK timeout including pending TX queue & duty-cycle wait (#33) */
 static u32 cmp_est_tx_timeout_ms(const NodeState *node, const Packet *pkt) {
-    u32 base = mc_radio_est_timeout_ms(&node->radio, pkt);
-    u32 qwait = mc_comp_txq_est_wait_ms(&g_comp_txq, node, node->uptime_ms);
-    if (qwait > 0xFFFFFFFFu - base) return 0xFFFFFFFFu;
-    return base + qwait;
+    return mc_comp_txq_est_timeout_ms(&g_comp_txq, node, pkt);
 }
 
 static void emit_contact_record(CompWriter *w, const CompContact *c) {

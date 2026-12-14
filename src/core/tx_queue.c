@@ -969,6 +969,14 @@ u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 n
     return sim_now - now_ms;
 }
 
+u32 mc_comp_txq_est_timeout_ms(const McCompTxQueue *q, const NodeState *node, const Packet *pkt) {
+    if (!node || !pkt) return 0u;
+    u32 base = mc_radio_est_timeout_ms(&node->radio, pkt);
+    u32 qwait = q ? mc_comp_txq_est_wait_ms(q, node, node->uptime_ms) : 0u;
+    if (qwait > 0xFFFFFFFFu - base) return 0xFFFFFFFFu;
+    return base + qwait;
+}
+
 static u32 comp_txq_push_ex(McCompTxQueue *q, const Packet *pkt, u32 ack_crc, u32 send_at_ms) {
     if (!q || !pkt) return 0u;
     if (q->count >= MC_COMP_TXQ_CAP) {

@@ -433,6 +433,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         u32 ack_u32 = mc_rd_le32(digest);
         (void)peer_pub;
         mc_ack_table_add(NULL, ack_u32, node->uptime_ms, dst6);
+        u32 timeout_ms = 4000u;
 
         u8 sent_flag = 1u; /* default FLOOD */
 #if !defined(ROLE_REPEATER)
@@ -476,6 +477,8 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
                 hash_fn(txp, ph);
                 seen_fn(&node->seen, ph);
             }
+            if (txq) txq->staged_ack = ack_u32;
+            timeout_ms = mc_comp_txq_est_timeout_ms(txq, node, txp);
             node->flags |= NODE_FLAG_TX_PENDING;
         }
 #else
@@ -487,7 +490,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         out[1] = MCEP_SUB_SEND_PEER_DATA;
         out[2] = sent_flag;
         memcpy(out + 3, digest, 4);
-        mc_wr_le32(out + 7, 4000u);
+        mc_wr_le32(out + 7, timeout_ms);
         return 11u;
     }
 
