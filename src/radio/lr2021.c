@@ -172,6 +172,19 @@ static u32 lr_select_bw(u32 bw_hz, u8 *out_code) {
     return best_hz;
 }
 
+static u32 lr_apply_mod_params(u8 cr) {
+    if (cr < 5u) cr = 5u;
+    if (cr > 8u) cr = 8u;
+    u8 sf = lr_cfg.sf;
+    if (sf < 5u)  sf = 5u;
+    if (sf > 12u) sf = 12u;
+    u8 bwc = 0u;
+    u32 eff_bw = lr_select_bw(lr_cfg.bw_hz, &bwc);
+    u8 ldro = (((1u << sf) * 125u) >= (eff_bw << 1)) ? 1u : 0u;
+    u8 mod[2] = { (u8)((sf << 4) | bwc), (u8)(((cr - 4u) << 4) | ldro) };
+    return lr_write(LR2021_CMD_SET_LORA_MOD_PARAMS, mod, 2u);
+}
+
 static u32 lr_calibrate_front_end(u32 freq_hz) {
     u32 fe_val = mc_udiv32(freq_hz + 2000000u, 4000000u);
     if (freq_hz > 1500000000u) fe_val |= 0x8000u;
@@ -266,18 +279,10 @@ u32 lr2021_init(const RadioParams *cfg) {
     mc_wr_be32(fb4, lr_cfg.freq_hz);
     if ((err = lr_write(LR2021_CMD_SET_RF_FREQUENCY, fb4, 4u)) != 0u) return err;
 
-    u8 bwc  = 0u;
-    u32 eff_bw = lr_select_bw(lr_cfg.bw_hz, &bwc);
-    lr_cfg.bw_hz = eff_bw;
-    lr_update_rx_timeouts(eff_bw);
+    lr_cfg.bw_hz = lr_select_bw(lr_cfg.bw_hz, 0);
+    lr_update_rx_timeouts(lr_cfg.bw_hz);
     lr_reset_rx_activity();
-    u8 sf   = lr_cfg.sf;
-    u8 ldro = (((1u << sf) * 125u) >= (eff_bw << 1)) ? 1u : 0u;
-    u8 cr   = lr_cfg.cr;
-    if (cr < 5u) cr = 5u;
-    if (cr > 8u) cr = 8u;
-    u8 mod[2] = { (u8)((sf << 4) | bwc), (u8)(((cr - 4u) << 4) | ldro) };
-    if ((err = lr_write(LR2021_CMD_SET_LORA_MOD_PARAMS, mod, 2u)) != 0u) return err;
+    if ((err = lr_apply_mod_params(lr_cfg.cr)) != 0u) return err;
 
     u8 sw = LR_SYNC_WORD_PRIVATE;
     if ((err = lr_write(LR2021_CMD_SET_LORA_SYNCWORD, &sw, 1u)) != 0u) return err;
@@ -316,8 +321,12 @@ u32 lr2021_set_rx(void) {
     return lr_write(LR2021_CMD_SET_RX, cont, 3u);
 }
 
-u32 lr2021_tx(const u8 *buf, u32 len) {
+static u32 lr_tx_common(const u8 *buf, u32 len, u8 cr) {
     if (!buf || len == 0u || len > 255u) return 3u;
+    if (cr < 5u) cr = 5u;
+    if (cr > 8u) cr = 8u;
+    RadioParams eff_cfg = lr_cfg;
+    eff_cfg.cr = cr;
     u32 err = lr_standby();
     if (err != 0u) return err;
     if ((err = lr_write(LR2021_CMD_CLEAR_TX_FIFO, 0, 0u)) != 0u) return err;
@@ -335,7 +344,7 @@ u32 lr2021_tx(const u8 *buf, u32 len) {
     if ((err = lr_clear_irq(0xFFFFFFFFu)) != 0u) return err;
     /* Software deadline from the actual airtime (Rust ref: airtime*3/2 + 100 ms);
      * the old fixed 5000 ms aborted any frame with airtime > 5 s. */
-    u32 tx_to_ms = mc_radio_airtime_ms(&lr_cfg, len);
+    u32 tx_to_ms = mc_radio_airtime_ms(&eff_cfg, len);
     if (tx_to_ms == 0u) tx_to_ms = 1000u;
     tx_to_ms += (tx_to_ms >> 1) + 100u;
     if (tx_to_ms > 240000u) tx_to_ms = 240000u;
@@ -382,6 +391,41 @@ u32 lr2021_tx(const u8 *buf, u32 len) {
     lr_standby();
     hal_radio_fem_mode(1u);
     return (irq & LR_IRQ_TX_DONE) ? 0u : 4u;
+}
+
+u32 lr2021_tx(const u8 *buf, u32 len) {
+    return lr_tx_common(buf, len, lr_cfg.cr);
+}
+
+u32 lr2021_tx_cr(const u8 *buf, u32 len, u8 cr) {
+    if (!buf || len == 0u || len > 255u) return 3u;
+    if (cr < 5u) cr = 5u;
+    if (cr > 8u) cr = 8u;
+    u8 base_cr = lr_cfg.cr;
+    if (base_cr < 5u) base_cr = 5u;
+    if (base_cr > 8u) base_cr = 8u;
+
+    u32 rc = 0u;
+    if (cr == base_cr) {
+        rc = lr_tx_common(buf, len, cr);
+    } else {
+        rc = lr_standby();
+        if (rc == 0u) rc = lr_apply_mod_params(cr);
+        if (rc == 0u) rc = lr_tx_common(buf, len, cr);
+    }
+
+    /* Restore the configured base modulation profile and continuous RX
+     * after either success or failure. */
+    u32 restore_err = lr_standby();
+    if (restore_err == 0u && cr != base_cr) {
+        restore_err = lr_apply_mod_params(base_cr);
+    }
+    u32 rx_err = lr2021_set_rx();
+    if (rc == 0u) {
+        if (restore_err != 0u) rc = restore_err;
+        else if (rx_err != 0u) rc = rx_err;
+    }
+    return rc;
 }
 
 i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {

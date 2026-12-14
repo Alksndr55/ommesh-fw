@@ -567,6 +567,7 @@ typedef struct {
     u8     cad_retries;
     u8     active;
     u8     sending_attempts; /* 0 = primary TX, 1..3 = PR #2670 resend attempt */
+    u8     cr;               /* queued packet effective CR (0 = configured base CR) */
 } McTxItem;
 
 typedef struct {
@@ -603,6 +604,9 @@ void mc_txq_init(McTxQueue *q);
 void mc_txq_set_resend_busy_cb(McTxQueue *q, u32 (*cb)(void));
 void mc_txq_set_rx_busy_cb(u32 (*cb)(u32 now_ms));
 void mc_txq_set_rssi_cb(i32 (*cb)(void));
+/* Transactional CR transmission: callback must restore configured base CR and RX
+ * even on failure. Used only for forwarded packets with a queued dynamic CR. */
+void mc_txq_set_tx_cr_cb(u32 (*cb)(const u8 *buf, u32 len, u8 cr));
 u32  mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt);
 u32  mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act, u32 enc_len);
 u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,

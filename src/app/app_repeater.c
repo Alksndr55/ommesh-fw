@@ -73,8 +73,8 @@ static u32 rep_tx_resend_busy_cb(void) {
     return mc_radio_channel_active(mc_stats_get_noise_floor());
 }
 
-static u32 rep_tx_send_cb(const u8 *buf, u32 len) {
-    u32 rc = app_rt_radio_tx(buf, len);
+static u32 rep_tx_send_cr_cb(const u8 *buf, u32 len, u8 cr) {
+    u32 rc = cr ? app_rt_radio_tx_cr(buf, len, cr) : app_rt_radio_tx(buf, len);
 #if MC_HAS_WIFI
     if (rc == 0u) {
         i32 (*mp)(const u8 *, u32, u32) = (i32 (*)(const u8 *, u32, u32))mc_weak_ptr((void *)mc_wifi_rt_mqtt_push);
@@ -82,6 +82,10 @@ static u32 rep_tx_send_cb(const u8 *buf, u32 len) {
     }
 #endif
     return rc;
+}
+
+static u32 rep_tx_send_cb(const u8 *buf, u32 len) {
+    return rep_tx_send_cr_cb(buf, len, 0u);
 }
 
 static void rep_tx_rx_cb(void) { app_rt_radio_set_rx(); }
@@ -129,12 +133,6 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     u32 do_lbt = (check_cad != 0u) ? 1u : 0u;
     u32 af = 0u;
     if (check_duty) {
-#if !MC_HAS_WIFI
-        if (g_cli_prefs.dyncr) {
-            mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
-            air = mc_radio_airtime_ms(&g_node_state.radio, len);
-        }
-#endif
         af = mc_rptr_get_af();
         if (do_lbt) {
             u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, 0u, af);
@@ -712,7 +710,6 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     /* 5. Flood / Direct Forwarding */
     g_pkt.path_len = fwd_plen;
     if (route_act >= ROUTE_FORWARD_FLOOD) {
-        if (g_cli_prefs.dyncr) mc_radio_dynamic_cr(&g_node_state.radio, g_pkt.snr);
         if (g_bridge_en != 0u) mc_bridge_wrap(&g_bridge, &g_pkt, g_frm_out, 250u);
         u32 delay_ms = mc_txq_calc_delay_ms(&g_node_state, &g_pkt, route_act, raw_len + 4u);
         u8 qflags = (u8)(MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD);
@@ -901,6 +898,7 @@ void role_init_defaults(NodeState *n) {
                    sizeof(n->node_name));
     mc_txq_init(&g_txq);
     mc_txq_set_resend_busy_cb(&g_txq, rep_tx_resend_busy_cb);
+    mc_txq_set_tx_cr_cb(rep_tx_send_cr_cb);
     memset(&g_persist_retry, 0, sizeof(g_persist_retry));
 #if MC_HAS_WIFI
     mc_spool_server_init(&g_spool_server);

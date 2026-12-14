@@ -17,6 +17,7 @@ extern void hal_delay_ms(u32 ms);
 u32  sx1262_init(const RadioParams *cfg);
 u32  sx1262_set_rx(void);
 u32  sx1262_tx(const u8 *buf, u32 len);
+u32  sx1262_tx_cr(const u8 *buf, u32 len, u8 cr);
 i32  sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 u32  sx1262_cad(void);
 u32  sx1262_cad_timeout_ms(const RadioParams *cfg);
@@ -30,6 +31,7 @@ u32  sx1262_sleep(void);
 u32  lr2021_init(const RadioParams *cfg);
 u32  lr2021_set_rx(void);
 u32  lr2021_tx(const u8 *buf, u32 len);
+u32  lr2021_tx_cr(const u8 *buf, u32 len, u8 cr);
 i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 u32  lr2021_cad(void);
 u32  lr2021_cad_timeout_ms(const RadioParams *cfg);
@@ -45,6 +47,7 @@ u32  lr2021_sleep(void);
 #define mc_radio_init           lr2021_init
 #define mc_radio_set_rx         lr2021_set_rx
 #define mc_radio_tx             lr2021_tx
+#define mc_radio_tx_cr          lr2021_tx_cr
 #define mc_radio_poll_rx        lr2021_poll_rx
 #define mc_radio_cad            lr2021_cad
 #define mc_radio_cad_timeout_ms lr2021_cad_timeout_ms
@@ -58,6 +61,7 @@ u32  lr2021_sleep(void);
 #define mc_radio_init           sx1262_init
 #define mc_radio_set_rx         sx1262_set_rx
 #define mc_radio_tx             sx1262_tx
+#define mc_radio_tx_cr          sx1262_tx_cr
 #define mc_radio_poll_rx        sx1262_poll_rx
 #define mc_radio_cad            sx1262_cad
 #define mc_radio_cad_timeout_ms sx1262_cad_timeout_ms

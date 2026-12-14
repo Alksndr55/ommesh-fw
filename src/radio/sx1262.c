@@ -172,6 +172,19 @@ static u32 sx_select_bw(u32 bw_hz, u8 *out_code) {
     return eff;
 }
 
+static u32 sx_apply_mod_params(u8 cr) {
+    u8 sf = sx_cfg.sf;
+    if (sf < 5u)  sf = 5u;
+    if (sf > 12u) sf = 12u;
+    if (cr < 5u)  cr = 5u;
+    if (cr > 8u)  cr = 8u;
+    u8 bw_code = 0u;
+    u32 eff_bw = sx_select_bw(sx_cfg.bw_hz, &bw_code);
+    u8 ldro = ((1000u << sf) >= (eff_bw << 4)) ? 1u : 0u;
+    u8 mod[4] = { sf, bw_code, (u8)(cr - 4u), ldro };
+    return sx_cmd(SX1262_CMD_SET_MODULATION_PARAMS, mod, 4u);
+}
+
 static u32 sx_calibrate_image(u32 f) {
     u8 img[2];
     if      (f > 900000000u) { img[0] = 0xE1u; img[1] = 0xE9u; }
@@ -260,16 +273,10 @@ u32 sx1262_init(const RadioParams *cfg) {
     if (sx_cmd(SX1262_CMD_SET_RF_FREQUENCY, frf_b, 4u) != 0u) return 2u;
 
     /* SET_MODULATION_PARAMS using effective Semtech BW (#27) */
-    u8 bw_code = 0u;
-    u32 eff_bw = sx_select_bw(sx_cfg.bw_hz, &bw_code);
-    sx_cfg.bw_hz = eff_bw;
-    sx_update_rx_timeouts(eff_bw);
+    sx_cfg.bw_hz = sx_select_bw(sx_cfg.bw_hz, 0);
+    sx_update_rx_timeouts(sx_cfg.bw_hz);
     sx_reset_rx_activity();
-    u8 sf = sx_cfg.sf;
-    u8 cr = (u8)(sx_cfg.cr - 4u);
-    u8 ldro = ((1000u << sf) >= (eff_bw << 4)) ? 1u : 0u;
-    u8 mod[4] = { sf, bw_code, cr, ldro };
-    if (sx_cmd(SX1262_CMD_SET_MODULATION_PARAMS, mod, 4u) != 0u) return 2u;
+    if (sx_apply_mod_params(sx_cfg.cr) != 0u) return 2u;
 
     if (sx_set_pkt_params(255u) != 0u) return 2u;
 
@@ -320,8 +327,12 @@ u32 sx1262_set_rx(void) {
     return sx_cmd(SX1262_CMD_SET_RX, cont, 3u);
 }
 
-u32 sx1262_tx(const u8 *buf, u32 len) {
+static u32 sx_tx_common(const u8 *buf, u32 len, u8 cr) {
     if (!buf || len == 0u || len > MC_MAX_TRANS_UNIT) return 1u;
+    if (cr < 5u) cr = 5u;
+    if (cr > 8u) cr = 8u;
+    RadioParams eff_cfg = sx_cfg;
+    eff_cfg.cr = cr;
 
     if (sx_set_standby() != 0u) return 2u;
     if (sx_set_pkt_params((u8)len) != 0u) return 2u;
@@ -342,7 +353,7 @@ u32 sx1262_tx(const u8 *buf, u32 len) {
     /* Hardware deadline from the actual airtime (Rust ref: airtime*3/2 + 100 ms).
      * A hard 5000 ms deadline silently aborted any packet with airtime > 5 s
      * (SF12/BW62.5: even a short frame; narrow BW + SF11/12; long SF12/BW125 texts). */
-    u32 tx_to_ms = mc_radio_airtime_ms(&sx_cfg, len);
+    u32 tx_to_ms = mc_radio_airtime_ms(&eff_cfg, len);
     if (tx_to_ms == 0u) tx_to_ms = 1000u;   /* cfg not ready: conservative fallback */
     tx_to_ms += (tx_to_ms >> 1) + 100u;
     if (tx_to_ms > 240000u) tx_to_ms = 240000u;
@@ -403,6 +414,41 @@ u32 sx1262_tx(const u8 *buf, u32 len) {
     /* SX1262 auto-returns to STDBY_RC after TX_DONE; callers invoke radio_set_rx()
      * once immediately afterwards (eliminating the redundant double SetRx bounce). */
     return (irq & SX1262_IRQ_TX_DONE) ? 0u : 2u;
+}
+
+u32 sx1262_tx(const u8 *buf, u32 len) {
+    return sx_tx_common(buf, len, sx_cfg.cr);
+}
+
+u32 sx1262_tx_cr(const u8 *buf, u32 len, u8 cr) {
+    if (!buf || len == 0u || len > MC_MAX_TRANS_UNIT) return 1u;
+    if (cr < 5u) cr = 5u;
+    if (cr > 8u) cr = 8u;
+    u8 base_cr = sx_cfg.cr;
+    if (base_cr < 5u) base_cr = 5u;
+    if (base_cr > 8u) base_cr = 8u;
+
+    u32 rc = 0u;
+    if (cr == base_cr) {
+        rc = sx_tx_common(buf, len, cr);
+    } else {
+        rc = sx_set_standby();
+        if (rc == 0u) rc = sx_apply_mod_params(cr);
+        if (rc == 0u) rc = sx_tx_common(buf, len, cr);
+    }
+
+    /* Restore the configured base modulation profile and continuous RX
+     * after either success or failure. */
+    u32 restore_err = sx_set_standby();
+    if (restore_err == 0u && cr != base_cr) {
+        restore_err = sx_apply_mod_params(base_cr);
+    }
+    u32 rx_err = sx1262_set_rx();
+    if (rc == 0u) {
+        if (restore_err != 0u) rc = restore_err;
+        else if (rx_err != 0u) rc = rx_err;
+    }
+    return rc;
 }
 
 i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {

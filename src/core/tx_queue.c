@@ -34,6 +34,7 @@ u32 g_rptr_txq_len;
 
 static u32 (*s_txq_rx_busy_cb)(u32 now_ms);
 static i32 (*s_txq_rssi_cb)(void);
+static u32 (*s_txq_tx_cr_cb)(const u8 *buf, u32 len, u8 cr);
 static u32   s_txq_prng;
 
 static u32 txq_rand_u32(u32 mix) {
@@ -213,6 +214,10 @@ void mc_txq_set_rssi_cb(i32 (*cb)(void)) {
     s_txq_rssi_cb = cb;
 }
 
+void mc_txq_set_tx_cr_cb(u32 (*cb)(const u8 *buf, u32 len, u8 cr)) {
+    s_txq_tx_cr_cb = cb;
+}
+
 u32 mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt) {
     u32 att = (attempt > 0u) ? (u32)attempt : 1u;
     u32 w = MC_TXQ_RESEND_FIXED_MS + (airtime_ms << 1) + MC_TXQ_RESEND_MARGIN_MS +
@@ -224,6 +229,14 @@ u32 mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt) {
 static inline u32 txq_pkt_is_direct(const Packet *pkt) {
     u8 route = pkt->header & MC_PH_ROUTE_MASK;
     return (route == MC_ROUTE_DIRECT || route == MC_ROUTE_TRANSPORT_DIRECT) ? 1u : 0u;
+}
+
+/* Dynamic CR applies only to forwarded RX packets (their Packet.snr is the
+ * received SNR) and never changes the persistent/configured radio profile. */
+static u8 txq_effective_cr(const NodeState *node, const Packet *pkt, u8 flags) {
+    if (!node || !pkt || !s_txq_tx_cr_cb || !g_cli_prefs.dyncr ||
+        (flags & MC_TXQ_FLAG_FWD) == 0u) return 0u;
+    return mc_radio_dynamic_cr(&node->radio, pkt->snr);
 }
 
 static inline u32 txq_pkt_is_ack_like(const Packet *pkt) {
@@ -357,7 +370,13 @@ static u32 txq_is_retry_match(const Packet *rx, const Packet *queued) {
 u32 mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act, u32 enc_len) {
     if (!node || !pkt) return 0u;
     mc_cli_prefs_ensure_init();
-    u32 air_ms = mc_radio_airtime_ms(&node->radio, (enc_len > 0u) ? enc_len : ((u32)pkt->payload_len + 8u));
+    RadioParams eff_cfg = node->radio;
+    if (route_act == ROUTE_FORWARD_FLOOD || route_act == ROUTE_FORWARD_DIRECT ||
+        route_act == ROUTE_FORWARD_TRACE) {
+        u8 cr = txq_effective_cr(node, pkt, MC_TXQ_FLAG_FWD);
+        if (cr != 0u) eff_cfg.cr = cr;
+    }
+    u32 air_ms = mc_radio_airtime_ms(&eff_cfg, (enc_len > 0u) ? enc_len : ((u32)pkt->payload_len + 8u));
     if (air_ms == 0u) air_ms = 50u;
     if (air_ms > 10000u) air_ms = 10000u;
 
@@ -393,6 +412,7 @@ static void txq_release_item(McTxQueue *q, McTxItem *it) {
     it->sending_attempts = 0u;
     it->cad_busy_start   = 0u;
     it->flags            = 0u;
+    it->cr               = 0u;
     if (q->count > 0u) q->count--;
     txq_sync_len(q);
 }
@@ -422,6 +442,7 @@ u32 mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
                    const u8 *hash8, u32 now_ms, u32 delay_ms, u8 flags,
                    void (*log_write)(const u8 *buf, u32 len)) {
     if (!q || !pkt) return 0u;
+    mc_cli_prefs_ensure_init();
     McTxItem *slot = NULL;
     for (u32 i = 0u; i < MC_TXQ_CAP; i++) {
         if (!q->items[i].active) {
@@ -449,10 +470,13 @@ u32 mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
         memset(slot->hash8, 0, MC_MAX_HASH_SIZE);
     }
     slot->send_at_ms       = now_ms + delay_ms;
+    slot->cr               = node ? txq_effective_cr(node, pkt, flags) : 0u;
 
     u32 wait_budget = MC_TXQ_CAD_MIN_WAIT_MS;
     if (node) {
-        u32 est_air = mc_radio_airtime_ms(&node->radio, (u32)pkt->payload_len + 8u);
+        RadioParams eff_cfg = node->radio;
+        if (slot->cr != 0u) eff_cfg.cr = slot->cr;
+        u32 est_air = mc_radio_airtime_ms(&eff_cfg, (u32)pkt->payload_len + 8u);
         u32 scaled = est_air << 2;
         if (scaled > wait_budget) wait_budget = scaled;
         if (wait_budget > MC_TXQ_CAD_MAX_WAIT_MS) wait_budget = MC_TXQ_CAD_MAX_WAIT_MS;
@@ -506,6 +530,8 @@ u32 mc_txq_enqueue_direct_ack(McTxQueue *q, NodeState *node, const Packet *pkt,
             memset(&tmp, 0, PKT_OFF_PATH);
             tmp.header = (u8)((MC_PT_MULTIPART << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
             tmp.path_len = pkt->path_len;
+            tmp.snr = pkt->snr;
+            tmp.rssi = pkt->rssi;
             if (pbytes > 0u) memcpy(tmp.path, pkt->path, pbytes);
             tmp.payload[0] = (u8)((extra << 4) | MC_PT_ACK);
             memcpy(tmp.payload + 1u, ack_pay, ack_len);
@@ -523,6 +549,8 @@ u32 mc_txq_enqueue_direct_ack(McTxQueue *q, NodeState *node, const Packet *pkt,
     memset(&tmp, 0, PKT_OFF_PATH);
     tmp.header = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
     tmp.path_len = pkt->path_len;
+    tmp.snr = pkt->snr;
+    tmp.rssi = pkt->rssi;
     if (pbytes > 0u) memcpy(tmp.path, pkt->path, pbytes);
     memcpy(tmp.payload, ack_pay, ack_len);
     tmp.payload_len = ack_len;
@@ -640,7 +668,10 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
         return 0u;
     }
     u32 len = (u32)n;
-    u32 air = mc_radio_airtime_ms(&node->radio, len);
+    RadioParams eff_cfg = node->radio;
+    u32 use_cr = s_txq_tx_cr_cb && best->cr && best->cr != node->radio.cr;
+    if (use_cr) eff_cfg.cr = best->cr;
+    u32 air = mc_radio_airtime_ms(&eff_cfg, len);
 
     mc_cli_prefs_ensure_init();
     u32 is_resend = (best->sending_attempts > 0u) ? 1u : 0u;
@@ -761,8 +792,9 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
 
     /* 4. Transmit over radio and account TX / FWD only on TX_DONE (#10) */
     if (ops->led_set && (node->flags & NODE_FLAG_LED_OFF) == 0u) ops->led_set(1u);
-    u32 rc = ops->radio_tx(raw, len);
-    if (ops->radio_set_rx) ops->radio_set_rx();
+    u32 rc = (use_cr != 0u) ? s_txq_tx_cr_cb(raw, len, best->cr)
+                            : ops->radio_tx(raw, len);
+    if (!use_cr && ops->radio_set_rx) ops->radio_set_rx();
     if (ops->led_set) ops->led_set(0u);
 
     if (rc == 0u) {

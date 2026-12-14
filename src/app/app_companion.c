@@ -85,12 +85,6 @@ static u32 comp_periodic_inhibited(void) {
 static void comp_flush_pending_tx(void) {
     if (g_comp_txq.periodic_head && comp_periodic_inhibited())
         mc_comp_txq_cancel_periodic(&g_comp_txq, MC_COMP_ADV_LOCAL | MC_COMP_ADV_FLOOD);
-#if !MC_HAS_WIFI
-    if (g_cli_prefs.dyncr &&
-        (g_comp_txq.count != 0u || (g_node_state.flags & NODE_FLAG_TX_PENDING) != 0u)) {
-        mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
-    }
-#endif
     if (mc_comp_txq_poll(&g_comp_txq, &g_node_state, hal_millis(), g_duty_st,
                          &g_comp_tx_ops, &g_comp_tx_pkt) != 0u) {
         g_last_tx_ms = hal_millis();

@@ -23,6 +23,10 @@ u32 mock_millis;
 
 u8  mock_last_freq[4];
 u8  mock_last_mod[4];
+u8  mock_tx_mod[4];
+u32 mock_mod_writes;
+u32 mock_tx_count;
+u32 mock_set_rx_count;
 u8  mock_last_pa[4];
 u8  mock_last_txp[4];
 u8  mock_last_cad[8];
@@ -52,6 +56,10 @@ void mock_hal_reset(void) {
     mock_millis = 0;
     memset(mock_last_freq, 0, sizeof(mock_last_freq));
     memset(mock_last_mod, 0, sizeof(mock_last_mod));
+    memset(mock_tx_mod, 0, sizeof(mock_tx_mod));
+    mock_mod_writes = 0u;
+    mock_tx_count = 0u;
+    mock_set_rx_count = 0u;
     memset(mock_last_pa, 0, sizeof(mock_last_pa));
     memset(mock_last_txp, 0, sizeof(mock_last_txp));
     memset(mock_last_cad, 0, sizeof(mock_last_cad));
@@ -170,7 +178,11 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         if (len >= 6) memcpy(mock_last_freq, tx + 2, 4);
         break;
     case LR2021_CMD_SET_LORA_MOD_PARAMS:
-        if (len >= 4) memcpy(mock_last_mod, tx + 2, 2);
+        if (len >= 4) {
+            memset(mock_last_mod, 0, sizeof(mock_last_mod));
+            memcpy(mock_last_mod, tx + 2, 2);
+            mock_mod_writes++;
+        }
         break;
     case LR2021_CMD_SET_LORA_SYNCWORD:
         if (len >= 3) mock_last_sync = tx[2];
@@ -185,10 +197,15 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         if (len >= 9) memcpy(mock_last_cad, tx + 2, 7);
         break;
     case LR2021_CMD_SET_TX:
+        memcpy(mock_tx_mod, mock_last_mod, 2);
+        mock_tx_count++;
         mock_irq_flags = mock_tx_irq;
         break;
     case LR2021_CMD_SET_LORA_CAD:
         mock_irq_flags = mock_cad_irq;
+        break;
+    case LR2021_CMD_SET_RX:
+        mock_set_rx_count++;
         break;
     default:
         break;
@@ -217,6 +234,11 @@ u32 mock_reg_rxgain;
 u32 mock_reg_ocp;
 u32 mock_reg_patch;
 u32 mock_reg_rx_crc = 0x10;
+u8  mock_last_mod[4];
+u8  mock_tx_mod[4];
+u32 mock_mod_writes;
+u32 mock_tx_count;
+u32 mock_set_rx_count;
 u32 mock_tx_len;
 u8  mock_tx_buf[256];
 u32 mock_rx_len;
@@ -242,6 +264,11 @@ void mock_hal_reset_state(void) {
     mock_reg_ocp = 0;
     mock_reg_patch = 0;
     mock_reg_rx_crc = 0x10;
+    memset(mock_last_mod, 0, sizeof(mock_last_mod));
+    memset(mock_tx_mod, 0, sizeof(mock_tx_mod));
+    mock_mod_writes = 0u;
+    mock_tx_count = 0u;
+    mock_set_rx_count = 0u;
     mock_tx_len = 0;
     mock_rx_len = 0;
     mock_pkt_rssi = 0;
@@ -297,6 +324,19 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         break;
     case SX1262_CMD_SET_RF_FREQUENCY:
         if (len >= 5) mock_rf_freq = rd_be32(tx + 1);
+        break;
+    case SX1262_CMD_SET_MODULATION_PARAMS:
+        if (len >= 5) {
+            memcpy(mock_last_mod, tx + 1, 4);
+            mock_mod_writes++;
+        }
+        break;
+    case SX1262_CMD_SET_TX:
+        memcpy(mock_tx_mod, mock_last_mod, 4);
+        mock_tx_count++;
+        break;
+    case SX1262_CMD_SET_RX:
+        mock_set_rx_count++;
         break;
     case SX1262_CMD_CALIBRATE_IMAGE:
         if (len >= 3) { mock_img_cal[0] = tx[1]; mock_img_cal[1] = tx[2]; }

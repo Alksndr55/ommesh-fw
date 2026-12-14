@@ -344,6 +344,7 @@ static inline u32  app_rt_radio_cad(void)         { return mc_radio_cad(); }
 static inline void app_rt_radio_agc_reset(void)   { mc_radio_agc_reset(); }
 static inline void app_rt_radio_set_rx(void)      { (void)mc_radio_set_rx(); }
 static inline u32  app_rt_radio_tx(const u8 *buf, u32 len) { return mc_radio_tx(buf, len); }
+static inline u32  app_rt_radio_tx_cr(const u8 *buf, u32 len, u8 cr) { return mc_radio_tx_cr(buf, len, cr); }
 
 void app_rt_strlcpy(u8 *dst, const char *src, u32 cap);
 u32  app_rt_cstrlen(const char *s);
