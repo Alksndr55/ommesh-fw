@@ -113,7 +113,7 @@ i32 _app_fl_read(void *ctx, u32 addr, u8 *out, u32 len) {
         memcpy(out, src, len);
         return MC_FL_OK;
     }
-    hal_flash_read(addr, out, len);
+    if (hal_flash_read(addr, out, len) != 0u) return MC_FL_ERR;
     return MC_FL_OK;
 }
 
@@ -125,7 +125,7 @@ i32 _app_fl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
         for (u32 i = 0; i < len; i++) dst[i] &= src[i];
         return MC_FL_OK;
     }
-    hal_flash_write(addr, src, len);
+    if (hal_flash_write(addr, src, len) != 0u) return MC_FL_ERR;
     return MC_FL_OK;
 }
 
@@ -140,7 +140,7 @@ i32 _app_fl_erase(void *ctx, u32 addr, u32 len) {
     i32 rem = (i32)len;
     while (rem > 0) {
         hal_wdt_feed();
-        (void)hal_flash_erase_sector(addr);
+        if (hal_flash_erase_sector(addr) != 0u) return MC_FL_ERR;
         addr += OTA_SECTOR_SIZE;
         rem  -= (i32)OTA_SECTOR_SIZE;
     }

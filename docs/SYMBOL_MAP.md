@@ -30,9 +30,9 @@
 | `hal` | `i2c_c6.S` | — | 531 | — |
 | `hal` | `i2c_display.S` | — | — | 1421 |
 | `hal` | `i2c_s3.S` | — | — | 517 |
-| `hal` | `nvmc_rng.S` | 622 | — | — |
+| `hal` | `nvmc_rng.S` | 641 | — | — |
 | `hal` | `ota_sram.S` | 138 | — | — |
-| `hal` | `qspi.S` | 371 | — | — |
+| `hal` | `qspi.S` | 384 | — | — |
 | `hal` | `rng_flash.S` | — | 1533 | 2180 |
 | `hal` | `sd/sd_ble_alert_notify.inc` | 105 | — | — |
 | `hal` | `sd/sd_ble_init.inc` | 819 | — | — |
@@ -164,7 +164,7 @@
 | `g_xt_irq_btbb` | data | — | — | `startup.S:L144` |
 | `g_xt_irq_cnt` | data | — | — | `startup.S:L140` |
 | `g_xt_irq_rwble` | data | — | — | `startup.S:L142` |
-| `hal_batt_ema_reset` | func | `nvmc_rng.S:L502-L510` (9L) | `rng_flash.S:L212-L214` (3L) | `rng_flash.S:L917-L925` (9L) |
+| `hal_batt_ema_reset` | func | `nvmc_rng.S:L521-L529` (9L) | `rng_flash.S:L212-L214` (3L) | `rng_flash.S:L917-L925` (9L) |
 | `hal_ble_alert_has_link` | func | `sd/sd_ble_alert_notify.inc:L68-L71` (4L) | — | — |
 | `hal_ble_diag` | func | — | `ble/ble_c6_host.inc:L1069-L1107` (39L) | `ble/ble_s3_hci.inc:L2103-L2128` (26L) |
 | `hal_ble_is_connected` | func | `sd/sd_ble_poll.inc:L263-L266` (4L) | `ble/ble_c6_host.inc:L952-L954` (3L) | `ble/ble_s3_hci.inc:L1963-L1968` (6L) |
@@ -203,10 +203,10 @@
 | `hal_esp_ota_crc32` | func | — | `rng_flash.S:L739-L759` (21L) | `rng_flash.S:L1435-L1457` (23L) |
 | `hal_esp_ota_init` | func | — | `rng_flash.S:L798-L993` (196L) | `rng_flash.S:L1490-L1694` (205L) |
 | `hal_esp_ota_select_slot` | func | — | `rng_flash.S:L1001-L1083` (83L) | `rng_flash.S:L1702-L1769` (68L) |
-| `hal_flash_erase_page` | func | `nvmc_rng.S:L211-L243` (33L) | — | — |
-| `hal_flash_erase_sector` | func | `nvmc_rng.S:L207-L210` (4L) | `rng_flash.S:L656-L691` (36L) | `rng_flash.S:L1343-L1378` (36L) |
-| `hal_flash_read` | func | `nvmc_rng.S:L176-L206` (31L) | `rng_flash.S:L459-L544` (86L) | `rng_flash.S:L1193-L1255` (63L) |
-| `hal_flash_write` | func | `nvmc_rng.S:L244-L289` (46L) | `rng_flash.S:L552-L648` (97L) | `rng_flash.S:L1263-L1335` (73L) |
+| `hal_flash_erase_page` | func | `nvmc_rng.S:L215-L253` (39L) | — | — |
+| `hal_flash_erase_sector` | func | `nvmc_rng.S:L211-L214` (4L) | `rng_flash.S:L656-L691` (36L) | `rng_flash.S:L1341-L1376` (36L) |
+| `hal_flash_read` | func | `nvmc_rng.S:L176-L210` (35L) | `rng_flash.S:L459-L544` (86L) | `rng_flash.S:L1191-L1253` (63L) |
+| `hal_flash_write` | func | `nvmc_rng.S:L254-L308` (55L) | `rng_flash.S:L552-L648` (97L) | `rng_flash.S:L1261-L1333` (73L) |
 | `hal_gpio_cfg_in` | func | `gpio_spim.S:L137-L153` (17L) | `gpio_spi2.S:L442-L463` (22L) | `gpio_spi2.S:L250-L289` (40L) |
 | `hal_gpio_cfg_out` | func | `gpio_spim.S:L117-L136` (20L) | `gpio_spi2.S:L415-L436` (22L) | `gpio_spi2.S:L232-L240` (9L) |
 | `hal_gpio_read` | func | `gpio_spim.S:L154-L170` (17L) | `gpio_spi2.S:L399-L409` (11L) | `gpio_spi2.S:L199-L222` (24L) |
@@ -224,23 +224,23 @@
 | `hal_idle_sleep_ms` | func | `clock_rtc.S:L344-L347` (4L) | `wdt_clk.S:L492-L682` (191L) | `wdt_clk.S:L579-L827` (249L) |
 | `hal_idle_yield_ms` | func | `clock_rtc.S:L348-L351` (4L) | `wdt_clk.S:L489-L491` (3L) | `wdt_clk.S:L576-L578` (3L) |
 | `hal_is_ext_powered` | func | `uart_usb.S:L984-L989` (6L) | `usb_jtag.S:L135-L137` (3L) | `uart_usb_jtag.S:L240-L242` (3L) |
-| `hal_is_sim` | func | `nvmc_rng.S:L290-L299` (10L) | `rng_flash.S:L220-L225` (6L) | `rng_flash.S:L932-L940` (9L) |
+| `hal_is_sim` | func | `nvmc_rng.S:L309-L318` (10L) | `rng_flash.S:L220-L225` (6L) | `rng_flash.S:L932-L940` (9L) |
 | `hal_led_set` | func | `gpio_spim.S:L171-L186` (16L) | `gpio_spi2.S:L353-L373` (21L) | `gpio_spi2.S:L299-L314` (16L) |
 | `hal_millis` | func | `clock_rtc.S:L199-L216` (18L) | `wdt_clk.S:L225-L275` (51L) | `wdt_clk.S:L198-L221` (24L) |
 | `hal_power_off` | func | `gpio_spim.S:L312-L419` (108L) | `wdt_clk.S:L695-L791` (97L) | `wdt_clk.S:L841-L1025` (185L) |
-| `hal_qspi_erase_sector` | func | `qspi.S:L344-L371` (28L) | — | — |
+| `hal_qspi_erase_sector` | func | `qspi.S:L354-L384` (31L) | — | — |
 | `hal_qspi_init` | func | `qspi.S:L71-L170` (100L) | — | — |
-| `hal_qspi_read` | func | `qspi.S:L181-L256` (76L) | — | — |
-| `hal_qspi_write` | func | `qspi.S:L267-L333` (67L) | — | — |
+| `hal_qspi_read` | func | `qspi.S:L181-L261` (81L) | — | — |
+| `hal_qspi_write` | func | `qspi.S:L272-L343` (72L) | — | — |
 | `hal_radio_busy` | func | `gpio_spim.S:L701-L708` (8L) | `gpio_spi2.S:L306-L314` (9L) | `gpio_spi2.S:L598-L605` (8L) |
 | `hal_radio_fem_init` | func | — | — | `gpio_spi2.S:L628-L706` (79L) |
 | `hal_radio_fem_mode` | func | `gpio_spim.S:L718-L751` (34L) | `gpio_spi2.S:L341-L343` (3L) | `gpio_spi2.S:L712-L765` (54L) |
 | `hal_radio_gpio_spi_init` | func | `gpio_spim.S:L210-L265` (56L) | — | — |
 | `hal_radio_irq` | func | `gpio_spim.S:L709-L717` (9L) | `gpio_spi2.S:L323-L331` (9L) | `gpio_spi2.S:L610-L622` (13L) |
 | `hal_radio_reset` | func | `gpio_spim.S:L692-L700` (9L) | `gpio_spi2.S:L285-L297` (13L) | `gpio_spi2.S:L586-L593` (8L) |
-| `hal_read_batt_mv` | func | `nvmc_rng.S:L310-L491` (182L) | `rng_flash.S:L203-L206` (4L) | `rng_flash.S:L331-L906` (576L) |
-| `hal_read_temp_dC` | func | `nvmc_rng.S:L527-L601` (75L) | `rng_flash.S:L237-L360` (124L) | `rng_flash.S:L1033-L1185` (153L) |
-| `hal_reboot` | func | `nvmc_rng.S:L613-L622` (10L) | `wdt_clk.S:L316-L324` (9L) | `wdt_clk.S:L252-L262` (11L) |
+| `hal_read_batt_mv` | func | `nvmc_rng.S:L329-L510` (182L) | `rng_flash.S:L203-L206` (4L) | `rng_flash.S:L331-L906` (576L) |
+| `hal_read_temp_dC` | func | `nvmc_rng.S:L546-L620` (75L) | `rng_flash.S:L237-L360` (124L) | `rng_flash.S:L1033-L1183` (151L) |
+| `hal_reboot` | func | `nvmc_rng.S:L632-L641` (10L) | `wdt_clk.S:L316-L324` (9L) | `wdt_clk.S:L252-L262` (11L) |
 | `hal_rng_fill` | func | `nvmc_rng.S:L73-L156` (84L) | `rng_flash.S:L147-L197` (51L) | `rng_flash.S:L268-L315` (48L) |
 | `hal_s3_ble_diag_coex` | func | — | — | `ble/ble_s3_hci.inc:L2136-L2147` (12L) |
 | `hal_s3_ble_link_info` | func | — | — | `ble/ble_s3_hci.inc:L1906-L1933` (28L) |

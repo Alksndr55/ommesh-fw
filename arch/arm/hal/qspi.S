@@ -74,7 +74,7 @@ hal_qspi_init:
     cmp     r0, #0
     bne     .Lqi_ok
 
-    push    {r4-r5, lr}
+    push    {r4-r6, lr}
     ldr     r0, =g_board_desc
     ldr     r0, [r0, #BDESC_HW_CAPS]
     tst     r0, #HW_CAP_QSPI
@@ -158,11 +158,11 @@ hal_qspi_init:
     movs    r1, #1
     str     r1, [r0]
     movs    r0, #1
-    pop     {r4-r5, pc}
+    pop     {r4-r6, pc}
 
 .Lqi_fail:
     movs    r0, #0
-    pop     {r4-r5, pc}
+    pop     {r4-r6, pc}
 
 .Lqi_ok:
     movs    r0, #1
@@ -171,7 +171,7 @@ hal_qspi_init:
 
 
 /* ----------------------------------------------------------------------------
- * void hal_qspi_read(u32 qspi_off, u8 *dst, u32 len)
+ * u32 hal_qspi_read(u32 qspi_off, u8 *dst, u32 len) -> 0=ok, non-zero=err
  * Supports arbitrary offset, destination alignment, and byte length via 64B stack bounce.
  * ---------------------------------------------------------------------------- */
     .section .text.hal_qspi_read, "ax", %progbits
@@ -191,13 +191,13 @@ hal_qspi_read:
     cmp     r0, #0
     bne     .Lqr_ready
 
-    /* QSPI unavailable: fill dst with 0xFF */
+    /* QSPI unavailable: fill dst with 0xFF and report error */
     movs    r0, #0xFF
 1:
     strb    r0, [r5], #1
     subs    r6, r6, #1
     bne     1b
-    b       .Lqr_done
+    b       .Lqr_fail
 
 .Lqr_ready:
     bic     r7, r4, #3              /* at = qspi_off & ~3 */
@@ -230,6 +230,7 @@ hal_qspi_read:
     bne     3f
     subs    r3, r3, #1
     bne     2b
+    b       .Lqr_fail
 3:
     dsb
     subs    r2, r0, r8              /* n = want - skip */
@@ -248,6 +249,10 @@ hal_qspi_read:
 
 .Lqr_done:
     movs    r0, #0
+    b       .Lqr_out
+.Lqr_fail:
+    movs    r0, #1
+.Lqr_out:
     add     sp, sp, #68
     pop     {r4-r9, pc}
 .Lqr_ret0:
@@ -257,7 +262,7 @@ hal_qspi_read:
 
 
 /* ----------------------------------------------------------------------------
- * void hal_qspi_write(u32 qspi_off, const u8 *src, u32 len)
+ * u32 hal_qspi_write(u32 qspi_off, const u8 *src, u32 len) -> 0=ok, non-zero=err
  * Writes 4-byte-aligned qspi_off via 64B stack bounce (0xFF-padded tail).
  * ---------------------------------------------------------------------------- */
     .section .text.hal_qspi_write, "ax", %progbits
@@ -275,7 +280,7 @@ hal_qspi_write:
 
     bl      hal_qspi_init
     cmp     r0, #0
-    beq     .Lqw_done
+    beq     .Lqw_fail
     ldr     r7, =NRF_QSPI_BASE
 
 .Lqw_loop:
@@ -317,6 +322,7 @@ hal_qspi_write:
     bne     3f
     subs    r3, r3, #1
     bne     2b
+    b       .Lqw_fail
 3:
     add     r4, r4, r8
     add     r5, r5, r8
@@ -325,6 +331,10 @@ hal_qspi_write:
 
 .Lqw_done:
     movs    r0, #0
+    b       .Lqw_out
+.Lqw_fail:
+    movs    r0, #1
+.Lqw_out:
     add     sp, sp, #64
     pop     {r4-r8, pc}
 .Lqw_ret0:
@@ -334,7 +344,7 @@ hal_qspi_write:
 
 
 /* ----------------------------------------------------------------------------
- * void hal_qspi_erase_sector(u32 qspi_off)
+ * u32 hal_qspi_erase_sector(u32 qspi_off) -> 0=ok, non-zero=err
  * Erases one 4 KB sector in external QSPI NOR flash.
  * ---------------------------------------------------------------------------- */
     .section .text.hal_qspi_erase_sector, "ax", %progbits
@@ -342,12 +352,12 @@ hal_qspi_write:
     .type hal_qspi_erase_sector, %function
     .thumb_func
 hal_qspi_erase_sector:
-    push    {r4-r5, lr}
+    push    {r4-r6, lr}
     bic     r4, r0, #0xFF
     bic     r4, r4, #0x0F00         /* 4 KB align */
     bl      hal_qspi_init
     cmp     r0, #0
-    beq     .Lqe_done
+    beq     .Lqe_fail
 
     ldr     r5, =NRF_QSPI_BASE
     str     r4, [r5, #QSPI_ERASE_PTR]
@@ -361,11 +371,14 @@ hal_qspi_erase_sector:
 1:
     ldr     r0, [r5, #QSPI_EVENTS_RDY]
     cmp     r0, #0
-    bne     .Lqe_done
+    bne     .Lqe_ok
     subs    r4, r4, #1
     bne     1b
 
-.Lqe_done:
+.Lqe_fail:
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Lqe_ok:
     movs    r0, #0
-    pop     {r4-r5, pc}
+    pop     {r4-r6, pc}
     .size hal_qspi_erase_sector, . - hal_qspi_erase_sector

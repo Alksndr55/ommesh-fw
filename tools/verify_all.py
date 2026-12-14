@@ -203,7 +203,8 @@ def _run_one_qemu_suite(name: str, arch: str, srcs):
     t0 = time.monotonic()
     out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"
     try:
-        toolchain.build_qemu_elf(arch, srcs, out_elf)
+        defines = ["MC_HAS_WIFI=0", "MC_HAS_SW_BLE=0"] if name == "arm-flashops-error" else None
+        toolchain.build_qemu_elf(arch, srcs, out_elf, defines=defines)
     except SystemExit as exc:
         dt = time.monotonic() - t0
         raise RuntimeError(f"=== FAILED BUILD {name} (rc={exc.code}, {dt:.1f}s) ===") from exc
@@ -292,6 +293,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             arch_suites.append(("promicro-identity", "arm-promicro-identity", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net, radio,
                 *crt, "tests/mock_hal.c", "tests/test_promicro_identity.c",
+            ]))
+            arch_suites.append(("flashops-error", "arm-flashops-error", arch, [
+                *crt, "src/proto/storage_fs.c", "src/app/app_common.c",
+                "arch/arm/hal/nvmc_rng.S", "tests/test_arm_flashops.c",
             ]))
         if arch == "xtensa":
             arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [

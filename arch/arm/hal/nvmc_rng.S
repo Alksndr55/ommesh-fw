@@ -169,7 +169,7 @@ _nvmc_wait_ready:
     beq     1b
     bx      lr
 
-/* void hal_flash_read(u32 addr, u8 *dst, u32 len) */
+/* u32 hal_flash_read(u32 addr, u8 *dst, u32 len) -> 0=ok, non-zero=err */
     .global hal_flash_read
     .type hal_flash_read, %function
     .thumb_func
@@ -181,8 +181,12 @@ hal_flash_read:
 .Lfr_internal:
     cmp     r2, #0
     beq     2f
-    cmp     r0, #0x00100000
+    ldr     r3, =0x00100000
+    cmp     r0, r3
     bhs     .Lfr_oob
+    subs    r3, r3, r0
+    cmp     r2, r3
+    bhi     .Lfr_oob
 1:
     ldrb    r3, [r0], #1
     strb    r3, [r1], #1
@@ -197,7 +201,7 @@ hal_flash_read:
     strb    r3, [r1], #1
     subs    r2, r2, #1
     bne     3b
-    movs    r0, #0
+    movs    r0, #1
     bx      lr
 
 /* u32 hal_flash_erase_page / hal_flash_erase_sector(u32 page_addr) -> 0=ok */
@@ -214,15 +218,17 @@ hal_flash_erase_page:
     sub     r0, r0, #0x01000000
     b       hal_qspi_erase_sector
 .Lfe_internal:
-    push    {r4-r5, lr}
+    cmp     r0, #0x00100000
+    bhs     .Lfe_oob
+    push    {r4-r6, lr}
     mov     r4, r0
     bl      sd_is_enabled
     cmp     r0, #0
     beq     1f
     mov     r0, r4
     bl      sd_flash_erase_sync
-    movs    r0, #0
-    pop     {r4-r5, pc}
+    eor     r0, r0, #1              /* SD 1=OK/0=error to HAL 0=OK/1=error */
+    pop     {r4-r6, pc}
 1:
     ldr     r5, =NRF_NVMC_BASE
     bl      _nvmc_wait_ready
@@ -235,9 +241,13 @@ hal_flash_erase_page:
     str     r0, [r5, #NVMC_CONFIG]
     bl      _nvmc_wait_ready
     movs    r0, #0
-    pop     {r4-r5, pc}
+    pop     {r4-r6, pc}
+.Lfe_oob:
+    movs    r0, #1
+    bx      lr
 
-/* void hal_flash_write(u32 addr, const u8 *src, u32 len) (4-byte aligned words) */
+/* u32 hal_flash_write(u32 addr, const u8 *src, u32 len) (4-byte aligned words)
+ * -> 0=ok, non-zero=err */
     .global hal_flash_write
     .type hal_flash_write, %function
     .thumb_func
@@ -247,9 +257,15 @@ hal_flash_write:
     sub     r0, r0, #0x01000000
     b       hal_qspi_write
 .Lfw_internal:
-    push    {r4-r7, lr}
+    push    {r4-r8, lr}
     mov     r4, r0                  /* dst flash addr */
     mov     r5, r1                  /* src */
+    ldr     r3, =0x00100000
+    cmp     r4, r3
+    bhs     .Lfw_oob
+    subs    r3, r3, r4
+    cmp     r2, r3
+    bhi     .Lfw_oob
     lsrs    r6, r2, #2              /* word count */
     cmp     r6, #0
     beq     2f
@@ -260,8 +276,8 @@ hal_flash_write:
     mov     r1, r5
     mov     r2, r6
     bl      sd_flash_write_sync
-    movs    r0, #0
-    pop     {r4-r7, pc}
+    eor     r0, r0, #1              /* SD 1=OK/0=error to HAL 0=OK/1=error */
+    pop     {r4-r8, pc}
 3:
     ldr     r7, =NRF_NVMC_BASE
     bl      _nvmc_wait_ready
@@ -279,7 +295,10 @@ hal_flash_write:
     bl      _nvmc_wait_ready
 2:
     movs    r0, #0
-    pop     {r4-r7, pc}
+    pop     {r4-r8, pc}
+.Lfw_oob:
+    movs    r0, #1
+    pop     {r4-r8, pc}
 
 /* u32 hal_is_sim(void) -> 1 if g_nrf_sim_flash_ptr != 0, else 0 */
     .weak g_nrf_sim_flash_ptr
