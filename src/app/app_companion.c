@@ -1154,9 +1154,7 @@ void role_on_boot_ready(NodeState *n, u32 now_ms, u32 trial_boot, u32 radio_ok) 
     mc_fwpull_init(now_ms, 0u);
     {
         u8 has_rb = (g_board_desc.hw_caps & HW_CAP_OTA_ROLLBACK) ? 1u : 0u;
-        u8 outc   = (trial_boot == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
-                  : (trial_boot == 1u) ? (u8)FWP_BOOT_UPDATED
-                                       : (u8)FWP_BOOT_NORMAL;
+        u8 outc   = (u8)app_plat_boot_outcome(trial_boot);
         mc_fwpull_set_boot_outcome(outc, has_rb);
     }
     mc_powersave_init(now_ms);

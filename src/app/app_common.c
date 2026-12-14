@@ -717,7 +717,7 @@ void app_plat_rptr_device_info(u8 *dst82) {
     dst82[80] = 1u;
 }
 
-u32 app_plat_rptr_boot_outcome(u32 trial_boot) {
+u32 app_plat_boot_outcome(u32 trial_boot) {
     return (trial_boot == 2u) ? (u32)FWP_BOOT_ROLLED_BACK
          : (trial_boot == 1u) ? (u32)FWP_BOOT_UPDATED
                               : (u32)FWP_BOOT_NORMAL;
@@ -807,7 +807,7 @@ extern const OtaTargetVtable g_esp_ota_vt         __attribute__((weak));
 
 extern void hal_esp_ota_init(void);
 extern u32  hal_esp_ota_boot_trial(void);
-extern void hal_esp_ota_confirm(void);
+extern u32  hal_esp_ota_confirm(void);
 extern u32  hal_radio_irq(void) __attribute__((weak));
 
 #if defined(ARCH_RV32)
@@ -840,11 +840,12 @@ static McBleRecovery g_s3_ble_rec;
 static u32           g_s3_ble_last_sample;
 static u32           g_s3_ble_restarts;
 static u32           g_s3_prev_epoch;
-static u32           g_s3_ota_confirmed;
+static u32           g_s3_ota_pending;
 #endif
 
 static McCrashRecord g_crash_log;
 static u32           g_last_rf_ms;
+static u32           g_esp_ota_confirmed;
 
 const AppPlatEnv g_app_plat = {
     .flash_ops            = &g_esp_flash_ops,
@@ -901,22 +902,32 @@ u32 app_plat_trial_boot(u8 *log_buf, u32 log_cap) {
     return esp_trial;
 }
 
+static void esp_confirm_running_slot(void) {
+    if (hal_esp_ota_confirm()) {
+        g_esp_ota_confirmed = 1u;
+        mc_fwstate_confirm(&g_fw_st);
+    }
+}
+
 void app_plat_ota_confirm(u32 trial_boot, u32 radio_ok) {
-    (void)trial_boot; (void)radio_ok;
-    mc_fwstate_confirm(&g_fw_st);
+    g_esp_ota_confirmed = 0u;
+    /* A normal boot can still need otadata validation without a trial record. */
+    u32 ready = radio_ok && trial_boot != 2u;
 #if defined(ARCH_XTENSA)
-    if (!APP_IS_REPEATER) hal_esp_ota_confirm();
-#else
-    hal_esp_ota_confirm();
+    if (APP_IS_REPEATER) {
+        g_s3_ota_pending = ready;
+        return;
+    }
 #endif
+    if (ready) esp_confirm_running_slot();
 }
 
 void app_plat_ota_deferred_confirm(u32 now_ms, u32 trial_boot) {
 #if defined(ARCH_XTENSA)
-    if (g_s3_ota_confirmed == 0u && now_ms >= 60000u && hal_ble_is_connected() == 0u) {
-        g_s3_ota_confirmed = 1u;
-        hal_esp_ota_confirm();
-        if (trial_boot == 1u) {
+    if (g_s3_ota_pending && now_ms >= 60000u && hal_ble_is_connected() == 0u) {
+        g_s3_ota_pending = 0u;
+        esp_confirm_running_slot();
+        if (trial_boot == 1u && g_esp_ota_confirmed) {
             mc_fwpull_set_boot_outcome((u8)FWP_BOOT_UPDATED, 1u);
         }
     }
@@ -1319,16 +1330,10 @@ void app_plat_rptr_device_info(u8 *dst82) {
     app_rt_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);
 }
 
-u32 app_plat_rptr_boot_outcome(u32 trial_boot) {
-#if defined(ARCH_XTENSA)
-    return (trial_boot == 2u) ? (u32)FWP_BOOT_ROLLED_BACK
-         : (trial_boot == 1u) ? (u32)FWP_BOOT_TRIAL
-                              : (u32)FWP_BOOT_NORMAL;
-#else
-    return (trial_boot == 2u) ? (u32)FWP_BOOT_ROLLED_BACK
-         : (trial_boot == 1u) ? (u32)FWP_BOOT_UPDATED
-                              : (u32)FWP_BOOT_NORMAL;
-#endif
+u32 app_plat_boot_outcome(u32 trial_boot) {
+    if (trial_boot == 2u) return FWP_BOOT_ROLLED_BACK;
+    if (trial_boot != 1u) return FWP_BOOT_NORMAL;
+    return g_esp_ota_confirmed ? FWP_BOOT_UPDATED : FWP_BOOT_TRIAL;
 }
 
 void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,

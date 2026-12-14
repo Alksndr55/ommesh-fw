@@ -968,7 +968,7 @@ void role_on_boot_ready(NodeState *n, u32 now_ms, u32 trial_boot, u32 radio_ok) 
     mc_fwpull_init(now_ms, 1u);
     {
         u8 has_rb = (g_board_desc.hw_caps & HW_CAP_OTA_ROLLBACK) ? 1u : 0u;
-        mc_fwpull_set_boot_outcome((u8)app_plat_rptr_boot_outcome(trial_boot), has_rb);
+        mc_fwpull_set_boot_outcome((u8)app_plat_boot_outcome(trial_boot), has_rb);
     }
     {
         u8 br_act = g_ps_state.bridge_active;

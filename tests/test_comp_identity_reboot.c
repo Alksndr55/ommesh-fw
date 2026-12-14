@@ -13,8 +13,16 @@ u32 g_esp_comp_size = 0x15000u;
 CliPrefs g_cli_prefs;
 static u8 nor[0x16000u];
 static u32 connected, erased, stopped, rebooted;
+static u32 fwstate_confirmed, ota_confirmed, boot_outcome, boot_has_rb;
 
 u32 hal_ble_is_connected(void) { return connected; }
+static u32 confirm_ok = 1u;
+u32 hal_esp_ota_confirm(void) { ota_confirmed++; return confirm_ok; }
+void mc_fwstate_confirm(void *st) { (void)st; fwstate_confirmed++; }
+void mc_fwpull_set_boot_outcome(u8 outcome, u8 has_rollback) {
+    boot_outcome = outcome;
+    boot_has_rb = has_rollback;
+}
 void hal_ble_stop(void) { stopped++; connected = 0u; }
 void hal_wdt_feed(void) {}
 void hal_reboot(void) { rebooted++; }
@@ -68,5 +76,39 @@ int test_main(void) {
     assert(erased == before_reboot && rebooted == 3u);
     assert(mc_storage_load_pair_safe(&g_esp_flash_ops, 4096u, 8192u, saved, 96u) < 0);
     t_pass("factory_reset_does_not_restore_pending_identity");
+
+    fwstate_confirmed = 0u; ota_confirmed = 0u; boot_outcome = 0xFFu; boot_has_rb = 0xFFu;
+    app_plat_ota_confirm(0u, 1u);
+    assert(fwstate_confirmed == 1u && ota_confirmed == 1u);
+    assert(app_plat_boot_outcome(0u) == (u32)FWP_BOOT_NORMAL);
+    t_pass("esp_ota_normal_startup_unchanged");
+
+    fwstate_confirmed = 0u; ota_confirmed = 0u; boot_outcome = 0xFFu; boot_has_rb = 0xFFu;
+    app_plat_ota_confirm(2u, 1u);
+    assert(fwstate_confirmed == 0u && ota_confirmed == 0u);
+    assert(app_plat_boot_outcome(2u) == (u32)FWP_BOOT_ROLLED_BACK);
+    t_pass("esp_ota_rollback_not_confirmed");
+
+    fwstate_confirmed = 0u; ota_confirmed = 0u; boot_outcome = 0xFFu; boot_has_rb = 0xFFu;
+    connected = 0u;
+    app_plat_ota_confirm(1u, 0u);
+    assert(fwstate_confirmed == 0u && ota_confirmed == 0u);
+    assert(app_plat_boot_outcome(1u) == (u32)FWP_BOOT_TRIAL);
+    app_plat_ota_deferred_confirm(120000u, 1u);
+    assert(ota_confirmed == 0u && boot_outcome == 0xFFu);
+    t_pass("esp_ota_unhealthy_trial_not_confirmed");
+
+    fwstate_confirmed = 0u; ota_confirmed = 0u; boot_outcome = 0xFFu; boot_has_rb = 0xFFu;
+    app_plat_ota_confirm(1u, 1u);
+    assert(fwstate_confirmed == 1u && ota_confirmed == 1u);
+    assert(app_plat_boot_outcome(1u) == (u32)FWP_BOOT_UPDATED);
+    t_pass("esp_ota_healthy_trial_confirmed");
+
+    confirm_ok = 0u;
+    fwstate_confirmed = 0u;
+    app_plat_ota_confirm(1u, 1u);
+    assert(fwstate_confirmed == 0u);
+    assert(app_plat_boot_outcome(1u) == (u32)FWP_BOOT_TRIAL);
+    t_pass("esp_ota_failed_confirmation_stays_trial");
     return 0;
 }

@@ -227,7 +227,7 @@ u32                    app_plat_comp_load_mcrs(NodeState *node);
 u32                    app_plat_comp_init_native_id_addr(u32 *out_base, u32 *out_size);
 void                   app_plat_comp_legacy_id_fallback(NodeState *node);
 void                   app_plat_rptr_device_info(u8 *dst82);
-u32                    app_plat_rptr_boot_outcome(u32 trial_boot);
+u32                    app_plat_boot_outcome(u32 trial_boot);
 void                   app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
                                            u32 ble_active, u32 arm_ms, u32 arm_alert_hold);
 void                   app_plat_low_batt_sleep(u32 sleep_s);

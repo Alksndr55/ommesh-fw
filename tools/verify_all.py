@@ -299,6 +299,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 "src/app/app_common.c", "src/app/app_runtime.c",
                 "tests/test_comp_identity_reboot.c",
             ]))
+        if arch in ("rv32", "xtensa"):
+            arch_suites.append(("esp-ota", f"{arch}-esp-ota", arch, [
+                *crt, "tests/test_esp_ota_health.c",
+            ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
                 continue
