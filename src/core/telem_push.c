@@ -174,6 +174,22 @@ static bool gps_moved_beyond(const u8 *curr_ptr, const u8 *prev_ptr, u32 min_dis
     return dist_mm > min_dist_mm;
 }
 
+/* A sizing pass and the actual copy must filter exactly the same records. */
+static u32 filtered_lpp(const u8 *buf, u32 len, u8 shared, u8 *dst) {
+    u32 pos = 0u;
+    for (u32 i = 0u; len - i >= 2u; ) {
+        u8 type = buf[i + 1u];
+        u32 size = 2u + lpp_size(type);
+        if (size > len - i) break;
+        if (!shared || type != LPP_GPS) {
+            if (dst) memcpy(dst + pos, buf + i, size);
+            pos += size;
+        }
+        i += size;
+    }
+    return pos;
+}
+
 u32 mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
                         u8 *out_pub32, u8 *out_resp, u32 out_cap) {
     u32 now_sec = node->rtc_sec;
@@ -219,6 +235,12 @@ u32 mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
             continue;
         }
 
+        /* Keep the threshold event pending until the full report fits. */
+        if (!out_resp || out_cap < 8u ||
+            filtered_lpp(lpp_buf, lpp_len, sub->shared_login, NULL) > out_cap - 8u) {
+            return 0u;
+        }
+
         /* Snapshot monitored LPP entries into prev_telem */
         for (u32 i = 0u; i + 2u < md_len; ) {
             u8 ch   = sub->min_deltas[i];
@@ -242,29 +264,10 @@ u32 mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
         if (out_pub32) {
             memcpy(out_pub32, sub->pub32, MC_PUB_KEY_SIZE);
         }
-        if (out_cap < 8u) {
-            return 0u;
-        }
         mc_wr_le32(&out_resp[0], sub->push_tag);
         mc_wr_le32(&out_resp[4], now_sec);
 
-        u32 out_pos = 8u;
-        for (u32 i = 0u; i + 2u < lpp_len; ) {
-            u8 type = lpp_buf[i + 1u];
-            u32 rec_len = 2u + lpp_size(type);
-            if (i + rec_len > lpp_len) {
-                break;
-            }
-            if (!(sub->shared_login != 0u && type == LPP_GPS)) {
-                if (out_pos + rec_len > out_cap) {
-                    break;
-                }
-                memcpy(&out_resp[out_pos], &lpp_buf[i], rec_len);
-                out_pos += rec_len;
-            }
-            i += rec_len;
-        }
-        return out_pos;
+        return 8u + filtered_lpp(lpp_buf, lpp_len, sub->shared_login, out_resp + 8u);
     }
 
     return 0u;

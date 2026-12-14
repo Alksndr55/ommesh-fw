@@ -1540,9 +1540,26 @@ static void test_12_v119_packet4_telem_push_and_gps(void) {
     rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
     CHECK_EQ(rd_le16(dec + 4), 600u, "t12_ro_volt_granted_600");
-    plen = mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64);
+
+    /* Insufficient output capacity must not consume baseline, push_count or recipient. */
+    u8 out_sentinel[32];
+    memset(out_sentinel, 0xA5, sizeof(out_sentinel));
+    memcpy(out_pub, out_sentinel, sizeof(out_sentinel));
+
+    /* Header too small (< 8B) */
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 7), 0u, "t12_ro_push_hdr_small");
+    CHECK_MEM(out_pub, out_sentinel, 32, "t12_ro_push_hdr_small_pub");
+
+    /* One byte short of full filtered report (8B hdr + 4B VOLTAGE = 12B; GPS stripped) */
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 11), 0u, "t12_ro_push_short1");
+    CHECK_MEM(out_pub, out_sentinel, 32, "t12_ro_push_short1_pub");
+
+    /* Same sample retries successfully at exact filtered size; shared filter strips GPS */
+    plen = mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 12);
     CHECK_EQ(plen, 12u, "t12_ro_push_gps_stripped"); /* 8B hdr + 4B VOLTAGE only (11B GPS stripped!) */
+    CHECK_MEM(out_pub, t_node_b + NODE_OFF_PUB_KEY, 32, "t12_ro_push_pub");
     CHECK_EQ(rd_le32(push_resp + 0), 0xAABBCCDDu, "t12_ro_push_tag");
+    CHECK_MEM(push_resp + 8, lpp, 4, "t12_ro_push_filtered_lpp");
     mc_telem_sub_reset();
 
     /* 3. Periodic GPS CLI & FSM (#3753, #3823, #3845) */
