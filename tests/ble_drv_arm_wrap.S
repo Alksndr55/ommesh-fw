@@ -28,6 +28,10 @@
 
     .purgem svc
 
+    /* Exercise the wait in isolation. Only the test reboot stub returns. */
+    .global qemu_sd_wait_flash_done
+    .thumb_set qemu_sd_wait_flash_done, _sd_wait_flash_done
+
     .section .text.qemu_sd_helpers, "ax", %progbits
     .balign 4
     .global qemu_sd_set_enabled

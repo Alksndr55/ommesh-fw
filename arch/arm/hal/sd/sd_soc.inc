@@ -430,7 +430,7 @@ sd_usbregstatus_get:
     .type sd_ensure_usb_hfclk, %function
     .thumb_func
 sd_ensure_usb_hfclk:
-    push    {r4, lr}
+    push    {r4-r6, lr}
     sub     sp, sp, #8
     ldr     r0, =sd_enabled_flag
     ldr     r0, [r0]
@@ -445,6 +445,8 @@ sd_ensure_usb_hfclk:
     svc     #SVC_SD_HFCLK_REQ
     bl      hal_millis
     mov     r4, r0
+    /* USB detection can run inside the flash wait, even if RTC1 stalls. */
+    mov.w   r5, #65536
 1:  movs    r0, #0
     str     r0, [sp, #0]
     mov     r0, sp
@@ -455,10 +457,12 @@ sd_ensure_usb_hfclk:
     bl      hal_millis
     subs    r0, r0, r4
     cmp     r0, #15
-    blo     1b
+    bhs     .Luhf_done
+    subs    r5, r5, #1
+    bne     1b
 .Luhf_done:
     add     sp, sp, #8
-    pop     {r4, pc}
+    pop     {r4-r6, pc}
     .size sd_ensure_usb_hfclk, . - sd_ensure_usb_hfclk
     .ltorg
 
@@ -566,31 +570,38 @@ _sd_handle_soc_evt:
     .type _sd_poll_soc, %function
     .thumb_func
 _sd_poll_soc:
-    push    {lr}
+    push    {r4, lr}
     sub     sp, sp, #8
+    movs    r4, #32                 /* bound the drain between flash retries */
 1:  mov     r0, sp
     svc     #SVC_SD_EVT_GET
     cmp     r0, #0
     bne     2f
     ldr     r0, [sp, #0]
     bl      _sd_handle_soc_evt
-    b       1b
+    subs    r4, r4, #1
+    bne     1b
+    ldr     r0, =sd_evt_pending     /* let the next BLE poll finish draining */
+    movs    r1, #1
+    str     r1, [r0]
 2:  add     sp, sp, #8
-    pop     {pc}
+    pop     {r4, pc}
     .size _sd_poll_soc, . - _sd_poll_soc
 
-/* Internal: wait up to 2000 ms for NRF_EVT_FLASH_OP_SUCCESS(2) / ERROR(3) -> 1=ok, 0=err */
+/* Accepted flash operation: 1=completed, 0=explicit error, missing completion=reset. */
     .section .text._sd_wait_flash_done, "ax", %progbits
     .balign 4
     .type _sd_wait_flash_done, %function
     .thumb_func
 _sd_wait_flash_done:
-    push    {r4, lr}
+    push    {r4-r6, lr}
     sub     sp, sp, #8
+    bl      hal_wdt_feed            /* once per accepted operation, never per poll */
     bl      hal_millis
-    mov     r4, r0
-1:  bl      hal_wdt_feed
-    mov     r0, sp
+    mov     r4, r0                  /* start */
+    mov     r5, r0                  /* most recent clock value */
+    mov.w   r6, #65536              /* more than a millisecond of cycles at 64 MHz */
+1:  mov     r0, sp
     svc     #SVC_SD_EVT_GET
     cmp     r0, #0
     bne     2f
@@ -600,20 +611,29 @@ _sd_wait_flash_done:
     cmp     r0, #NRF_EVT_FLASH_OP_ERROR
     beq     .Lwfd_err
     bl      _sd_handle_soc_evt
+2:  bl      hal_millis              /* check even when other SoC events keep arriving */
+    subs    r1, r0, r4
+    cmp     r1, #2000
+    bhs     .Lwfd_timeout
+    cmp     r0, r5
+    beq     3f
+    mov     r5, r0
+    mov.w   r6, #65536
     b       1b
-2:  bl      hal_millis
-    subs    r0, r0, r4
-    movw    r1, #2000
-    cmp     r0, r1
-    blo     1b
+3:  subs    r6, r6, #1
+    bne     1b
+.Lwfd_timeout:
+    /* An accepted S140 write still owns p_src (possibly on the stack).
+     * Without a terminal event we cannot release it or match a late event
+     * to a retry. Reset with the buffer intact. Only the test stub returns. */
+    bl      hal_reboot
 .Lwfd_err:
     movs    r0, #0
-    add     sp, sp, #8
-    pop     {r4, pc}
+    b       4f
 .Lwfd_ok:
     movs    r0, #1
-    add     sp, sp, #8
-    pop     {r4, pc}
+4:  add     sp, sp, #8
+    pop     {r4-r6, pc}
     .size _sd_wait_flash_done, . - _sd_wait_flash_done
 
 /* u32 sd_flash_erase_sync(u32 page_addr) -> 1=ok, 0=err */

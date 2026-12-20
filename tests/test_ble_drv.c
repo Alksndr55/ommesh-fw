@@ -57,8 +57,15 @@ static u32 g_delay_ms = 0;
 static u32 g_arm_rng = 0x13579BDFu;
 void hal_delay_ms(u32 ms) { g_delay_ms += ms; }
 u32  hal_millis(void) { return g_delay_ms; }
-void hal_wdt_feed(void) {}
-void hal_reboot(void) { t_fail("arm_sd_reboot", "unexpected hal_reboot", 0, 1); }
+static struct {
+    u32 active, polls, advance, other, complete, errors, requests, busy;
+    u32 feeds, reboots, hf_polls, expect_reset;
+} flash;
+void hal_wdt_feed(void) { if (flash.active) flash.feeds++; }
+void hal_reboot(void) {
+    CHECK(flash.expect_reset, "arm_sd_unexpected_reset");
+    flash.reboots++;
+}
 void hal_rng_fill(u8 *dst, u32 len) {
     for (u32 i = 0; i < len; i++) {
         g_arm_rng = g_arm_rng * 1664525u + 1013904223u;
@@ -171,7 +178,27 @@ u32 qemu_sd_svc_handler(u32 num, u32 r0, u32 r1, u32 r2, u32 r3) {
         }
         return 0;
     }
+    case 0x28: /* SD_FLASH_PAGE_ERASE */
+    case 0x29: /* SD_FLASH_WRITE */
+        flash.requests++;
+        return flash.requests <= flash.busy ? 17u : 0u;
+    case 0x44: /* SD_CLOCK_HFCLK_IS_RUNNING */
+        CHECK(++flash.hf_polls < 100000u, "arm_hfclk_wait_bounded");
+        *(u32 *)r0 = 0u;
+        return 0u;
     case SVC_SD_EVT_GET:
+        if (flash.active) {
+            CHECK(++flash.polls < 100000u, "arm_flash_wait_bounded");
+            g_delay_ms += flash.advance;
+            if (flash.polls == flash.complete) {
+                *(u32 *)r0 = flash.errors ? 3u : 2u;
+                return 0u;
+            }
+            if (flash.other) {
+                *(u32 *)r0 = flash.other;
+                return 0u;
+            }
+        }
         return 5; /* NRF_ERROR_NOT_FOUND */
     case SVC_SD_BLE_CFG_SET:
         return 0;
@@ -511,6 +538,70 @@ static void arm_test_3_lockout_and_stop(void) {
     /* sd_ble_stop tears down cleanly */
     sd_ble_stop();
     t_pass("arm_sd_lockout_backoff_and_stop");
+}
+
+extern u32 qemu_sd_wait_flash_done(void);
+extern u32 sd_flash_write_sync(u32 addr, const u8 *src, u32 words);
+extern u32 sd_flash_erase_sync(u32 addr);
+
+static void flash_begin(u32 step, u32 other, u32 complete) {
+    memset(&flash, 0, sizeof(flash));
+    flash.active = 1u;
+    flash.advance = step;
+    flash.other = other;
+    flash.complete = complete;
+    g_delay_ms = 0xFFFFFF00u; /* exercise elapsed time across wrap */
+}
+
+static void arm_test_flash_wait(void) {
+    sd_sim_reset();
+    u32 word = 0x12345678u;
+    flash_begin(1u, 4u, 3u);
+    CHECK_EQ(sd_flash_write_sync(0x60000u, (const u8 *)&word, 1u), 1u, "arm_flash_write");
+    CHECK_EQ(flash.polls, 3u, "arm_flash_after_other_events");
+    flash_begin(0u, 0u, 1u);
+    flash.errors = 1u;
+    CHECK_EQ(qemu_sd_wait_flash_done(), 0u, "arm_flash_error");
+    flash_begin(1u, 0u, 2u);
+    flash.busy = 1u;
+    CHECK_EQ(sd_flash_erase_sync(0x60000u), 1u, "arm_flash_erase_retry");
+    CHECK_EQ(flash.requests, 2u, "arm_flash_busy_retried");
+    t_pass("arm_flash_completion_error_busy");
+
+    flash_begin(0u, 0u, 0u);
+    flash.expect_reset = 1u;
+    qemu_sd_wait_flash_done();
+    CHECK_EQ(flash.reboots, 1u, "arm_flash_stalled_rtc_reset");
+    CHECK(flash.feeds <= 1u, "arm_flash_no_watchdog_spin");
+    t_pass("arm_flash_stalled_clock");
+
+    flash_begin(500u, 4u, 0u);
+    flash.expect_reset = 1u;
+    qemu_sd_wait_flash_done();
+    CHECK_EQ(flash.reboots, 1u, "arm_flash_event_stream_reset");
+    CHECK_EQ(flash.polls, 4u, "arm_flash_deadline_across_wrap");
+    t_pass("arm_flash_other_events_deadline");
+
+    flash_begin(250u, 0u, 8u);
+    CHECK_EQ(qemu_sd_wait_flash_done(), 1u, "arm_flash_completion_at_deadline");
+    flash_begin(250u, 0u, 0u);
+    flash.expect_reset = 1u;
+    qemu_sd_wait_flash_done();
+    CHECK_EQ(flash.reboots, 1u, "arm_flash_no_completion_reset");
+    CHECK_EQ(flash.polls, 8u, "arm_flash_no_event_deadline");
+    t_pass("arm_flash_empty_queue_deadline");
+
+    flash_begin(0u, 10u, 2u); /* USB detected, HFCLK never starts */
+    CHECK_EQ(qemu_sd_wait_flash_done(), 1u, "arm_flash_after_usb");
+    CHECK(flash.hf_polls > 0u, "arm_flash_dispatched_usb");
+    t_pass("arm_flash_usb_clock_stalled");
+
+    flash_begin(0u, 4u, 0u);
+    flash.busy = 8u;
+    CHECK_EQ(sd_flash_erase_sync(0x60000u), 0u, "arm_flash_busy_gives_up");
+    CHECK_EQ(flash.requests, 8u, "arm_flash_retry_limit");
+    t_pass("arm_flash_bounded_retry_drain");
+    flash.active = 0u;
 }
 
 /* ============================================================================
@@ -1184,6 +1275,7 @@ void test_main(void) {
     arm_test_1_start_and_names();
     arm_test_2_lesc_pair_bond_and_nus_io();
     arm_test_3_lockout_and_stop();
+    arm_test_flash_wait();
 #elif defined(ARCH_RV32)
     rv32_test_1_start_names_and_bonds();
     rv32_test_2_l2cap_frag_att_nus_io_and_readv();
