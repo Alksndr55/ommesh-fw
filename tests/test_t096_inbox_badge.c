@@ -1,22 +1,25 @@
 #include "mc_comp.h"
 #include "mc_alerts.h"
+#include "mc_ui.h"
 #include "test_harness.h"
 
-extern u32 mc_ui_render(void *, const NodeState *, u32, u8 *);
-extern u32 mc_ui_render_surface(void *, const NodeState *, u32, u8 *, u32);
-extern u32 mc_ui_format_state(const NodeState *, u8 *, u32);
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_T096, .mcep_board_id = MCEP_BOARD_HELTEC_T096,
+    .disp_type = DISP_TYPE_ST7735,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 31u, .piezo_b_pin = 29u, .ext_led_pin = 45u, .alert_outputs = 7u,
+};
 
 static NodeState node, peer;
-static u8 ui[72], fb[25600], shared[32], notify_buf[COMP_MAX_FRAME_SIZE];
+static McUiState ui;
+static u8 fb[25600], shared[32], notify_buf[COMP_MAX_FRAME_SIZE];
 static u32 accept, notify_len;
-#ifdef MC_ALERT_TINY
 volatile u32 mc_alert_test_regs[0x580u/4u], mc_alert_test_ext_regs[0x580u/4u];
 volatile u32 mc_alert_test_ext_cnf=2u;
 void mc_alert_board_led(u32 on) { (void)on; }
 u32 mc_alert_board_light_allowed(void) { return 1u; }
 u32 mc_alert_board_now(void) { return node.uptime_ms; }
 void mc_alert_test_gpio(u32 pin, u32 level) { (void)pin; (void)level; }
-#endif
 
 static u32 notify(const u8 *body, u32 len) {
     notify_len = len;
@@ -26,11 +29,11 @@ static u32 notify(const u8 *body, u32 len) {
 
 static void badge(u32 expected, const char *why) {
     u8 state[256];
-    if (ui[0] != 2u) {
-        (void)mc_ui_render(ui, &node, 4000, fb);
-        CHECK_EQ(mc_ui_render_surface(ui, &node, 4000, fb, 1u), 1, "T096 TFT surface renderer");
+    if (ui.mode != 2u) {
+        (void)mc_ui_render(&ui, &node, 4000, fb);
+        CHECK_EQ(mc_ui_render_surface(&ui, &node, 4000, fb, 1u), 1, "T096 TFT surface renderer");
     } else {
-        CHECK_EQ(mc_ui_render(ui, &node, 4000, fb), 0, "sync does not wake screen");
+        CHECK_EQ(mc_ui_render(&ui, &node, 4000, fb), 0, "sync does not wake screen");
     }
     u32 len = mc_ui_format_state(&node, state, sizeof(state));
     if (expected) {
@@ -71,7 +74,7 @@ int test_main(void) {
     contact[35] = OUT_PATH_UNKNOWN;
     node.role = MC_ADV_TYPE_CHAT;
     node.uptime_ms = 4000;
-    ui[0] = 1u; /* MANUAL on, home */
+    ui.mode = 1u; /* MANUAL on, home */
     g_comp_app_ver = 3;
     CHECK_EQ(frame(contact, sizeof(contact), out), 4, "known peer");
     CHECK(mc_ed25519_key_exchange(peer.prv_key, node.pub_key, shared), "shared key");
@@ -94,11 +97,11 @@ int test_main(void) {
     badge(2, "fresh arrival during drain counted");
     CHECK(frame(sync, sizeof(sync), out) > 4, "stock USB message response");
     badge(1, "fresh arrival remains while older one is drained");
-    ui[1] = 1u; /* Messages page */
+    ui.page_idx = 1u; /* Messages page */
     badge(0, "local Messages page marks visible backlog seen");
     CHECK_EQ(g_msgq_count, 1, "local viewing never removes phone backlog");
-    ui[1] = 0u;
-    ui[0] = 2u; /* Off */
+    ui.page_idx = 0u;
+    ui.mode = 2u; /* Off */
     rx(MC_TXT_TYPE_PLAIN, 5);
     badge(1, "new record counted but display stays off");
     CHECK(frame(sync, sizeof(sync), out) > 4, "locally seen message still transfers");

@@ -262,7 +262,11 @@ u32 mc_mqtt_format_status_json(const void *node_ptr, const u8 *model_cstr,
         pos = mqu_put_u32(out, cap, pos, node->err_count);
         pos = mqu_puts(out, cap, pos, ",\"queue_len\":0,\"noise_floor\":");
         pos = mqu_put_i32(out, cap, pos, noise_floor);
-        pos = mqu_puts(out, cap, pos, ",\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":");
+        pos = mqu_puts(out, cap, pos, ",\"tx_air_secs\":");
+        pos = mqu_put_u32(out, cap, pos, g_node_stats.tx_air_secs);
+        pos = mqu_puts(out, cap, pos, ",\"rx_air_secs\":");
+        pos = mqu_put_u32(out, cap, pos, g_node_stats.rx_air_secs);
+        pos = mqu_puts(out, cap, pos, ",\"recv_errors\":");
         pos = mqu_put_u32(out, cap, pos, node->err_count);
         pos = mqu_puts(out, cap, pos, "}}");
     } else {

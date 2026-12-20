@@ -6,6 +6,20 @@
  * ============================================================================ */
 #include "mc_net.h"
 
+extern void hal_wdt_feed(void)     __attribute__((weak));
+extern void hal_ble_poll(u32 ms)   __attribute__((weak));
+extern u32  hal_millis(void)       __attribute__((weak));
+
+static inline void wpa2_yield_bg(void) {
+    void (*wdt)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+    if (wdt) wdt();
+    void (*bp)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_ble_poll);
+    if (bp) {
+        u32 (*ms)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+        bp(ms ? ms() : 0u);
+    }
+}
+
 static inline u32 rotl32(u32 x, u32 n) { return (x << n) | (x >> (32u - n)); }
 
 typedef struct {
@@ -153,6 +167,7 @@ void mc_pbkdf2_sha1(const u8 *pass, u32 pass_len, const u8 *salt, u32 salt_len,
         mc_hmac_sha1(pass, pass_len, sblk, salt_len + 4u, u);
         memcpy(t, u, 20u);
         for (u32 it = 1u; it < iter; it++) {
+            if ((it & 63u) == 0u) wpa2_yield_bg();
             sha1_hmac_20_fast(ipad_st, opad_st, u, u);
             for (u32 i = 0; i < 20u; i++) t[i] ^= u[i];
         }

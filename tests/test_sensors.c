@@ -38,24 +38,18 @@ extern u32  mc_encrypt_then_mac(const u8 *secret32, u8 *out_buf, const u8 *plain
 extern i32  mc_mac_then_decrypt(const u8 *secret32, u8 *out_plain, const u8 *in_buf, u32 in_len);
 
 /* ---------- Architecture board/HAL glue symbols ---------- */
-#if defined(ARCH_ARM)
-/* board_config[26] = I2C SDA pin (!= 0xFF enables bus) */
-u8 board_config[64] = {
-    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-    0,0,0,0, 0,0,0,0, 0,0, 14, 15
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]  = 1u,
+    [BDESC_DISP_TYPE] = DISP_TYPE_SSD1306,
+    [BDESC_I2C_SDA]   = 14u,
+    [BDESC_I2C_SCL]   = 15u,
 };
-#elif defined(ARCH_XTENSA)
-/* g_board_cfg[2] = display_type (1 = I2C0 bus present) */
-u8 g_board_cfg[32] = { 1, 0, 1 };
-u32 g_esp_sim_flash_ptr = 0;
-#elif defined(ARCH_RV32)
-u32 g_esp_sim_flash_ptr = 0;
-#endif
-
 static u32 g_sim_delay_ms = 0;
 void hal_delay_ms(u32 ms) { g_sim_delay_ms += ms; }
+u32  hal_is_sim(void) { return 0u; }
 u32  hal_read_batt_mv(void) { return 4120; }
-i32  hal_read_temp_dC(void) { return 265; } /* 26.5 C */
+static i32 g_sim_temp_dc = 265; /* 26.5 C */
+i32  hal_read_temp_dC(void) { return g_sim_temp_dc; }
 
 /* ---------- Sensirion CRC-8 (poly=0x31, init=0xFF) ---------- */
 static u8 sens_crc8(u8 b0, u8 b1) {
@@ -119,7 +113,7 @@ typedef struct {
     u8  bme_nack_data;      /* NACK on BME280 0xF7 data read */
     u8  ina219_nack_cur;    /* NACK on INA219 0x04 current read */
     u8  ds3231_osf_fault;   /* set OSF bit 0x80 in DS3231 status reg */
-    u8  twim_stuck_fault;   /* ARM hal_twim_probe returns 2 (bus stuck) */
+    u8  twim_stuck_fault;   /* hal_i2c_probe returns 2 (bus stuck) */
 
     /* Stateful slave tracking & assertions */
     u8  aht_last_cmd;
@@ -413,47 +407,21 @@ static u32 sim_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
     return 1;
 }
 
-/* ---------- Per-ISA I2C Transport Overrides ---------- */
-#if defined(ARCH_ARM)
-void hal_twim_init(void) {}
-u32  hal_twim_probe(u32 addr) {
-    if (g_bus.twim_stuck_fault) return 2;
-    return sim_addr_present(addr) ? 0 : 1;
+/* ---------- Unified I2C HAL Transport Mock (all 3 ISAs) ---------- */
+void hal_i2c_init(void) {}
+u32  hal_i2c_probe(u32 addr) {
+    if (g_bus.twim_stuck_fault) return 2u;
+    return sim_addr_present(addr) ? 0u : 1u;
 }
-u32  hal_twim_write(u32 addr, const u8 *tx, u32 len) {
+u32  hal_i2c_write(u32 addr, const u8 *tx, u32 len) {
     return sim_i2c_write(addr, tx, len);
 }
-u32  hal_twim_read(u32 addr, u8 *rx, u32 len) {
+u32  hal_i2c_read(u32 addr, u8 *rx, u32 len) {
     return sim_i2c_read(addr, rx, len);
 }
-u32  hal_twim_write_read(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
+u32  hal_i2c_write_read(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
     return sim_i2c_wr_rd(addr, tx, tx_len, rx, rx_len);
 }
-#elif defined(ARCH_RV32)
-void _rv_i2c_bus_init(void) {}
-u32  _rv_i2c_probe(u32 addr) {
-    return sim_addr_present(addr) ? 1 : 0; /* RV32 probe: 1=ACK, 0=NACK */
-}
-u32  _rv_i2c_write(u32 addr, const u8 *tx, u32 len) {
-    return sim_i2c_write(addr, tx, len);
-}
-u32  _rv_i2c_read(u32 addr, u8 *rx, u32 len) {
-    return sim_i2c_read(addr, rx, len);
-}
-u32  _rv_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
-    return sim_i2c_wr_rd(addr, tx, tx_len, rx, rx_len);
-}
-#elif defined(ARCH_XTENSA)
-u32  _xts_i2c_write(u32 addr, const u8 *tx, u32 len) {
-    return sim_i2c_write(addr, tx, len);
-}
-u32  _xts_i2c_read(u32 addr, u8 *rx, u32 len) {
-    return sim_i2c_read(addr, rx, len);
-}
-u32  _xts_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
-    return sim_i2c_wr_rd(addr, tx, tx_len, rx, rx_len);
-}
-#endif
 
 /* ---------- CayenneLPP Wire Parser Helper ---------- */
 typedef struct {
@@ -532,13 +500,8 @@ static void parse_lpp_strict(const u8 *buf, u32 len, LppSummary *s, int allow_ze
 #define SIM_FLASH_SIZE    (SIM_FLASH_SECTORS * 4096)
 static ALIGN4 u8 g_sim_flash[SIM_FLASH_SIZE];
 
-#if defined(ARCH_XTENSA)
-#define SFL_OK  1u
-#define SFL_ERR 0u
-#else
 #define SFL_OK  0u
 #define SFL_ERR 1u
-#endif
 
 static u32 sim_fl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     (void)ctx;
@@ -552,21 +515,6 @@ static u32 sim_fl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     for (u32 i = 0; i < len; i++) g_sim_flash[addr + i] &= src[i];
     return SFL_OK;
 }
-#if defined(ARCH_RV32)
-static u32 sim_fl_erase(void *ctx, u32 addr) {
-    (void)ctx;
-    if ((addr & 4095u) || addr + 4096u > SIM_FLASH_SIZE) return SFL_ERR;
-    memset(g_sim_flash + addr, 0xFF, 4096);
-    return SFL_OK;
-}
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32);
-    void *ctx;
-} SimFlashOps;
-static const SimFlashOps k_sim_fl = { sim_fl_read, sim_fl_write, sim_fl_erase, 0 };
-#else
 static u32 sim_fl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
     if ((addr & 4095u) || addr + len > SIM_FLASH_SIZE) return SFL_ERR;
@@ -578,13 +526,10 @@ typedef struct {
     u32 (*write)(void *, u32, const u8 *, u32);
     u32 (*erase)(void *, u32, u32);
     void *ctx;
-    u32 base;
-    u32 size;
 } SimFlashOps;
-static const SimFlashOps k_sim_fl = { sim_fl_read, sim_fl_write, sim_fl_erase, 0, 0, SIM_FLASH_SIZE };
-#endif
+static const SimFlashOps k_sim_fl = { sim_fl_read, sim_fl_write, sim_fl_erase, 0 };
 
-static ALIGN4 u8 g_node[1200];
+static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
 static ALIGN4 u8 g_scratch_4k[4096];
 
 /* ============================================================================
@@ -810,15 +755,13 @@ static void test_4_fault_injection_and_bounds(void) {
         CHECK_EQ(tight[i], 0x5Au, "lpp_canary_intact");
     }
 
-#if defined(ARCH_ARM)
-    /* ARM TWIM bus-stuck detection (hal_twim_probe returns 2) */
+    /* Unified I2C bus-stuck detection (hal_i2c_probe returns 2) */
     g_bus.twim_stuck_fault = 1;
     u8 scan[160];
     memset(scan, 0, sizeof(scan));
     u32 slen = hal_sensors_format_scan(scan, sizeof(scan) - 1);
-    CHECK(t_strfind((const char *)scan, slen, "stuck") >= 0, "arm_twim_stuck_reported");
+    CHECK(t_strfind((const char *)scan, slen, "stuck") >= 0, "i2c_stuck_reported");
     g_bus.twim_stuck_fault = 0;
-#endif
 
     t_pass("sensors_fault_nack_busy_powerdown_and_bounds");
 }
@@ -855,6 +798,47 @@ static void test_5_repeater_cli_sensors(void) {
     CHECK(t_strfind((const char *)out, n, "hPa") >= 0, "cli_telemetry_baro");
 
     t_pass("repeater_cli_sensor_scan_and_telemetry");
+}
+
+/* ============================================================================
+ * Test 5b: Repeater CLI/Telemetry MCU Temperature Validity (good->invalid->good)
+ * ============================================================================ */
+static void test_5_mcu_temp_validity(void) {
+    sim_bus_reset();
+    memset(g_node, 0, sizeof(g_node));
+    wr_le16(g_node + NODE_OFF_BATT_MV, 4000);
+    g_bus.en_bme_76 = 1;
+    hal_sensors_init(g_node);
+
+    u8 out[320];
+    u32 n;
+
+    g_sim_temp_dc = 265; /* 26.5 C */
+    memset(out, 0, sizeof(out));
+    n = mc_repeater_cli(g_node, (const u8 *)"telemetry", 9, out, sizeof(out) - 1);
+    CHECK(n > 10, "cli_temp_good_len");
+    CHECK(t_strfind((const char *)out, n, "mcu=26.5C") >= 0, "cli_temp_good_shows");
+    CHECK_EQ(g_node[NODE_OFF_TEMP_VALID], 1u, "cli_temp_good_valid");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_TEMP_DC), 265u, "cli_temp_good_value");
+
+    g_sim_temp_dc = MC_TEMP_INVALID;
+    memset(out, 0, sizeof(out));
+    n = mc_repeater_cli(g_node, (const u8 *)"sensors", 7, out, sizeof(out) - 1);
+    CHECK(n > 10, "cli_temp_invalid_len");
+    CHECK(t_strfind((const char *)out, n, "mcu=") < 0, "cli_temp_invalid_hidden");
+    CHECK_EQ(g_node[NODE_OFF_TEMP_VALID], 0u, "cli_temp_invalid_cleared");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_TEMP_DC), 265u, "cli_temp_invalid_keeps_last_good");
+
+    g_sim_temp_dc = 281; /* 28.1 C */
+    memset(out, 0, sizeof(out));
+    n = mc_repeater_cli(g_node, (const u8 *)"telemetry", 9, out, sizeof(out) - 1);
+    CHECK(n > 10, "cli_temp_recovered_len");
+    CHECK(t_strfind((const char *)out, n, "mcu=28.1C") >= 0, "cli_temp_recovered_shows");
+    CHECK_EQ(g_node[NODE_OFF_TEMP_VALID], 1u, "cli_temp_recovered_valid");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_TEMP_DC), 281u, "cli_temp_recovered_value");
+
+    g_sim_temp_dc = 265;
+    t_pass("repeater_cli_mcu_temp_good_invalid_good");
 }
 
 /* ============================================================================
@@ -900,8 +884,8 @@ static void check_t096_adc_record(const char *prefs, u16 expect) {
 }
 
 static void test_t096_adc_prefs(void) {
-    /* Actual T096 nominal scale, encoded in its ARM board_config. */
-    wr_le16(board_config + 24u, 4307u);
+    /* Actual T096 nominal scale, encoded in its ARM g_board_desc. */
+    wr_le16(g_board_desc + BDESC_BATT_SCALE, 4307u);
 
     memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
     memset(g_node, 0, sizeof(g_node));
@@ -927,7 +911,7 @@ static void test_t096_adc_prefs(void) {
     check_t096_adc_record("rt_path=0\nmulti_ack=0\nadc_mult=4.800\n", 4800u);
     check_t096_adc_record("multi_ack=0\nadc_mult=4.900\nrt_path=0\nrtpath=0\n", 4900u);
 
-    wr_le16(board_config + 24u, 0u);
+    wr_le16(g_board_desc + BDESC_BATT_SCALE, 0u);
     t_pass("t096_companion_adc_prefs");
 }
 #endif
@@ -1006,6 +990,7 @@ void test_main(void) {
     test_3_bmp280_sht3x_and_osf_reject();
     test_4_fault_injection_and_bounds();
     test_5_repeater_cli_sensors();
+    test_5_mcu_temp_validity();
     test_6_mcrs_calibration_persistence();
 #if defined(ARCH_ARM)
     test_t096_adc_prefs();

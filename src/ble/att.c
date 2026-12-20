@@ -3,7 +3,6 @@
  * Handles 1..12: GAP (0x1800), GATT (0x1801), NUS (6E400001..3, RX=9, TX=11, CCCD=12).
  * ============================================================================ */
 #include "mc_ble.h"
-#include "mc_core.h"
 
 #define ATT_HANDLE_RX   9u
 #define ATT_HANDLE_TX   11u
@@ -59,24 +58,18 @@ void ble_prng_bytes(BleHost *h, u8 *dst, u32 len) {
 void mc_ble_init(BleHost *h, const u8 *addr6, u32 passkey) {
     memset(h, 0, sizeof(*h));
     if (addr6) memcpy(h->local_addr, addr6, 6u);
-    h->local_addr_type = 1u;
-    h->mtu             = (u16)ATT_MTU_DEFAULT;
-    h->passkey         = passkey;
+    h->local_addr_type   = 1u;
+    h->mtu               = (u16)ATT_MTU_DEFAULT;
+    h->passkey           = passkey;
     memcpy(h->device_name, "ommesh-fw", 10u);
-#if !defined(ARCH_ARM)
-    h->name_len = 9u;
-#endif
+    h->name_len          = 9u;
+    h->smp_last_bond_idx = 0xFFu;
     u32 seed = 0xA5A55A5Au ^ passkey;
     for (u32 i = 0; i < 6u; i++) seed = (seed * 33u) ^ h->local_addr[i];
     if (seed == 0u) seed = 0x13579BDFu;
     h->prng_state = seed;
-#if defined(ARCH_ARM)
-    h->smp_last_bond_idx = 0xFFu;
+    h->prng_hi    = seed ^ 0x9E3779B9u;
     ble_prng_bytes(h, h->local_irk, 16u);
-#elif defined(ARCH_RV32)
-    h->prng_hi = seed ^ 0x9E3779B9u;
-    ble_prng_bytes(h, h->local_irk, 16u);
-#endif
 }
 
 static u32 att_write_err(u8 *rsp, u32 rsp_cap, u8 req_op, u16 handle, u8 err_code) {
@@ -142,6 +135,78 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
     u8 op = req[0];
     u8 uuid_buf[16], val_buf[24];
     u8 err_code = 0;
+
+    /* A peer can also act as a GATT server during discovery. Its indication
+     * must be confirmed even when we do not use the attribute. An ATT Error
+     * here can interfere with a simultaneous client request (e.g. MTU). */
+    if (op == 0x1Du) { /* Handle Value Indication */
+        if (req_len < 3u || !rsp_cap) return 0u;
+        rsp[0] = 0x1Eu; /* Handle Value Confirmation */
+        return 1u;
+    }
+    if (op == 0x1Bu || op == 0x23u) return 0u; /* Single/multiple notifications */
+
+    /* Android can use a queued write for APP_START even after a local
+     * MTU response. Only one sequential NUS RX frame can be outstanding
+     * on our single ATT bearer. The HAL consumes rx_len after each PDU. */
+    if (!h->authenticated) h->prepared_len = 0u;
+    if (op == 0x16u || op == 0x18u) {
+        u32 staged = h->prepared_len;
+        h->prepared_len = 0u;
+        h->rx_len = 0u;
+        if (op == 0x18u) { /* Execute Write */
+            if (req_len != 2u || req[1] > 1u)
+                return att_write_err(rsp, rsp_cap, op, 0u, (u8)ATT_ERR_INVALID_PDU);
+            if (!rsp_cap) return 0u;
+            if (req[1]) {
+                if (!h->authenticated)
+                    return att_write_err(rsp, rsp_cap, op, ATT_HANDLE_RX,
+                                         h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH);
+                h->rx_len = staged;
+            }
+            rsp[0] = 0x19u;
+            return 1u;
+        }
+        /* Any rejected fragment invalidates the entire staged message. */
+        if (req_len < 5u || req_len > eff_mtu)
+            return att_write_err(rsp, rsp_cap, op, 0u, (u8)ATT_ERR_INVALID_PDU);
+        u16 handle = mc_rd_le16(req + 1u);
+        if (handle != ATT_HANDLE_RX)
+            return att_write_err(rsp, rsp_cap, op, handle, (!handle || handle > ATT_HANDLE_LAST)
+                                 ? (u8)ATT_ERR_INVALID_HANDLE : (u8)ATT_ERR_WRITE_NOT_PERM);
+        if (!h->authenticated)
+            return att_write_err(rsp, rsp_cap, op, handle,
+                                 h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH);
+        u32 offset = mc_rd_le16(req + 3u);
+        if (offset != staged)
+            return att_write_err(rsp, rsp_cap, op, handle, (u8)ATT_ERR_INVALID_OFFSET);
+        u32 n = req_len - 5u;
+        u32 rx_limit = (u32)COMP_MAX_FRAME_SIZE;
+        {
+            u8 h0 = 0u, h1 = 0u;
+            u32 have = 0u;
+            if (offset == 0u) {
+                if (n >= 1u) h0 = req[5];
+                if (n >= 2u) h1 = req[6];
+                have = n;
+            } else {
+                if (staged >= 1u) h0 = h->rx_buf[0];
+                if (staged >= 2u) h1 = h->rx_buf[1];
+                else if (staged == 1u && n >= 1u) h1 = req[5];
+                have = staged + n;
+            }
+            if (have >= 2u && h0 == MCEP_OPCODE && h1 == MCEP_SUB_TX_QUEUE_SEND) {
+                rx_limit = (u32)MC_COMP_FRAME_IN_MAX;
+            }
+        }
+        if (!n || offset + n > rx_limit)
+            return att_write_err(rsp, rsp_cap, op, handle, (u8)ATT_ERR_INVALID_LEN);
+        memcpy(h->rx_buf + offset, req + 5u, n);
+        h->prepared_len = offset + n;
+        memcpy(rsp + 1u, req + 1u, req_len - 1u);
+        rsp[0] = 0x17u;
+        return req_len;
+    }
 
     if (op == (u8)ATT_OP_EXCHANGE_MTU_REQ) {
         if (req_len != 3u) return att_write_err(rsp, rsp_cap, op, 0u, (u8)ATT_ERR_INVALID_PDU);
@@ -309,14 +374,15 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
         u8 werr = 0;
 
         if (handle == ATT_HANDLE_RX) {
+            h->prepared_len = 0u;
             if (!h->authenticated) {
                 werr = h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH;
             } else if (vlen > (u32)COMP_MAX_FRAME_SIZE &&
                        (vlen > sizeof(h->rx_buf) || vlen > MC_COMP_FRAME_IN_MAX ||
-                        req[3] != MCRS_OPCODE || req[4] != MCRS_SUB_TX_QUEUE_SEND)) {
+                        req[3] != MCEP_OPCODE || req[4] != MCEP_SUB_TX_QUEUE_SEND)) {
                 werr = (u8)ATT_ERR_INVALID_LEN;
             } else {
-                h->rx_len = (u16)vlen;
+                h->rx_len = vlen;
                 memcpy(h->rx_buf, req + 3u, vlen);
             }
         } else if (handle == ATT_HANDLE_CCCD) {

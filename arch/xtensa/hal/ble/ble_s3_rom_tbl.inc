@@ -526,7 +526,7 @@ g_s3_ip_funcs:
     .word 0x400045fc                   /* +0x310 r_lld_per_adv_sync_info_get */
     .word 0x4000417c                   /* +0x314 r_lld_con_activity_act_offset_compute */
     .word 0x40004188                   /* +0x318 r_lld_con_activity_offset_compute */
-    .word 0x40004194                   /* +0x31c r_lld_con_ch_map_update */
+    .word s3_lld_con_ch_map_update_wrap /* +0x31c r_lld_con_ch_map_update (with coex hold) */
     .word 0x400041a0                   /* +0x320 r_lld_con_cleanup */
     .word 0x400041ac                   /* +0x324 r_lld_con_current_tx_power_get */
     .word 0x400041b8                   /* +0x328 r_lld_con_data_flow_set */
@@ -549,8 +549,8 @@ g_s3_ip_funcs:
     .word 0x40004284                   /* +0x36c r_lld_con_max_lat_calc */
     .word 0x400043b0                   /* +0x370 r_lld_conn_dynamic_pti_process */
     .word 0x40004290                   /* +0x374 r_lld_con_offset_get */
-    .word 0x4000429c                   /* +0x378 r_lld_con_param_update */
-    .word 0x400042a8                   /* +0x37c r_lld_con_phys_update */
+    .word s3_lld_con_param_update_wrap /* +0x378 r_lld_con_param_update (with coex hold) */
+    .word s3_lld_con_phys_update_wrap  /* +0x37c r_lld_con_phys_update (with coex hold) */
     .word 0x400042b4                   /* +0x380 r_lld_con_pref_slave_evt_dur_set */
     .word 0x400042c0                   /* +0x384 r_lld_con_pref_slave_latency_set */
     .word 0x400042cc                   /* +0x388 r_lld_con_rssi_get */
@@ -572,7 +572,7 @@ g_s3_ip_funcs:
     .word 0x4000438c                   /* +0x3c8 r_lld_con_tx_len_update_for_intv */
     .word 0x40004398                   /* +0x3cc r_lld_con_tx_len_update_for_rate */
     .word 0x400043a4                   /* +0x3d0 r_lld_con_tx_prog */
-    .word 0x400044e8                   /* +0x3d4 r_lld_instant_proc_end */
+    .word s3_lld_instant_proc_end_wrap /* +0x3d4 r_lld_instant_proc_end (clears coex hold) */
     .word 0x400043c8                   /* +0x3d8 r_lld_ext_scan_dynamic_pti_process */
     .word 0x400046e0                   /* +0x3dc r_lld_scan_create_sync */
     .word 0x400046ec                   /* +0x3e0 r_lld_scan_create_sync_cancel */

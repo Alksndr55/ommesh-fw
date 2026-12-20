@@ -32,10 +32,11 @@
 
 /* --- UI Message Ring & Contact Stride --- */
 .equ UI_MSG_RING_CAP,        4
-.equ UI_MSG_STRIDE,          104
+.equ UI_MSG_STRIDE,          228
 .equ UI_MSG_OFF_TS,          0
 .equ UI_MSG_OFF_FROM,        4
 .equ UI_MSG_OFF_TEXT,        36
+.equ UI_MSG_TEXT_CAP,        192
 .equ COMP_CONT_STRIDE_UI,    152
 
 /* --- Canvas Context Offsets (32 bytes) --- */

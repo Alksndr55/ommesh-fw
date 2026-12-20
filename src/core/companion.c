@@ -3,31 +3,36 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_frame.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_board.h"
+#include "mc_alerts.h"
 
 u8 g_comp_cli_non_serial;
+extern u32  hal_sensors_format_scan(u8 *out, u32 cap) __attribute__((weak));
+extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) __attribute__((weak));
+extern void hal_ble_diag(u32 out4[4]) __attribute__((weak));
+extern u32  app_ble_format_status(u8 *out, u32 cap) __attribute__((weak));
+extern u32  mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
+extern i32  hal_read_temp_dC(void) __attribute__((weak));
+
+static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 cap) {
+    u32 (*wcli)(const u8 *, u32, u32, u8 *, u32) =
+        (u32 (*)(const u8 *, u32, u32, u8 *, u32))mc_weak_ptr((void *)mc_wifi_rt_cli);
+    return wcli ? wcli(cmd, cmd_len, now_ms, out, cap) : 0u;
+}
 
 static const char k_cmp_build[] = "2026-12-04";
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
-#if defined(TARGET_BOARD_PROMICRO)
-static const char k_cmp_mfr[]   = "ProMicro (ommesh-fw)";
-#elif defined(TARGET_BOARD_T_ECHO)
-static const char k_cmp_mfr[]   = "T-Echo (ommesh-fw)";
-#elif defined(TARGET_BOARD_T096)
-static const char k_cmp_mfr[]   = "Heltec-T096 (ommesh-fw)";
-#elif defined(TARGET_BOARD_T114)
-static const char k_cmp_mfr[]   = "Heltec-T114 (ommesh-fw)";
-#elif defined(TARGET_BOARD_MESH_POCKET)
-static const char k_cmp_mfr[]   = "MeshPocket (ommesh-fw)";
-#elif defined(TARGET_BOARD_XIAO_C6) || defined(ARCH_RV32)
-static const char k_cmp_mfr[]   = "XIAO ESP32-C6 LR2021";
-#elif defined(ARCH_XTENSA)
-static const char k_cmp_mfr[]   = "ommesh-fw ESP32-S3";
-#else
-static const char k_cmp_mfr[]   = "ommesh-fw";
-#endif
+static const char *comp_mfr_str(void) {
+    const McBoardDesc *bd = mc_board_desc();
+    return (bd && bd->mfr_ptr) ? bd->mfr_ptr : "ommesh-fw";
+}
 
 static void put_cstr(CompWriter *w, const char *s) {
     while (*s) cmp_put8(w, (u8)*s++);
+}
+
+static void put_u32_dec(CompWriter *w, u32 v) {
+    mc_buf_put_u32(w->buf, w->cap, &w->pos, v);
 }
 
 static u32 wrap_frame(u8 *out_frame, u32 body_len) {
@@ -58,10 +63,7 @@ static inline u32 cmp_txq_full(void) {
 
 /* Estimate total ACK timeout including pending TX queue & duty-cycle wait (#33) */
 static u32 cmp_est_tx_timeout_ms(const NodeState *node, const Packet *pkt) {
-    u32 base = mc_radio_est_timeout_ms(&node->radio, pkt);
-    u32 qwait = mc_comp_txq_est_wait_ms(&g_comp_txq, node, node->uptime_ms);
-    if (qwait > 0xFFFFFFFFu - base) return 0xFFFFFFFFu;
-    return base + qwait;
+    return mc_comp_txq_est_timeout_ms(&g_comp_txq, node, pkt);
 }
 
 static void emit_contact_record(CompWriter *w, const CompContact *c) {
@@ -227,11 +229,23 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     if (mc_str_eq(s, n, "ver")) {
         put_cstr(w, k_cmp_fw);
     } else if (mc_str_eq(s, n, "board")) {
-        put_cstr(w, k_cmp_mfr);
+        put_cstr(w, comp_mfr_str());
+    } else if (mc_str_eq(s, n, "mcep") || mc_str_eq(s, n, "mcrs")) {
+        w->pos += mc_cli_format_mcep(node, w->buf + w->pos, w->cap - w->pos);
+    } else if (mc_str_eq(s, n, "mcep features") || mc_str_eq(s, n, "get features")) {
+        w->pos += mc_cli_format_mcep_features(node, w->buf + w->pos, w->cap - w->pos);
     } else if (mc_str_eq(s, n, "sensor scan")) {
-        put_cstr(w, "> no i2c sensors");
+        u32 (*scan_fn)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr((void *)hal_sensors_format_scan);
+        if (scan_fn && w->pos + 2u < w->cap) {
+            put_cstr(w, "> ");
+            u32 sl = scan_fn(w->buf + w->pos, w->cap - w->pos);
+            if (sl != 0u) w->pos += sl;
+            else put_cstr(w, "no i2c sensors");
+        } else {
+            put_cstr(w, "> sensors unavailable");
+        }
     } else if (mc_str_eq(s, n, "log")) {
-        put_cstr(w, "boot: ok");
+        put_cstr(w, "> log unavailable");
     } else if ((pfx = mc_str_starts(s, n, "set name ")) != 0u) {
         const u8 *name = s + pfx;
         u32 len = n - pfx;
@@ -251,8 +265,13 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     } else if (mc_str_eq(s, n, "prefs save")) {
         PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
         u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
+#ifdef MC_ALERT_FEATURE
+        u32 alert_dirty = mc_alert_store_is_pending();
+#else
+        u32 alert_dirty = 0u;
+#endif
         if (g_cli_prefs.prefs_dirty || g_comp_gps_dirty ||
-            g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty) {
+            g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty || alert_dirty) {
             g_comp_explicit_save_req = 1u;
             put_cstr(w, "OK - save requested");
         } else {
@@ -261,8 +280,13 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     } else if (mc_str_eq(s, n, "get prefs.status")) {
         PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
         u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
+#ifdef MC_ALERT_FEATURE
+        u32 alert_dirty = mc_alert_store_is_pending();
+#else
+        u32 alert_dirty = 0u;
+#endif
         put_cstr(w, (g_cli_prefs.prefs_dirty || g_comp_gps_dirty ||
-                    g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty) ? "> pending" : "> clean");
+                    g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty || alert_dirty) ? "> pending" : "> clean");
     } else if (mc_str_eq(s, n, "get rtpath")) {
         put_cstr(w, g_cli_prefs.rtpath ? "> on" : "> off");
     } else if ((pfx = mc_str_starts(s, n, "set rtpath ")) != 0u) {
@@ -343,6 +367,41 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         g_comp_gps_dirty = 1u;
         put_cstr(w, "> now ");
         cmp_put8(w, (u8)('0' + v));
+    } else if (mc_str_eq(s, n, "get screen.timeout")) {
+        mc_cli_prefs_ensure_init();
+        put_cstr(w, "> ");
+        put_u32_dec(w, g_cli_prefs.screen_timeout_s ? g_cli_prefs.screen_timeout_s : UI_SCREEN_TIMEOUT_DEFAULT_S);
+    } else if ((pfx = mc_str_starts(s, n, "set screen.timeout ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u32 sec = 0u;
+        if (mc_cli_parse_u32(s + pfx, n - pfx, &sec) &&
+            sec >= UI_SCREEN_TIMEOUT_MIN_S && sec <= UI_SCREEN_TIMEOUT_MAX_S) {
+            g_cli_prefs.screen_timeout_s = (u16)sec;
+            g_comp_screen_dirty          = 1u;
+            g_comp_gps_dirty             = 1u;
+            put_cstr(w, "OK");
+        } else {
+            put_cstr(w, "Error, must be 5..300");
+        }
+    } else if (mc_str_eq(s, n, "get screen.home")) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = (g_cli_prefs.screen_home <= 6u) ? g_cli_prefs.screen_home : 0u;
+        put_cstr(w, "> ");
+        put_u32_dec(w, hp);
+        put_cstr(w, " (");
+        put_cstr(w, mc_cli_screen_home_name(hp, 1u));
+        cmp_put8(w, ')');
+    } else if ((pfx = mc_str_starts(s, n, "set screen.home ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = 0u;
+        if (mc_cli_parse_screen_home(s + pfx, n - pfx, 1u, &hp)) {
+            g_cli_prefs.screen_home = hp;
+            g_comp_screen_dirty     = 1u;
+            g_comp_gps_dirty        = 1u;
+            put_cstr(w, "OK");
+        } else {
+            put_cstr(w, "Error, use 0..6 or home|msgs|nodes|radio|gps|ota|advert");
+        }
     } else if (mc_str_eq(s, n, "get screen")) {
         put_cstr(w, "> ");
         if (g_comp_screen_mode == 1u) put_cstr(w, "manual");
@@ -379,13 +438,54 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         } else {
             put_cstr(w, "Error, must be 0,1, or 2");
         }
+#ifdef MC_ALERT_FEATURE
+    } else if (w->pos < w->cap && (r = mc_alert_cli_cmd(node, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
+#endif
+    } else if (mc_str_eq(s, n, "ble on")) {
+        g_cli_prefs.ble_apply_req = 1u;
+        put_cstr(w, "OK BLE ON");
+    } else if (mc_str_eq(s, n, "ble off")) {
+        g_cli_prefs.ble_apply_req = 2u;
+        put_cstr(w, "OK BLE OFF");
+    } else if (mc_str_eq(s, n, "ble status")) {
+        u32 (*st_fn)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr((void *)app_ble_format_status);
+        if (st_fn && w->pos < w->cap) {
+            w->pos += st_fn(w->buf + w->pos, w->cap - w->pos);
+        } else {
+            put_cstr(w, g_rptr_ble_en ? "> ble=on" : "> ble=off");
+        }
+    } else if (mc_str_eq(s, n, "ble diag")) {
+        void (*diag_fn)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_ble_diag);
+        if (diag_fn && w->pos + 40u <= w->cap) {
+            static const char k_hex[] = "0123456789ABCDEF";
+            u32 dw[4] = { 0u, 0u, 0u, 0u };
+            diag_fn(dw);
+            put_cstr(w, "BLE ");
+            for (u32 i = 0u; i < 4u; i++) {
+                if (i > 0u) cmp_put8(w, ' ');
+                for (u32 j = 0u; j < 8u; j++) {
+                    cmp_put8(w, (u8)k_hex[(dw[i] >> (28u - j * 4u)) & 0xFu]);
+                }
+            }
+        } else {
+            put_cstr(w, "> ble diag unavailable");
+        }
     } else if (w->pos < w->cap && (r = mc_cli_radio_prefs(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
+#if MC_HAS_WIFI
     } else if (w->pos < w->cap && (r = mc_cli_wifi_mqtt_cmd(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
+#endif
     } else if (w->pos < w->cap && (r = mc_cli_fw_ota_cmd(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
+    } else if (w->pos < w->cap && mc_str_starts(s, n, "wifi ") != 0u && !mc_str_starts(s, n, "wifi espnow") &&
+               (r = comp_call_wifi_rt_cli(s, n, node->uptime_ms, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
     } else if (w->pos < w->cap && (r = mc_cli_gps_ext(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
+    } else if (mc_mcsp_client_cli && w->pos < w->cap &&
+               (r = mc_mcsp_client_cli(node, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (mc_v119_cli_ext && w->pos < w->cap) {
         r = mc_v119_cli_ext(node, s, n, w->buf + w->pos, w->cap - w->pos);
@@ -394,18 +494,33 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     } else {
         put_cstr(w, "Unknown command");
     }
-    if (mc_str_starts(s, n, "set ") || mc_str_starts(s, n, "gps ")) {
-        const u8 *rb = w->buf + 1u;
-        u32 rl = (w->pos > 1u) ? (w->pos - 1u) : 0u;
-        if (rl >= 3u && rb[2] == '|') { rb += 3u; rl -= 3u; }
-        if (rl > 0u && !mc_str_starts(rb, rl, "Err") && !mc_str_starts(rb, rl, "err") &&
-            !mc_str_starts(rb, rl, "ERR") && !mc_str_starts(rb, rl, "Unknown") &&
-            !mc_str_starts(rb, rl, "unknown") && !mc_str_starts(rb, rl, "??")) {
-            g_cli_prefs.prefs_dirty = 1u;
-            if (mc_str_starts(s, n, "set name ")) {
-                g_comp_name_dirty = 1u;
-            } else if (mc_str_starts(s, n, "set multi.acks ")) {
-                g_comp_multi_acks = g_cli_prefs.multi_acks;
+    {
+        u32 is_mut_set = mc_str_starts(s, n, "set ") &&
+                         !mc_str_starts(s, n, "set alert.") &&
+                         !mc_str_starts(s, n, "set alert ");
+        u32 is_mut_gps = mc_str_eq(s, n, "gps on") ||
+                         mc_str_eq(s, n, "gps off") ||
+                         mc_str_starts(s, n, "gps advert ") != 0u ||
+                         mc_str_starts(s, n, "gps period ") != 0u ||
+                         mc_str_starts(s, n, "gps firstfix ") != 0u ||
+                         mc_str_starts(s, n, "gps interval ") != 0u ||
+                         mc_str_eq(s, n, "gps setloc");
+        if (is_mut_set || is_mut_gps) {
+            const u8 *rb = w->buf + 1u;
+            u32 rl = (w->pos > 1u) ? (w->pos - 1u) : 0u;
+            if (rl >= 3u && rb[2] == '|') { rb += 3u; rl -= 3u; }
+            u32 ok_reply = (rl > 0u &&
+                !mc_str_starts(rb, rl, "Err") && !mc_str_starts(rb, rl, "err") &&
+                !mc_str_starts(rb, rl, "ERR") && !mc_str_starts(rb, rl, "Unknown") &&
+                !mc_str_starts(rb, rl, "unknown") && !mc_str_starts(rb, rl, "??") &&
+                !mc_str_eq(rb, rl, "no fix"));
+            if (ok_reply) {
+                g_cli_prefs.prefs_dirty = 1u;
+                if (mc_str_starts(s, n, "set name ")) {
+                    g_comp_name_dirty = 1u;
+                } else if (mc_str_starts(s, n, "set multi.acks ")) {
+                    g_comp_multi_acks = g_cli_prefs.multi_acks;
+                }
             }
         }
     }
@@ -420,7 +535,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     if (plen == 0u || plen > MC_COMP_FRAME_IN_MAX || plen + 3u > in_len) return 0u;
 
     const u8 *in = in_frame + 3u;
-    if (plen > COMP_MAX_FRAME_SIZE && (in[0] != MCRS_OPCODE || in[1] != MCRS_SUB_TX_QUEUE_SEND)) return 0u;
+    if (plen > COMP_MAX_FRAME_SIZE &&
+        (in[0] != MCEP_OPCODE || in[1] != MCEP_SUB_TX_QUEUE_SEND)) return 0u;
     mc_companion_init_channels();
     g_comp_txq.staged_ack = 0u;
     g_comp_txq.staged_text = 0u;
@@ -436,11 +552,13 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, COMP_FW_VER_CODE);
         cmp_put8(&w, (u8)(COMP_MAX_CONTACTS / 2u));
         cmp_put8(&w, COMP_MAX_CHANNELS);
+        const McBoardDesc *bd = mc_board_desc();
         u32 pin = g_comp_ble_pin;
-        if (pin == 0u && node->board_id == BOARD_PROMICRO) pin = 123456u;
+        if (pin == 0u && ((bd && (bd->hw_caps & HW_CAP_DEFAULT_PIN_123456)) ||
+                          (!bd && node->board_id == BOARD_PROMICRO))) pin = 123456u;
         cmp_put32(&w, pin);
         cmp_put_str_padded(&w, k_cmp_build, 12u);
-        cmp_put_str_padded(&w, k_cmp_mfr,   40u);
+        cmp_put_str_padded(&w, comp_mfr_str(), 40u);
         cmp_put_str_padded(&w, k_cmp_fw,    20u);
         cmp_put8(&w, (u8)(node->flags & 1u));
         cmp_put8(&w, g_comp_hash_mode);
@@ -730,29 +848,27 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     case CMD_SEND_SELF_ADVERT: {
         if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         u32 is_flood = (plen >= 2u && in[1] == 1u) ? 1u : 0u;
-        mc_advert_build_packet(node, &g_comp_tx_pkt);
-        if (is_flood) {
-            g_comp_tx_pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
-            g_comp_tx_pkt.path_len = 0u;
-            mc_companion_apply_flood_scope(&g_comp_tx_pkt);
-        } else {
-            g_comp_tx_pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_DIRECT);
-            g_comp_tx_pkt.path_len = 0u;
-            g_comp_tx_pkt.tc0      = 0u;
-            g_comp_tx_pkt.tc1      = 0u;
-        }
+        (void)cmp_build_self_advert(node, &g_comp_tx_pkt, is_flood, 0u);
         cmp_mark_own_pkt(node, &g_comp_tx_pkt);
         node->flags |= NODE_FLAG_TX_PENDING;
         return finish_ok(out_frame, &w);
     }
 
-    case CMD_GET_CONTACTS:
+    case CMD_GET_CONTACTS: {
+        u8 req_owner = g_comp_active_link ? g_comp_active_link : COMP_LINK_SERIAL;
+        if (g_comp_contact_iter != 0u && g_comp_iter_owner != COMP_LINK_NONE &&
+            g_comp_iter_owner != req_owner) {
+            return finish_err(out_frame, &w, ERR_CODE_BAD_STATE);
+        }
+        g_comp_iter_owner     = req_owner;
+        g_comp_iter_session++;
         g_comp_contact_since  = (plen >= 5u) ? mc_rd_le32(in + 1u) : 0u;
         g_comp_contact_max_ts = 0u;
         g_comp_contact_iter   = 1u;
         cmp_put8(&w, RESP_CODE_CONTACTS_START);
         cmp_put32(&w, g_comp_contact_cnt);
         return wrap_frame(out_frame, w.pos);
+    }
 
     case CMD_ADD_UPDATE_CONTACT: {
         if (plen < 36u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
@@ -852,6 +968,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             }
             if (had_scope) {
                 mc_cli_prefs_ensure_init();
+                mc_comp_txq_cancel_periodic(&g_comp_txq, MC_COMP_ADV_FLOOD);
                 g_comp_scope_name[0] = 0u;
                 memset(g_comp_scope_key, 0, 16u);
                 g_cli_prefs.prefs_dirty = 1u;
@@ -870,6 +987,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             g_comp_scope_name[nlen] != 0u ||
             memcmp(g_comp_scope_key, in + 32u, 16u) != 0) {
             mc_cli_prefs_ensure_init();
+            mc_comp_txq_cancel_periodic(&g_comp_txq, MC_COMP_ADV_FLOOD);
             memcpy(g_comp_scope_name, in + 1u, nlen);
             g_comp_scope_name[nlen] = 0u;
             memcpy(g_comp_scope_key, in + 32u, 16u);
@@ -954,11 +1072,23 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             if (vn >= 1u && v[0] == '1') en = 1u;
             else if (vn >= 2u && v[0] == 'o' && v[1] == 'n') en = 1u;
             u8 *gps_v = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
-            if (gps_v) *gps_v = en ? 0u : 0xFFu;
+            if (gps_v) {
+                if (!en) *gps_v = 0xFFu;
+                else if (*gps_v == 0xFFu) *gps_v = 0u;
+            }
+            g_gps_cli_cfg.enabled = en;
+            g_gps_cli_cfg.hw_on   = en;
+            if (en) {
+                g_gps_cli_cfg.win_start_ms = node->uptime_ms;
+                g_gps_cli_cfg.fix_at_ms    = 0u;
+            } else {
+                g_gps_cli_cfg.flags &= (u8)~0x02u; /* clear ONCE_ACTIVE */
+            }
             if (en != g_comp_gps_en) {
                 g_comp_gps_en    = en;
                 g_comp_ts_dirty  = 1u;
                 g_comp_gps_dirty = 1u;
+                g_cli_prefs.prefs_dirty = 1u;
             }
             return finish_ok(out_frame, &w);
         }
@@ -1312,6 +1442,11 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SEND_TELEMETRY_REQ:
         if (plen == 4u) {
+            i32 (*temp_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)hal_read_temp_dC);
+            if (temp_fn) {
+                i32 td = temp_fn();
+                mc_node_temp_sample(node, td);
+            }
             cmp_put8(&w, PUSH_CODE_TELEM_RESP);
             cmp_put8(&w, 0u);
             cmp_put_bytes(&w, node->pub_key, 6u);
@@ -1422,8 +1557,10 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 6u || memcmp(in + 1u, "reset", 5u) != 0) {
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
-        g_comp_contact_cnt    = 0u;
-        g_comp_contacts_dirty = 0u;
+        g_comp_contact_cnt       = 0u;
+        g_comp_contacts_dirty    = 0u;
+        g_comp_contacts_load_err = 0u;
+        mc_companion_cancel_iter(COMP_LINK_NONE);
         g_comp_channels_dirty = 0u;
         g_comp_identity_dirty   = 0u;
         g_comp_gps_dirty        = 0u;
@@ -1471,15 +1608,15 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     case CMD_RUN_CLI_COMMAND:
         return handle_cli_cmd(node, in, plen, out_frame, &w);
 
-    case MCRS_OPCODE: {
+    case MCEP_OPCODE: {
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
-        if (in[1] == MCRS_SUB_SEND_PEER_DATA) {
-            if (plen < 15u || plen > 15u + MCRS_MAX_PEER_DATA_LEN ||
+        if (in[1] == MCEP_SUB_SEND_PEER_DATA) {
+            if (plen < 15u || plen > 15u + MCEP_MAX_PEER_DATA_LEN ||
                 (in[13] | in[14]) == 0u) {
                 return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
             }
         }
-        u32 mlen = mc_mcrs_handle_cmd ? mc_mcrs_handle_cmd(node, in, plen, w.buf, w.cap) : 0u;
+        u32 mlen = mc_mcep_handle_cmd ? mc_mcep_handle_cmd(node, in, plen, w.buf, w.cap) : 0u;
         if (mlen == 0u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
         return wrap_frame(out_frame, mlen);
     }
@@ -1489,9 +1626,20 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     }
 }
 
-u32 mc_companion_poll_iter_frame(u8 *out_frame) {
+void mc_companion_cancel_iter(u8 owner) {
+    if (owner == COMP_LINK_NONE || g_comp_iter_owner == owner) {
+        g_comp_contact_iter = 0u;
+        g_comp_iter_owner   = COMP_LINK_NONE;
+        g_comp_iter_session++;
+    }
+}
+
+u32 mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const u8 *, u32)) {
     u32 it = g_comp_contact_iter;
-    if (it == 0u) return 0u;
+    if (it == 0u || !out_frame || !send_fn) return 0u;
+    if (g_comp_iter_owner != COMP_LINK_NONE && link != COMP_LINK_NONE && g_comp_iter_owner != link) {
+        return 0u;
+    }
 
     CompWriter w = { out_frame + 3u, 0u, 200u };
     u32 idx = it - 1u;
@@ -1501,16 +1649,30 @@ u32 mc_companion_poll_iter_frame(u8 *out_frame) {
     while (idx < cnt) {
         const CompContact *c = &g_comp_contacts[idx];
         if (c->lastmod > g_comp_contact_since || (c->lastmod == 0u && g_comp_contact_since == 0u)) {
+            emit_contact_record(&w, c);
+            u32 total = wrap_frame(out_frame, w.pos);
+            if (!send_fn(out_frame, total)) return 0u;
             g_comp_contact_iter = idx + 2u;
             if (c->lastmod > g_comp_contact_max_ts) g_comp_contact_max_ts = c->lastmod;
-            emit_contact_record(&w, c);
-            return wrap_frame(out_frame, w.pos);
+            return total;
         }
         idx++;
     }
 
-    g_comp_contact_iter = 0u;
     cmp_put8(&w, RESP_CODE_END_OF_CONTACTS);
     cmp_put32(&w, g_comp_contact_max_ts);
-    return wrap_frame(out_frame, w.pos);
+    u32 total = wrap_frame(out_frame, w.pos);
+    if (!send_fn(out_frame, total)) return 0u;
+    g_comp_contact_iter = 0u;
+    g_comp_iter_owner   = COMP_LINK_NONE;
+    return total;
+}
+
+static u32 iter_accept_always(const u8 *frame, u32 len) {
+    (void)frame; (void)len;
+    return 1u;
+}
+
+u32 mc_companion_poll_iter_frame(u8 *out_frame) {
+    return mc_companion_poll_iter_for_link(COMP_LINK_NONE, out_frame, iter_accept_always);
 }

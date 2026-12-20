@@ -17,6 +17,11 @@ void hal_serial_write(const u8 *buf, u32 len) {
     used = len;
 }
 
+u32 hal_serial_try_write(const u8 *buf, u32 len) {
+    hal_serial_write(buf, len);
+    return 1u;
+}
+
 int main(void) {
 #if defined(ARCH_ARM)
     const char *want = "[BOOT] last fault pc=12345678 lr=abcdef01 exc_return=00000004\r\n";

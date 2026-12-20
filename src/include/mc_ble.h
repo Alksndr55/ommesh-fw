@@ -31,106 +31,7 @@ _Static_assert(sizeof(BleBond) == BLE_BOND_STRIDE, "BleBond size");
 _Static_assert(offsetof(BleBond, ltk) == BOND_OFF_LTK, "BOND_OFF_LTK");
 _Static_assert(offsetof(BleBond, irk) == BOND_OFF_IRK, "BOND_OFF_IRK");
 
-/* Per-ISA BleHost Struct (bytes 0..23 unified; internal layout matches existing HAL/app/tests) */
-#if defined(ARCH_ARM)
-typedef struct {
-    u8      local_addr[6];      /* +0 */
-    u8      local_addr_type;    /* +6 */
-    u8      peer_addr_type;     /* +7 */
-    u8      peer_addr[6];       /* +8 */
-    u16     mtu;                /* +14 */
-    u16     cccd;               /* +16 */
-    u8      authenticated;      /* +18 */
-    u8      keyed;              /* +19 */
-    u32     passkey;            /* +20 */
-    u8      device_name[24];    /* +24 */
-    u8      local_irk[16];      /* +48 */
-    u16     rx_len;             /* +64 */
-    u8      write_pending;      /* +66 */
-    u8      smp_stage;          /* +67 */
-    u8      smp_round;          /* +68 */
-    u8      smp_fail_count;     /* +69 */
-    u8      smp_bonded_flag;    /* +70 */
-    u8      bond_count;         /* +71 */
-    u32     lockout_until_ms;   /* +72 */
-    u32     prng_state;         /* +76 */
-    u8      smp_req[6];         /* +80 */
-    u8      smp_rsp[6];         /* +86 */
-    u8      smp_priv[32];       /* +92 */
-    u8      smp_pub[64];        /* +124 */
-    u8      smp_peer_x[32];     /* +188 */
-    u8      smp_dhkey[32];      /* +220 */
-    u8      smp_confirm[16];    /* +252 */
-    u8      smp_peer_nonce[16]; /* +268 */
-    u8      smp_nonce[16];      /* +284 */
-    u8      smp_ltk[16];        /* +300 */
-    u8      smp_mackey[16];     /* +316 */
-    u8      smp_peer_irk[16];   /* +332 */
-    u8      smp_peer_id_kind;   /* +348 */
-    u8      smp_peer_id_addr[6];/* +349 */
-    u8      smp_last_bond_idx;  /* +355 */
-    BleBond bonds[BLE_MAX_BONDS];/* +356 (176B) */
-    u8      rx_buf[180];        /* +532 */
-    u8      _reserved[56];      /* +712 -> 768 */
-} BleHost;
-_Static_assert(sizeof(BleHost) == 768u, "ARM BleHost size");
-_Static_assert(offsetof(BleHost, rx_len)           == 64u,  "ARM BLE_OFF_RX_LEN");
-_Static_assert(offsetof(BleHost, smp_fail_count)   == 69u,  "ARM BLE_OFF_SMP_FAIL_COUNT");
-_Static_assert(offsetof(BleHost, bond_count)       == 71u,  "ARM BLE_OFF_BOND_COUNT");
-_Static_assert(offsetof(BleHost, lockout_until_ms) == 72u,  "ARM BLE_OFF_LOCKOUT_UNTIL_MS");
-_Static_assert(offsetof(BleHost, smp_ltk)          == 300u, "ARM BLE_OFF_SMP_LTK");
-_Static_assert(offsetof(BleHost, bonds)            == 356u, "ARM BLE_OFF_BONDS");
-_Static_assert(offsetof(BleHost, rx_buf)           == 532u, "ARM BLE_OFF_RX_BUF");
-
-#elif defined(ARCH_RV32)
-typedef struct {
-    u8      local_addr[6];      /* +0 */
-    u8      local_addr_type;    /* +6 */
-    u8      peer_addr_type;     /* +7 */
-    u8      peer_addr[6];       /* +8 */
-    u16     mtu;                /* +14 */
-    u16     cccd;               /* +16 */
-    u8      authenticated;      /* +18 */
-    u8      keyed;              /* +19 */
-    u32     passkey;            /* +20 */
-    u8      device_name[24];    /* +24 */
-    u8      name_len;           /* +48 */
-    u8      smp_stage;          /* +49 */
-    u8      smp_round;          /* +50 */
-    u8      smp_flags;          /* +51 */
-    u32     smp_fail_count;     /* +52 */
-    u32     lockout_until_ms;   /* +56 */
-    u32     prng_state;         /* +60 */
-    u32     prng_hi;            /* +64 */
-    u8      smp_req[6];         /* +68 */
-    u8      smp_rsp[6];         /* +74 */
-    u8      smp_priv[32];       /* +80 */
-    u8      smp_pub[64];        /* +112 */
-    u8      smp_peer_x[32];     /* +176 */
-    u8      smp_dhkey[32];      /* +208 */
-    u8      smp_confirm[16];    /* +240 */
-    u8      smp_peer_nonce[16]; /* +256 */
-    u8      smp_nonce[16];      /* +272 */
-    u8      smp_ltk[16];        /* +288 */
-    u8      smp_mackey[16];     /* +304 */
-    u8      smp_peer_irk[16];   /* +320 */
-    u32     rx_len;             /* +336 */
-    u8      rx_buf[180];        /* +340 */
-    u32     bond_count;         /* +520 */
-    BleBond bonds[BLE_MAX_BONDS];/* +524 (176B) */
-    u8      local_irk[16];      /* +700 */
-    u8      _pad[4];            /* +716 -> 720 */
-} BleHost;
-_Static_assert(sizeof(BleHost) == 720u, "RV32 BleHost size");
-_Static_assert(offsetof(BleHost, smp_fail_count)   == 52u,  "RV32 BLE_OFF_FAIL_COUNT");
-_Static_assert(offsetof(BleHost, lockout_until_ms) == 56u,  "RV32 BLE_OFF_LOCKOUT_UNTIL");
-_Static_assert(offsetof(BleHost, smp_ltk)          == 288u, "RV32 BLE_OFF_SESSION_LTK");
-_Static_assert(offsetof(BleHost, rx_len)           == 336u, "RV32 BLE_OFF_RX_LEN");
-_Static_assert(offsetof(BleHost, rx_buf)           == 340u, "RV32 BLE_OFF_RX_BUF");
-_Static_assert(offsetof(BleHost, bond_count)       == 520u, "RV32 BLE_OFF_BOND_COUNT");
-_Static_assert(offsetof(BleHost, bonds)            == 524u, "RV32 BLE_OFF_BONDS");
-
-#else /* ARCH_XTENSA */
+/* Canonical 728-byte BleHost Struct (identical across ARM, RV32, Xtensa) */
 typedef struct {
     u8      local_addr[6];      /* +0 */
     u8      local_addr_type;    /* +6 */
@@ -142,37 +43,57 @@ typedef struct {
     u8      keyed;              /* +19 */
     u32     passkey;            /* +20 */
     u32     prng_state;         /* +24 */
-    u8      smp_stage;          /* +28 */
-    u8      smp_round;          /* +29 */
-    u8      bond_count;         /* +30 */
-    u8      name_len;           /* +31 */
-    u32     smp_fail_count;     /* +32 */
-    u32     lockout_until_ms;   /* +36 */
-    u8      smp_req[6];         /* +40 */
-    u8      smp_rsp[6];         /* +46 */
-    u8      device_name[24];    /* +52 */
-    u8      smp_pub_x[32];      /* +76 */
-    u8      smp_peer_x[32];     /* +108 */
-    u8      smp_dhkey[32];      /* +140 */
-    u8      smp_confirm[16];    /* +172 */
-    u8      smp_nonce[16];      /* +188 */
-    u8      smp_peer_nonce[16]; /* +204 */
-    u8      smp_ltk[16];        /* +220 */
-    u8      smp_peer_irk[16];   /* +236 */
-    u32     rx_len;             /* +252 */
-    u8      rx_buf[180];        /* +256 */
-    BleBond bonds[BLE_MAX_BONDS];/* +436 (176B) */
-    u8      _tail[28];          /* +612 -> 640 */
+    u32     prng_hi;            /* +28 */
+    u8      smp_stage;          /* +32 */
+    u8      smp_round;          /* +33 */
+    u8      bond_count;         /* +34 */
+    u8      name_len;           /* +35 */
+    u8      smp_flags;          /* +36 */
+    u8      smp_last_bond_idx;  /* +37 */
+    u8      smp_peer_id_kind;   /* +38 */
+    u8      write_pending;      /* +39 */
+    u32     smp_fail_count;     /* +40 */
+    u32     lockout_until_ms;   /* +44 */
+    u8      device_name[24];    /* +48 */
+    u8      smp_req[6];         /* +72 */
+    u8      smp_rsp[6];         /* +78 */
+    u8      smp_peer_id_addr[6];/* +84 */
+    u8      _pad[2];            /* +90 */
+    u8      smp_priv[32];       /* +92 */
+    u8      smp_pub[64];        /* +124 (X-coord at +124..+155) */
+    u8      smp_peer_x[32];     /* +188 */
+    u8      smp_dhkey[32];      /* +220 */
+    u8      smp_confirm[16];    /* +252 */
+    u8      smp_nonce[16];      /* +268 */
+    u8      smp_peer_nonce[16]; /* +284 */
+    u8      smp_ltk[16];        /* +300 */
+    u8      smp_mackey[16];     /* +316 */
+    u8      smp_peer_irk[16];   /* +332 */
+    u8      local_irk[16];      /* +348 */
+    u32     rx_len;             /* +364 */
+    u32     prepared_len;       /* +368 */
+    u8      rx_buf[180];        /* +372 */
+    BleBond bonds[BLE_MAX_BONDS];/* +552 (176B) -> 728 */
 } BleHost;
-_Static_assert(sizeof(BleHost) == 640u, "Xtensa BleHost size");
-_Static_assert(offsetof(BleHost, bond_count)       == 30u,  "Xtensa BLE_OFF_BOND_COUNT");
-_Static_assert(offsetof(BleHost, smp_fail_count)   == 32u,  "Xtensa BLE_OFF_FAIL_COUNT");
-_Static_assert(offsetof(BleHost, lockout_until_ms) == 36u,  "Xtensa BLE_OFF_LOCKOUT_UNTIL");
-_Static_assert(offsetof(BleHost, smp_ltk)          == 220u, "Xtensa BLE_OFF_LTK");
-_Static_assert(offsetof(BleHost, rx_len)           == 252u, "Xtensa BLE_OFF_RX_LEN");
-_Static_assert(offsetof(BleHost, rx_buf)           == 256u, "Xtensa BLE_OFF_RX_BUF");
-_Static_assert(offsetof(BleHost, bonds)            == 436u, "Xtensa BLE_OFF_BONDS");
-#endif
+
+_Static_assert(sizeof(BleHost) == BLE_HOST_SIZE,                     "BleHost size");
+_Static_assert(sizeof(((BleHost *)0)->rx_buf) >= MC_COMP_FRAME_IN_MAX, "NUS RX frame capacity");
+_Static_assert(offsetof(BleHost, prng_state)       == BLE_HOST_OFF_PRNG,       "BLE_HOST_OFF_PRNG");
+_Static_assert(offsetof(BleHost, smp_stage)        == BLE_HOST_OFF_SMP_STAGE,  "BLE_HOST_OFF_SMP_STAGE");
+_Static_assert(offsetof(BleHost, smp_round)        == BLE_HOST_OFF_SMP_ROUND,  "BLE_HOST_OFF_SMP_ROUND");
+_Static_assert(offsetof(BleHost, bond_count)       == BLE_HOST_OFF_BOND_COUNT, "BLE_HOST_OFF_BOND_COUNT");
+_Static_assert(offsetof(BleHost, name_len)         == BLE_HOST_OFF_NAME_LEN,   "BLE_HOST_OFF_NAME_LEN");
+_Static_assert(offsetof(BleHost, smp_fail_count)   == BLE_HOST_OFF_FAIL_COUNT, "BLE_HOST_OFF_FAIL_COUNT");
+_Static_assert(offsetof(BleHost, lockout_until_ms) == BLE_HOST_OFF_LOCKOUT,    "BLE_HOST_OFF_LOCKOUT");
+_Static_assert(offsetof(BleHost, device_name)      == BLE_HOST_OFF_NAME,       "BLE_HOST_OFF_NAME");
+_Static_assert(offsetof(BleHost, smp_req)          == BLE_HOST_OFF_SMP_REQ,    "BLE_HOST_OFF_SMP_REQ");
+_Static_assert(offsetof(BleHost, smp_rsp)          == BLE_HOST_OFF_SMP_RSP,    "BLE_HOST_OFF_SMP_RSP");
+_Static_assert(offsetof(BleHost, smp_ltk)          == BLE_HOST_OFF_LTK,        "BLE_HOST_OFF_LTK");
+_Static_assert(offsetof(BleHost, local_irk)        == BLE_HOST_OFF_LOCAL_IRK,  "BLE_HOST_OFF_LOCAL_IRK");
+_Static_assert(offsetof(BleHost, rx_len)           == BLE_HOST_OFF_RX_LEN,     "BLE_HOST_OFF_RX_LEN");
+_Static_assert(offsetof(BleHost, prepared_len)     == BLE_HOST_OFF_PREP_LEN,   "BLE_HOST_OFF_PREP_LEN");
+_Static_assert(offsetof(BleHost, rx_buf)           == BLE_HOST_OFF_RX_BUF,     "BLE_HOST_OFF_RX_BUF");
+_Static_assert(offsetof(BleHost, bonds)            == BLE_HOST_OFF_BONDS,      "BLE_HOST_OFF_BONDS");
 
 /* BLE Security Manager Crypto Toolbox (src/ble/ble_crypto.c) */
 void mc_ble_cmac(const u8 *key16, const u8 *msg, u32 msg_len, u8 *mac16);
@@ -197,11 +118,7 @@ u32  mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air, const u8 *lt
 void mc_ble_bond_store(BleHost *h, u8 kind, const u8 *addr6_air, const u8 *ltk16, const u8 *irk16);
 void mc_ble_set_peer_addr(BleHost *h, u8 kind, const u8 *addr6_air);
 i32  mc_ble_find_bond(const BleHost *h, u8 addr_type, const u8 *addr6_air);
-#if defined(ARCH_RV32)
-i32  mc_ble_match_rpa(const BleHost *h, u8 peer_type, const u8 *addr6_air);
-#else
 i32  mc_ble_match_rpa(const BleHost *h, const u8 *addr6_air);
-#endif
 
 /* Internal shared helpers (src/ble/att.c -> src/ble/smp.c) */
 u32  ble_ct_memeq(const u8 *a, const u8 *b, u32 len);

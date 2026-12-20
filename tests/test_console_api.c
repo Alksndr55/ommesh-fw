@@ -1,4 +1,4 @@
-﻿/* ============================================================================
+/* ============================================================================
  * Comprehensive Console API (CLI) Test Suite (ARM, RV32, Xtensa)
  *
  * Covers EVERY console command across:
@@ -73,6 +73,7 @@ extern u32  mc_rptr_get_af(void);
 extern u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 extern void mc_txq_init(void *q);
 extern u32  mc_txq_calc_delay_ms(const void *node, const void *pkt, u32 route_act, u32 enc_len);
+extern void mc_txq_set_rx_busy_cb(u32 (*cb)(u32 now_ms));
 extern u32  mc_txq_enqueue(void *q, void *node, const void *pkt, const u8 *hash8,
                            u32 now_ms, u32 delay_ms, u8 flags,
                            void (*log_write)(const u8 *buf, u32 len));
@@ -97,11 +98,7 @@ extern i32  mc_wifi_rt_get_init_err(void);
 extern u32  mc_wifi_rt_get_init_fails(void);
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
 extern void mc_ack_table_init(void *tbl);
-#if defined(ARCH_ARM)
-extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms);
-#else
 extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pub);
-#endif
 extern u8   g_comp_tx_pkt[];
 extern u8   g_comp_txq[];
 extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
@@ -132,10 +129,10 @@ extern u32  mc_cli_radio_prefs(void *node, u32 serial, u32 is_comp,
                                const u8 *cmd, u32 len, u8 *resp, u32 cap);
 extern u32  mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor);
 extern u32  g_rptr_txq_len;
-extern void mock_hal_reset_state(void);
 #if !defined(ARCH_RV32)
 extern u32  sx1262_init(const void *cfg);
 extern u32  sx1262_set_rx(void);
+extern void mock_hal_reset_state(void);
 extern u32  mock_reg_rxgain;
 extern u32  mock_cmd_count;
 extern u8   mock_cmd_log[];
@@ -147,11 +144,7 @@ extern u8   g_comp_hash_mode;
 extern u8   g_comp_fg_en;
 extern u8   g_cli_prefs[];
 
-#if defined(ARCH_RV32)
-extern u32  mc_room_cli(void *room, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
-#else
 extern u32  mc_room_cli(void *room, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
-#endif
 
 extern void mc_stats_reset(void *node);
 extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
@@ -334,11 +327,7 @@ static u32 rptr_cmd_remote(u32 sender_ts, const char *cmd) {
 
 static u32 room_cmd(const char *cmd) {
     memset(t_resp, 0, sizeof(t_resp));
-#if defined(ARCH_RV32)
-    u32 n = mc_room_cli(t_room, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
-#else
     u32 n = mc_room_cli(t_room, 1770000000u, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
-#endif
     t_resp[n] = 0;
     return n;
 }
@@ -550,7 +539,11 @@ static void test_sec03_info_identity_acl(void) {
     expect_eq("rptr: board", t_resp, n, "promicro");
 
     n = rptr_cmd("mcrs");
-    expect_pfx("rptr: mcrs", t_resp, n, "> MCRS v3");
+    expect_pfx("rptr: mcrs", t_resp, n, "> MCEP v4");
+    n = rptr_cmd("mcep");
+    expect_pfx("rptr: mcep", t_resp, n, "> MCEP v4");
+    n = rptr_cmd("mcep features");
+    expect_has("rptr: mcep features", t_resp, n, "ota:1");
 
     n = rptr_cmd("power");
     expect_has("rptr: power", t_resp, n, "batt:");
@@ -662,6 +655,8 @@ static void test_sec04_radio(void) {
     expect_eq("rptr: set radio invalid", t_resp, n, "Error, invalid radio params");
     /* restore */
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
 
     n = rptr_cmd("tempradio 868.5,125,9,5,5");
     expect_eq("rptr: tempradio valid", t_resp, n, "OK - temp params for 5 mins");
@@ -703,6 +698,8 @@ static void test_sec04_radio(void) {
     n = rptr_cmd("get int.thresh");
     expect_eq("rptr: get int.thresh -> 14", t_resp, n, "> 14");
 
+    n = rptr_cmd("get cad");
+    expect_eq("rptr: default cad -> off", t_resp, n, "> off");
     n = rptr_cmd("set cad on");
     expect_eq("rptr: set cad on", t_resp, n, "OK");
     n = rptr_cmd("get cad");
@@ -881,10 +878,37 @@ static void test_sec06_neighbors(void) {
     n = rptr_cmd("neighbors");
     expect_has("rptr: neighbors format hex8:age:snr", t_resp, n, ":10:24");
 
+    u8 *other = nb + NEIGHBOR_STRIDE;
+    memcpy(other, nb, NEIGHBOR_STRIDE);
+    other[0] = 0xCC;
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 2u);
+
     n = rptr_cmd("neighbor.remove aabb");
     expect_eq("rptr: neighbor.remove valid", t_resp, n, "OK");
+    expect_cond("rptr: prefix removal leaves the other neighbor",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 1u && nb[0] == 0xCC, "one left");
+
     n = rptr_cmd("neighbor.remove zzzz");
     expect_eq("rptr: neighbor.remove bad hex", t_resp, n, "ERR: bad pubkey");
+    n = rptr_cmd("neighbor.remove c");
+    expect_eq("rptr: neighbor.remove incomplete byte", t_resp, n, "ERR: bad pubkey");
+    n = rptr_cmd("neighbors.clear extra");
+    expect_eq("rptr: neighbors.clear rejects arguments", t_resp, n, "Unknown command");
+    expect_cond("rptr: invalid commands preserve the table",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 1u, "one left");
+
+    n = rptr_cmd("neighbors.clear");
+    expect_eq("rptr: clear neighbors", t_resp, n, "OK");
+    n = rptr_cmd("neighbors");
+    expect_eq("rptr: cleared table is empty", t_resp, n, "-none-");
+    n = rptr_cmd("neighbors.clear");
+    expect_eq("rptr: clear empty neighbors", t_resp, n, "OK");
+
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 1u);
+    n = rptr_cmd_remote(100u, "42|neighbor.remove ");
+    expect_eq("rptr: tagged app legacy clear", t_resp, n, "42|OK");
+    n = rptr_cmd("neighbors");
+    expect_eq("rptr: legacy clear emptied table", t_resp, n, "-none-");
 
     n = rptr_cmd("discover.neighbors");
     expect_eq("rptr: discover.neighbors", t_resp, n, "OK - Discover sent");
@@ -1468,7 +1492,12 @@ static void test_sec16_companion_cli(void) {
     n = comp_cmd("board");
     expect_known("comp: board", t_resp, n, "board");
     n = comp_cmd("mcrs");
-    expect_pfx("comp: mcrs", t_resp, n, "> MCRS v3");
+    expect_pfx("comp: mcrs", t_resp, n, "> MCEP v4");
+    n = comp_cmd("mcep");
+    expect_pfx("comp: mcep", t_resp, n, "> MCEP v4");
+    n = comp_cmd("mcep features");
+    expect_has("comp: mcep features", t_resp, n, "peer_data:1");
+    expect_has("comp: mcep tx_queue feature", t_resp, n, "tx_queue:1");
     n = comp_cmd("sensor scan");
     expect_cond("comp: sensor scan (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "scan reply");
     n = comp_cmd("log");
@@ -1674,53 +1703,75 @@ static void test_sec16_companion_cli(void) {
 /* ============================================================================
  * 17. Flash Persistence Roundtrip (Repeater Prefs/Regions/Identity + Companion)
  * ============================================================================ */
-#define CON_SIM_FLASH_SIZE 0x3C000u
+#define CON_SIM_FLASH_SIZE 0x42000u
 static ALIGN4 u8 g_con_flash[CON_SIM_FLASH_SIZE];
 static ALIGN4 u8 g_con_scratch[4096];
 
-#if defined(ARCH_XTENSA)
-#define CFL_OK  1u
-#define CFL_ERR 0u
-#else
 #define CFL_OK  0u
 #define CFL_ERR 1u
-#endif
+
+static u32 g_cfl_fail_writes = 0u;
+static u32 g_cfl_fail_wr_lo  = 0u;
+static u32 g_cfl_fail_wr_hi  = 0u;
+static u32 g_cfl_fail_rd_len = 0u;
+static u32 g_cfl_fail_rd_hit = 0u; /* 1-based hit index to fail when len == g_cfl_fail_rd_len */
+static u32 g_cfl_rd_len_cnt  = 0u;
+static u32 g_cfl_wr_log_cnt  = 0u;
+static u32 g_cfl_wr_log_lo   = 0u;
+static u32 g_cfl_fail_rd_lo  = 0u;
+static u32 g_cfl_fail_rd_hi  = 0u;
+static u32 g_cfl_fail_er_lo  = 0u;
+static u32 g_cfl_fail_er_hi  = 0u;
+static u32 g_cfl_noop_er_lo  = 0u;
+static u32 g_cfl_noop_er_hi  = 0u;
+static u32 g_cfl_addr_bias   = 0u;
 
 static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     (void)ctx;
+    if (addr < g_cfl_addr_bias) return CFL_ERR;
+    addr -= g_cfl_addr_bias;
+    if (g_cfl_fail_rd_hi > g_cfl_fail_rd_lo &&
+        addr < g_cfl_fail_rd_hi && addr + len > g_cfl_fail_rd_lo) {
+        return CFL_ERR;
+    }
+    if (g_cfl_fail_rd_len != 0u && len == g_cfl_fail_rd_len) {
+        g_cfl_rd_len_cnt++;
+        if (g_cfl_rd_len_cnt == g_cfl_fail_rd_hit) return CFL_ERR;
+    }
     if (addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
     memcpy(dst, g_con_flash + addr, len);
     return CFL_OK;
 }
-static u32 g_cfl_fail_writes = 0u;
 static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     (void)ctx;
+    if (addr < g_cfl_addr_bias) return CFL_ERR;
+    addr -= g_cfl_addr_bias;
+    if (g_cfl_fail_wr_hi > g_cfl_fail_wr_lo &&
+        addr < g_cfl_fail_wr_hi && addr + len > g_cfl_fail_wr_lo) {
+        return CFL_ERR;
+    }
     if (g_cfl_fail_writes != 0u) {
         g_cfl_fail_writes--;
         return CFL_ERR;
     }
     if (addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    if (g_cfl_wr_log_lo != 0u && addr >= g_cfl_wr_log_lo) g_cfl_wr_log_cnt++;
     for (u32 i = 0; i < len; i++) g_con_flash[addr + i] &= src[i];
     return CFL_OK;
 }
-#if defined(ARCH_RV32)
-static u32 cfl_erase(void *ctx, u32 addr) {
-    (void)ctx;
-    if ((addr & 4095u) || addr + 4096u > CON_SIM_FLASH_SIZE) return CFL_ERR;
-    memset(g_con_flash + addr, 0xFF, 4096u);
-    return CFL_OK;
-}
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32);
-    void *ctx;
-} ConFlashOps;
-static const ConFlashOps k_con_fl = { cfl_read, cfl_write, cfl_erase, 0 };
-#else
 static u32 cfl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
+    if (addr < g_cfl_addr_bias) return CFL_ERR;
+    addr -= g_cfl_addr_bias;
+    if (g_cfl_fail_er_hi > g_cfl_fail_er_lo &&
+        addr < g_cfl_fail_er_hi && addr + len > g_cfl_fail_er_lo) {
+        return CFL_ERR;
+    }
     if ((addr & 4095u) || addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    if (g_cfl_noop_er_hi > g_cfl_noop_er_lo &&
+        addr < g_cfl_noop_er_hi && addr + len > g_cfl_noop_er_lo) {
+        return CFL_OK; /* simulate silent erase hardware glitch */
+    }
     memset(g_con_flash + addr, 0xFF, len);
     return CFL_OK;
 }
@@ -1731,7 +1782,6 @@ typedef struct {
     void *ctx;
 } ConFlashOps;
 static const ConFlashOps k_con_fl = { cfl_read, cfl_write, cfl_erase, 0 };
-#endif
 
 static void test_sec17_persistence(void) {
     sec_begin("17. Flash Persistence Roundtrip");
@@ -2040,6 +2090,337 @@ static void test_sec17_persistence(void) {
         g_comp_contact_cnt = 42u;
         mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch);
         expect_cond("persist: 0 contacts restored", g_comp_contact_cnt == 0u, "0");
+
+        /* --- 17D. Contact durability: ring-tag fault, 216->217 upgrade, partial-read guard --- */
+        memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+
+        /* 1) First write fails ring-tag -> must NOT report success or switch offset; retry commits tag only */
+        for (u32 i = 0u; i < 12u; i++) {
+            memset(fin, 0, sizeof(fin));
+            fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+            fin[4] = (u8)i; fin[5] = 0x42u; fin[36] = 1u;
+            fin[103] = 'R'; fin[104] = (u8)('A' + i);
+            mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        }
+        g_cfl_fail_wr_lo = 0x2000u + 0xA000u;
+        g_cfl_fail_wr_hi = 0x2000u + 0xC000u;
+        expect_cond("persist: ring-tag write failure returns 0",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                    g_comp_mclg_off == 0u, "fail_tag");
+        g_cfl_fail_wr_lo = 0u;
+        g_cfl_fail_wr_hi = 0u;
+        g_cfl_wr_log_lo  = 0x2000u + 0x14000u;
+        g_cfl_wr_log_cnt = 0u;
+        expect_cond("persist: ring-tag retry succeeds without duplicating snapshot",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                    g_cfl_wr_log_cnt == 0u && g_comp_mclg_off == 0x14000u, "retry_tag_only");
+        g_cfl_wr_log_lo = 0u;
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+        expect_cond("persist: reload after ring-tag retry restores 12 contacts",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 12u, "12");
+
+        /* 2) Legacy 0x28000 (216 contacts) -> 217 upgrade with ring-tag fault preserves legacy 216 on reboot */
+        memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0x28000u;
+        for (u32 i = 0u; i < 216u; i++) {
+            memset(fin, 0, sizeof(fin));
+            fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+            fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x77u; fin[36] = 1u;
+            fin[103] = 'L'; fin[104] = (u8)('A' + (i & 15u));
+            mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        }
+        expect_cond("persist: legacy 216 contacts fit at 0x28000",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                    g_comp_mclg_off == 0x28000u, "216_legacy");
+        /* Add contacts #217..#220 -> triggers 0x28000->0x14000 upgrade AND wraps new snapshot
+         * strictly into [0x14000..0x28000); fail ring tag */
+        for (u32 i = 216u; i < 220u; i++) {
+            memset(fin, 0, sizeof(fin));
+            fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+            fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x77u; fin[36] = 1u; fin[103] = 'U';
+            mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        }
+        g_cfl_fail_wr_lo = 0x2000u + 0xA000u;
+        g_cfl_fail_wr_hi = 0x2000u + 0xC000u;
+        expect_cond("persist: 216->220 upgrade fails cleanly if ring-tag write fails",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                    g_comp_mclg_off == 0x28000u, "220_fail_tag");
+        g_cfl_fail_wr_lo = 0u;
+        g_cfl_fail_wr_hi = 0u;
+        /* Simulated reboot before retry -> legacy 216 still intact at 0x28000! */
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+        expect_cond("persist: reboot after aborted 216->220 still loads legacy 216",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 216u && g_comp_mclg_off == 0x28000u, "216_safe");
+        /* Re-add #217 (exact 216->217 boundary) and commit cleanly */
+        memset(fin, 0, sizeof(fin));
+        fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+        fin[4] = 216u; fin[5] = 0u; fin[6] = 0x77u; fin[36] = 1u; fin[103] = 'U';
+        mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+        expect_cond("persist: 216->217 upgrade succeeds when ring-tag writable",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                    g_comp_mclg_off == 0x14000u, "217_ok");
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+        expect_cond("persist: reload after 216->217 restores all 217",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 217u, "217_reloaded");
+
+        /* 3) Partial re-read fault at start(1), middle(100), end(217) must NOT truncate or allow save */
+        const u32 fail_hits[3] = { 1u, 100u, 217u };
+        for (u32 fi = 0u; fi < 3u; fi++) {
+            g_comp_contact_cnt = 0u;
+            g_cfl_fail_rd_len = 151u;
+            g_cfl_fail_rd_hit = fail_hits[fi];
+            g_cfl_rd_len_cnt  = 0u;
+            u32 lrok = mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch);
+            g_cfl_fail_rd_len = 0u;
+            u32 svok = mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u);
+            expect_cond("persist: partial-read fault blocks truncated load and save",
+                        lrok == 0u && g_comp_contact_cnt == 0u && svok == 0u, "guarded");
+        }
+        /* Clean reload after transient read faults recovers all 217 intact */
+        expect_cond("persist: clean reload after read faults recovers all 217",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                    g_comp_contact_cnt == 217u, "217_recovered");
+
+        /* 4) Issue #87 regression: repeated failed legacy->ring migration at 271 & 272 contacts
+         *    must NEVER erase legacy [0x28000, 0x38000) before the ring tag is committed! */
+        const u32 mig_targets[3] = { 271u, 272u, 350u };
+        for (u32 ti = 0u; ti < 3u; ti++) {
+            u32 target_n = mig_targets[ti];
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0x28000u;
+            for (u32 i = 0u; i < 216u; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'O'; fin[104] = (u8)('A' + (i & 15u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            expect_cond("issue87: legacy 216 saved at 0x28000",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                        g_comp_mclg_off == 0x28000u, "216_saved");
+
+            /* Grow to 271/272 and fail ring-tag write on first migration attempt */
+            for (u32 i = 216u; i < target_n; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'N'; fin[104] = (u8)('0' + (i & 7u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            g_cfl_fail_wr_lo = 0x2000u + 0xA000u;
+            g_cfl_fail_wr_hi = 0x2000u + 0xC000u;
+            expect_cond("issue87: 1st migration attempt fails on ring-tag",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                        g_comp_mclg_off == 0x28000u, "mig1_fail");
+            g_cfl_fail_wr_lo = 0u; g_cfl_fail_wr_hi = 0u;
+
+            /* Reboot #1: still loads legacy 216 (s_ring_tag_pending cleared) */
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0u;
+            expect_cond("issue87: reboot #1 restores legacy 216",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contact_cnt == 216u && g_comp_mclg_off == 0x28000u, "rb1_216");
+
+            /* Re-add up to target_n (271/272) and interrupt 2nd migration mid-body before tag */
+            for (u32 i = 216u; i < target_n; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'N'; fin[104] = (u8)('0' + (i & 7u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            g_cfl_fail_wr_lo = 0x2000u + 0x18000u;
+            g_cfl_fail_wr_hi = 0x2000u + 0x19000u;
+            expect_cond("issue87: 2nd migration interrupted mid-body returns 0",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                        g_comp_mclg_off == 0x28000u, "mig2_fail");
+            g_cfl_fail_wr_lo = 0u; g_cfl_fail_wr_hi = 0u;
+
+            /* Reboot #2: legacy 216 MUST STILL be intact & loadable! */
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0u;
+            expect_cond("issue87: reboot #2 after repeated failure still loads legacy 216",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contact_cnt == 216u && g_comp_mclg_off == 0x28000u, "rb2_216");
+
+            /* 3rd attempt without fault: migrates cleanly and persists all target_n (271/272) */
+            for (u32 i = 216u; i < target_n; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'N'; fin[104] = (u8)('0' + (i & 7u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            expect_cond("issue87: clean retry migrates to 0x14000",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                        g_comp_mclg_off == 0x14000u, "mig3_ok");
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0u;
+            expect_cond("issue87: reload after clean migration restores all target_n contacts",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contact_cnt == target_n && g_comp_mclg_off == 0x14000u, "mig3_loaded");
+        }
+
+        /* --- 17E (#01 tail): ring-tag read I/O error & unknown layout tag refuse overwrite --- */
+        {
+            extern u8 g_comp_contacts_load_err;
+            /* Current flash has valid 350 contacts in "ring" layout at 0x2000 + 0x14000 */
+            g_cfl_fail_rd_lo = 0x2000u + 0xA000u;
+            g_cfl_fail_rd_hi = 0x2000u + 0xC000u;
+            g_comp_contact_cnt = 123u;
+            expect_cond("audit01: ring-tag I/O error fails load & locks save",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 0u &&
+                        g_comp_contacts_load_err == 1u &&
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u, "io_err_guard");
+            g_cfl_fail_rd_lo = 0u; g_cfl_fail_rd_hi = 0u;
+
+            /* Recovery read restores all 350 contacts cleanly */
+            expect_cond("audit01: reload after transient tag read error recovers 350",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contacts_load_err == 0u && g_comp_contact_cnt == 350u, "io_recover");
+
+            /* Unknown valid layout tag ("v999") must NOT be treated as empty or overwritten */
+            static const u8 bad_tag[4] = { 'v', '9', '9', '9' };
+            extern u32 mc_storage_save_pair_safe(const void *fl, u32 a, u32 b, const u8 *d, u32 l);
+            expect_cond("audit01: write unknown layout tag",
+                        mc_storage_save_pair_safe(&k_con_fl, 0x2000u + 0xA000u, 0x2000u + 0xB000u, bad_tag, 4u) == 1u, "bad_tag");
+            expect_cond("audit01: unknown layout tag fails load & blocks save",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 0u &&
+                        g_comp_contacts_load_err == 1u &&
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u, "unk_tag_guard");
+            g_comp_contacts_load_err = 0u;
+        }
+
+        /* --- 17F (#08): repeater factory erase checks all 16 sectors + read-back --- */
+        {
+            extern u32 mc_repeater_erase_storage(const void *fl, u32 data_base);
+            u32 all16_ok = 1u;
+            rptr_cmd("erase");
+            for (u32 sec = 0u; sec < 16u; sec++) {
+                memset(g_con_flash, 0x55, 0x10000u);
+                wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+                g_cfl_fail_er_lo = sec * 0x1000u;
+                g_cfl_fail_er_hi = (sec + 1u) * 0x1000u;
+                u32 rc = mc_repeater_flush_dirty(t_node_r, 0, &k_con_fl, 0u, g_con_scratch, 1000u, 0, 0);
+                g_cfl_fail_er_lo = 0u; g_cfl_fail_er_hi = 0u;
+                if ((rc & 4u) != 0u || (rc & 2u) == 0u ||
+                    (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u) {
+                    all16_ok = 0u;
+                    break;
+                }
+            }
+            expect_cond("audit08: single-sector erase failure on each of 16 sectors blocks reset/reboot",
+                        all16_ok == 1u, "16sec_fail");
+
+            /* Silent no-op erase on sector 7 caught by 0xFF read-back verification */
+            memset(g_con_flash, 0xAA, 0x10000u);
+            g_cfl_noop_er_lo = 0x7000u; g_cfl_noop_er_hi = 0x8000u;
+            expect_cond("audit08: silent no-op erase caught by read-back",
+                        mc_repeater_erase_storage(&k_con_fl, 0u) == 0u, "noop_caught");
+            g_cfl_noop_er_lo = 0u; g_cfl_noop_er_hi = 0u;
+
+            /* Clean erase (without re-issuing 'erase', proving erase_req stayed pending!) succeeds & schedules reboot */
+            wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+            u32 rc_ok = mc_repeater_flush_dirty(t_node_r, 0, &k_con_fl, 0u, g_con_scratch, 2000u, 0, 0);
+            u32 rc_after = mc_repeater_flush_dirty(t_node_r, 0, &k_con_fl, 0u, g_con_scratch, 3000u, 0, 0);
+            expect_cond("audit08: clean 16-sector erase succeeds, clears erase_req & schedules reboot",
+                        (rc_ok & 5u) == 5u && rc_after == 0u &&
+                        (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u, "clean_erase");
+        }
+
+#if defined(ARCH_ARM)
+        /* --- 17G (#06): MCRS-LNT take_back distinguishes I/O read error from EOF --- */
+        {
+            extern u32 g_comp_mcrs_lent;
+            extern u32 mc_companion_lnt_take_back(void *node, const void *fl, u8 *scratch_4k);
+            extern i32 mc_storage_load_pair_safe(const void *fl, u32 a, u32 b, u8 *out, u32 cap);
+
+            /* Map T096 addresses [0x00092000 .. 0x000D4000) into g_con_flash[0 .. 0x42000)
+             * (T096 LNT=0x92000..0x9C000 (40K), COMP=0x9C000..0xD4000 (224K), total 264K = 0x42000 <= 0x46000) */
+            static const u32 k_t096_off = 0x00092000u;
+            u32 lnt_erases_before = 0u;
+            (void)lnt_erases_before;
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+
+            /* Build MCRS-LNT stream at g_con_flash[0..]: magic + Identity(key=0, 96B) + Prefs(key=1) */
+            memcpy(g_con_flash, "MCRS-LNT", 8u);
+            wr_le32(g_con_flash + 8u, 1u);
+            wr_le32(g_con_flash + 12u, 0u);
+            u8 id96[96];
+            for (u32 i = 0u; i < 96u; i++) id96[i] = (u8)(0x30u + i);
+            static const u8 ptxt[] = "name=LntNode\n";
+            u32 plen = sizeof(ptxt) - 1u;
+
+            /* CRC32 helper (IEEE 802.3) */
+            u32 crc_id = 0xFFFFFFFFu;
+            for (u32 i = 0u; i < 96u; i++) {
+                crc_id ^= id96[i];
+                for (u32 b = 0u; b < 8u; b++) crc_id = (crc_id >> 1) ^ (0xEDB88320u & -(crc_id & 1u));
+            }
+            crc_id = ~crc_id;
+            u32 crc_pf = 0xFFFFFFFFu;
+            for (u32 i = 0u; i < plen; i++) {
+                crc_pf ^= ptxt[i];
+                for (u32 b = 0u; b < 8u; b++) crc_pf = (crc_pf >> 1) ^ (0xEDB88320u & -(crc_pf & 1u));
+            }
+            crc_pf = ~crc_pf;
+
+            /* Record 1 @ +16: TAG_BLOB key=0 len=96 (rec_sz = (96+15)&~3 = 108 -> next @ +124) */
+            memcpy(g_con_flash + 16u, "MCRR", 4u);
+            g_con_flash[20u] = 1u; g_con_flash[21u] = 0u;
+            wr_le16(g_con_flash + 22u, 96u);
+            wr_le32(g_con_flash + 24u, crc_id);
+            memcpy(g_con_flash + 28u, id96, 96u);
+
+            /* Record 2 @ +124: TAG_BLOB key=1 (Prefs) */
+            memcpy(g_con_flash + 124u, "MCRR", 4u);
+            g_con_flash[128u] = 1u; g_con_flash[129u] = 1u;
+            wr_le16(g_con_flash + 130u, (u16)plen);
+            wr_le32(g_con_flash + 132u, crc_pf);
+            memcpy(g_con_flash + 136u, ptxt, plen);
+
+            /* Translate [0x92000..0xD4000) -> g_con_flash[0..0x42000) */
+            u8 saved_bid = t_node_c[NODE_OFF_BOARD_ID];
+            t_node_c[NODE_OFF_BOARD_ID] = BOARD_T096;
+            g_cfl_addr_bias = k_t096_off;
+            g_comp_mcrs_lent = 1u;
+
+            /* 1) Inject read error on 2nd header (@ +124): must abort BEFORE erasing COMP or retiring MCRS-LNT! */
+            g_cfl_fail_rd_lo = 124u;
+            g_cfl_fail_rd_hi = 136u;
+            expect_cond("audit06: read failure on 2nd LNT header aborts & preserves MCRS-LNT",
+                        mc_companion_lnt_take_back(t_node_c, &k_con_fl, g_con_scratch) == 0u &&
+                        g_comp_mcrs_lent == 1u &&
+                        memcmp(g_con_flash, "MCRS-LNT", 8u) == 0, "lnt_abort_safe");
+            g_cfl_fail_rd_lo = 0u; g_cfl_fail_rd_hi = 0u;
+
+            /* 2) Clean retry restores BOTH Identity AND Prefs, verifies read-back, then retires MCRS-LNT */
+            expect_cond("audit06: clean LNT take_back succeeds & retires MCRS-LNT",
+                        mc_companion_lnt_take_back(t_node_c, &k_con_fl, g_con_scratch) == 1u &&
+                        g_comp_mcrs_lent == 0u &&
+                        memcmp(g_con_flash, "MCRS-LNT", 8u) != 0, "lnt_retry_ok");
+
+            u8 check_id[128], check_pf[64];
+            i32 rid = mc_storage_load_pair_safe(&k_con_fl, 0x0009C000u, 0x0009D000u, check_id, sizeof(check_id));
+            i32 rpf = mc_storage_load_pair_safe(&k_con_fl, 0x0009E000u, 0x0009F000u, check_pf, sizeof(check_pf));
+            expect_cond("audit06: restored Identity & Prefs intact after clean take_back",
+                        rid == 96 && memcmp(check_id, id96, 96u) == 0 &&
+                        rpf == (i32)plen && memcmp(check_pf, ptxt, plen) == 0, "lnt_both_intact");
+
+            g_cfl_addr_bias = 0u;
+            t_node_c[NODE_OFF_BOARD_ID] = saved_bid;
+        }
+#endif
     }
 
     sec_end();
@@ -2180,7 +2561,6 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
-    u32  (*radio_lbt_busy)(void);
 } TestTxOps;
 
 typedef struct {
@@ -2194,6 +2574,8 @@ static ALIGN4 u8 t_duty[24];
 static ALIGN4 u8 t_node_aux[NODE_STRUCT_SIZE];
 static u32 g_t19_cad_calls;
 static u32 g_t19_cad_busy_left;
+static u32 g_t19_rx_busy_calls;
+static u32 g_t19_rx_busy_left;
 static u32 g_t19_tx_calls;
 static u32 g_t19_tx_rc;
 static u32 g_t19_last_af;
@@ -2210,6 +2592,15 @@ static u32 t19_cad_cb(void) {
     g_t19_cad_calls++;
     if (g_t19_cad_busy_left > 0u) {
         g_t19_cad_busy_left--;
+        return 1u;
+    }
+    return 0u;
+}
+static u32 t19_rx_busy_cb(u32 now_ms) {
+    (void)now_ms;
+    g_t19_rx_busy_calls++;
+    if (g_t19_rx_busy_left > 0u) {
+        g_t19_rx_busy_left--;
         return 1u;
     }
     return 0u;
@@ -2281,15 +2672,31 @@ static void test_sec19_issues_regression(void) {
                 memcmp(t_node_r + NODE_OFF_NEIGHBORS, t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
                 "B added");
 
-    /* Overflow eviction: fill 16 slots, slot 5 oldest (ts=1005), slot 0 newest (ts=2000) */
-    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX);
-    for (u32 i = 0u; i < NEIGHBOR_MAX; i++) {
+    /* Issue #67: 50-neighbor table — 50th fills free slot 49, 51st evicts oldest (slot 5) */
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX - 1u);
+    for (u32 i = 0u; i < NEIGHBOR_MAX - 1u; i++) {
         u8 *nb = t_node_r + NODE_OFF_NEIGHBORS + i * NEIGHBOR_STRIDE;
         memset(nb, 0, NEIGHBOR_STRIDE);
         nb[0] = (u8)(0x10u + i);
         nb[1] = 0x77u;
         wr_le32(nb + 32u, (i == 5u) ? 1005u : (2000u - i));
     }
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 2400u);
+    u8 seed_50th_nb[32]; memset(seed_50th_nb, 0xC3, 32u);
+    mc_ed25519_from_seed(seed_50th_nb, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le32(t_node_aux + NODE_OFF_RTC_SEC, 2400u);
+    mc_advert_build_packet(t_node_aux, pkt);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    mc_mesh_route_rx(t_node_r, pkt);
+    expect_cond("#67: 50th neighbor uses free slot 49 without evicting oldest",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 50u &&
+                t_node_r[NODE_OFF_NEIGHBORS + 5u * NEIGHBOR_STRIDE] == (u8)(0x10u + 5u) &&
+                memcmp(t_node_r + NODE_OFF_NEIGHBORS + (NEIGHBOR_MAX - 1u) * NEIGHBOR_STRIDE,
+                       t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
+                "50th added");
+
+    /* 51st neighbor evicts oldest (slot 5, ts=1005), keeping slot 0 and slot 49 */
     wr_le32(t_node_r + NODE_OFF_RTC_SEC, 2500u);
     u8 seed_new_nb[32]; memset(seed_new_nb, 0xD4, 32u);
     mc_ed25519_from_seed(seed_new_nb, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
@@ -2298,8 +2705,10 @@ static void test_sec19_issues_regression(void) {
     mc_advert_build_packet(t_node_aux, pkt);
     pkt[PKT_OFF_PATH_LEN] = 0u;
     mc_mesh_route_rx(t_node_r, pkt);
-    expect_cond("#2: overflow evicts oldest (slot 5), keeps slot 0",
+    expect_cond("#2/#67: 51st overflow evicts oldest (slot 5), keeps slot 0 & 49",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 50u &&
                 t_node_r[NODE_OFF_NEIGHBORS + 0 * NEIGHBOR_STRIDE] == 0x10u &&
+                rd_le32(t_node_r + NODE_OFF_NEIGHBORS + (NEIGHBOR_MAX - 1u) * NEIGHBOR_STRIDE + 32u) == 2400u &&
                 memcmp(t_node_r + NODE_OFF_NEIGHBORS + 5 * NEIGHBOR_STRIDE,
                        t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
                 "oldest evicted");
@@ -2380,7 +2789,9 @@ static void test_sec19_issues_regression(void) {
 #endif
 
     /* --- Issues #7, #8, #10, #12: txdelay/direct.txdelay, CAD toggle, CAD retry, fwd_count, log --- */
-    TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb, 0 };
+    /* Simulate main-loop radio reinit after #9 set radio.rxgain */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
+    TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb };
     mc_txq_init(t_txq);
     memset(t_duty, 0, sizeof(t_duty));
     mc_stats_reset(t_node_r);
@@ -2404,6 +2815,20 @@ static void test_sec19_issues_regression(void) {
     u32 d_flood = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_FLOOD, 20u);
     u32 d_direct = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_DIRECT, 20u);
     expect_cond("#7: non-zero flood & direct delays", d_flood > 0u && d_direct > 0u, "delays>0");
+    {
+        u32 air20 = mc_radio_airtime_ms(t_node_r + NODE_OFF_RADIO, 20u);
+        u32 max_f = air20 * 5u;
+        if (max_f > 4000u) max_f = 4000u;
+        u32 d_min = 0xFFFFFFFFu, d_max = 0u, in_range = 1u;
+        for (u32 k = 0u; k < 16u; k++) {
+            u32 dk = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_FLOOD, 20u);
+            if (dk < 1u || dk > max_f) in_range = 0u;
+            if (dk < d_min) d_min = dk;
+            if (dk > d_max) d_max = dk;
+        }
+        expect_cond("#7: flood delay randomized across [1, 5*air*txdelay]",
+                    in_range == 1u && d_max > d_min, "flood_rand_spread");
+    }
 
     /* #8: CAD off skips radio_cad() */
     rptr_cmd("set cad off");
@@ -2434,9 +2859,9 @@ static void test_sec19_issues_regression(void) {
     mc_rptr_log_rx(t19_log_cb, pkt, 20u, -75);
     mc_txq_enqueue(t_txq, t_node_r, pkt, h_fwd, 2000u, 0u, 0x07u, t19_log_cb);
     expect_cond("#10: CAD busy #1 defers", mc_txq_poll(t_txq, t_node_r, 2000u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer1");
-    expect_cond("#10: CAD busy #2 defers", mc_txq_poll(t_txq, t_node_r, 2100u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer2");
+    expect_cond("#10: CAD busy #2 defers", mc_txq_poll(t_txq, t_node_r, 2400u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer2");
     expect_cond("#10: CAD free #3 transmits & increments fwd_count",
-                mc_txq_poll(t_txq, t_node_r, 2300u, t_duty, &ops) == 1u &&
+                mc_txq_poll(t_txq, t_node_r, 2800u, t_duty, &ops) == 1u &&
                 g_t19_cad_calls == 3u && g_t19_tx_calls == 1u &&
                 rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 1u && g_rptr_txq_len == 0u, "tx_done");
     expect_cond("#12: log start emits RX, TX SKIP and TX OK",
@@ -2444,7 +2869,7 @@ static void test_sec19_issues_regression(void) {
                 t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX SKIP cad_busy") >= 0 &&
                 t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX OK") >= 0, "logs");
 
-    /* #10: Permanent CAD busy past deadline -> dropped, no fwd_count, seen rolled back */
+    /* #10: Permanent CAD busy past 4 s deadline -> forces TX (matching meshcore-dev/rs) */
     memset(pkt, 0, sizeof(pkt));
     pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
     pkt[PKT_OFF_PATH_LEN] = 0u;
@@ -2454,17 +2879,14 @@ static void test_sec19_issues_regression(void) {
     expect_cond("#10: second flood routed", mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "fwd");
     g_t19_cad_busy_left = 100u; g_t19_tx_calls = 0u; g_t19_log_len = 0u;
     mc_txq_enqueue(t_txq, t_node_r, pkt, h_fwd, 5000u, 0u, 0x07u, t19_log_cb);
-    for (u32 t = 5000u; t <= 12000u && g_rptr_txq_len > 0u; t += 250u) {
+    for (u32 t = 5000u; t < 9000u && g_rptr_txq_len > 0u; t += 400u) {
         mc_txq_poll(t_txq, t_node_r, t, t_duty, &ops);
     }
-    expect_cond("#10: CAD timeout drops packet without fwd_count",
-                g_rptr_txq_len == 0u && g_t19_tx_calls == 0u &&
-                rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 1u &&
-                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX FAIL cad") >= 0, "cad_fail");
-    /* Re-receive exact same packet -> NOT dropped as duplicate! */
-    pkt[PKT_OFF_PATH_LEN] = 0u;
-    expect_cond("#10: dropped packet removed from seen (retry accepted)",
-                mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "reaccepted");
+    expect_cond("#10: held during 4 s CAD busy window", g_rptr_txq_len == 1u && g_t19_tx_calls == 0u, "held_4s");
+    expect_cond("#10: CAD timeout forces primary TX at 4 s & increments fwd_count",
+                mc_txq_poll(t_txq, t_node_r, 9000u, t_duty, &ops) == 1u &&
+                g_rptr_txq_len == 0u && g_t19_tx_calls == 1u &&
+                rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 2u, "cad_force_tx");
     rptr_cmd("log stop");
 
     /* --- Issue #11: seen.size 160 vs 300 controls actual dedup retention --- */
@@ -2580,6 +3002,8 @@ static void test_sec20_issues_14_24(void) {
 
     /* --- Issue #14: Reject unsupported BW / normalize shorthand BW --- */
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
     n = rptr_cmd("set radio 869.618,100,8,5");
     expect_eq("#14: set radio rejects unsupported 100 kHz BW", t_resp, n, "Error, invalid radio params");
     n = rptr_cmd("get radio");
@@ -2603,6 +3027,8 @@ static void test_sec20_issues_14_24(void) {
     expect_cond("#14: flash bw=100 snaps to SX1262 125000 Hz", snapped_bw == 125000u, "125000");
 #endif
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
 
     /* --- Issue #15: RS zero flood limits block forwarding individually --- */
     /* 15a: flood_max=0 blocks ALL flood forwarding */
@@ -2662,23 +3088,26 @@ static void test_sec20_issues_14_24(void) {
     expect_cond("#15: RS flood_max_advert=0 still forwards non-advert flood",
                 mc_mesh_route_rx(t_node_aux, pkt) == ROUTE_FORWARD_FLOOD, "allow_grp");
 
-    /* --- Issue #16: 3+ busy CAD attempts NEVER call radio_tx --- */
+    /* --- Issue #16: busy CAD defers during 4 s window, then forces TX at 4 s --- */
     rptr_cmd("set cad on");
     mc_txq_init(t_txq);
     memset(t_duty, 0, sizeof(t_duty));
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 100u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t20_duty_force_wait = 0u;
-    TestTxOps ops20 = { t20_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, t19_log_cb, NULL };
+    TestTxOps ops20 = { t20_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, t19_log_cb };
     memset(pkt, 0, sizeof(pkt));
     pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
     mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x06u, NULL);
-    for (u32 tm = 1000u; tm <= 10000u; tm += 300u) {
+    for (u32 tm = 1000u; tm < 5000u; tm += 400u) {
         mc_txq_poll(t_txq, t_node_r, tm, t_duty, &ops20);
     }
-    expect_cond("#16: repeated busy CAD never invokes radio_tx",
-                g_t19_cad_calls >= 3u && g_t19_tx_calls == 0u && g_rptr_txq_len == 0u, "no_tx_on_busy_cad");
+    expect_cond("#16: repeated busy CAD defers during 4 s window",
+                g_t19_cad_calls >= 3u && g_t19_tx_calls == 0u && g_rptr_txq_len == 1u, "defer_on_busy_cad");
+    mc_txq_poll(t_txq, t_node_r, 5000u, t_duty, &ops20);
+    expect_cond("#16: busy CAD forces TX at 4 s timeout (no silent drop)",
+                g_t19_tx_calls == 1u && g_rptr_txq_len == 0u, "force_tx_on_4s_cad");
 
     /* --- Issue #17: Duty-cycle receives actual per-packet airtime (not constant 80ms) --- */
     rptr_cmd("set cad off");
@@ -2811,11 +3240,44 @@ static void test_sec20_issues_14_24(void) {
                 ip0 != ip1 && ip1 != ip2 && ip2 != ip3 && ip0 != ip3 && ip3 == 0x0023EFD8u,
                 "sntp_rotation");
     n = rptr_cmd("get mqtt.status");
-    expect_cond("#22: get mqtt.status includes wifi/ntp/iata/ommesh/pub",
+    expect_cond("#22: get mqtt.status includes wifi/ntp/iata/meshcoretel/ommesh/pub",
                 t_strfind((const char *)t_resp, n, "wifi:") >= 0 &&
                 t_strfind((const char *)t_resp, n, "ntp:") >= 0 &&
+                t_strfind((const char *)t_resp, n, "meshcoretel:") >= 0 &&
                 t_strfind((const char *)t_resp, n, "ommesh:") >= 0 &&
                 t_strfind((const char *)t_resp, n, "pub=") >= 0, "mqtt_status_fmt");
+    {
+        extern u32 mc_cli_get_mqtt_flags(void);
+        u32 saved_brk = g_rptr_mqtt_brokers;
+        rptr_cmd("set mqtt.iata OMS");
+        rptr_cmd("set mqtt.meshcoretel off");
+        rptr_cmd("set mqtt.ommesh on");
+        n = rptr_cmd("get mqtt.status");
+        expect_cond("mqtt.status: meshcoretel:off ommesh:wait",
+                    t_strfind((const char *)t_resp, n, "meshcoretel:off") >= 0 &&
+                    t_strfind((const char *)t_resp, n, "ommesh:wait") >= 0, "mct_off");
+        rptr_cmd("set mqtt.meshcoretel on");
+        n = rptr_cmd("get mqtt.status");
+        expect_cond("mqtt.status: meshcoretel:wait ommesh:wait",
+                    t_strfind((const char *)t_resp, n, "meshcoretel:wait") >= 0 &&
+                    t_strfind((const char *)t_resp, n, "ommesh:wait") >= 0, "mct_wait");
+        rptr_cmd("set mqtt.iata");
+        n = rptr_cmd("get mqtt.status");
+        expect_cond("mqtt.status: UNSET -> invalid iata",
+                    t_strfind((const char *)t_resp, n, "meshcoretel:invalid iata") >= 0 &&
+                    t_strfind((const char *)t_resp, n, "ommesh:invalid iata") >= 0, "mct_inv_iata");
+        rptr_cmd("set mqtt.iata OMS");
+        rptr_cmd("set mqtt.status off");
+        rptr_cmd("set mqtt.packets on");
+        rptr_cmd("set mqtt.tx off");
+        rptr_cmd("set mqtt.raw on");
+        expect_cond("mqtt flags bitmask matches CLI prefs",
+                    mc_cli_get_mqtt_flags() == 0x0Au, "mqtt_flags");
+        rptr_cmd("set mqtt.status on");
+        rptr_cmd("set mqtt.tx on");
+        rptr_cmd("set mqtt.raw off");
+        g_rptr_mqtt_brokers = saved_brk;
+    }
 
     /* --- Issues #23 & #24: radio.fem.rxgain live toggle on T096 & Heltec V4.3, rejected on V4.2 --- */
     t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;
@@ -2958,7 +3420,7 @@ static void test_sec21_issues_25_30(void) {
     }
     comp_cmd("set cad on");
     comp_cmd("set af 1");
-    TestTxOps ops21 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL, NULL };
+    TestTxOps ops21 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
     g_t20_duty_force_wait = 0u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 2u;
@@ -2998,11 +3460,11 @@ static void test_sec21_issues_25_30(void) {
     mc_comp_txq_poll(g_comp_txq, t_node_c, 1010u, t_duty, &ops21, g_comp_tx_pkt);
     expect_cond("#26: neither sent during backoff", g_t19_tx_calls == 0u, "still_wait");
 
-    /* Second CAD busy at t=1050, then clear at t=1100 and t=1110 */
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 1050u, t_duty, &ops21, g_comp_tx_pkt);
+    /* Second CAD busy at t=1400 (past {120,240,360} ms backoff), then clear at t=1800 and t=1810 */
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1400u, t_duty, &ops21, g_comp_tx_pkt);
     expect_cond("#26: still deferred on 2nd CAD busy", g_t19_tx_calls == 0u, "defer2");
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 1100u, t_duty, &ops21, g_comp_tx_pkt);
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 1110u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1800u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1810u, t_duty, &ops21, g_comp_tx_pkt);
     expect_cond("#26: both DM #1 and DM #2 transmitted in FIFO order without overwrite",
                 g_t21_tx_cap_cnt == 2u && g_t21_tx_cap_lens[0] < g_t21_tx_cap_lens[1],
                 "fifo_preserved");
@@ -3012,8 +3474,8 @@ static void test_sec21_issues_25_30(void) {
     g_t21_tx_cap_cnt = 0u;
     g_t19_tx_calls = 0u;
     u32 ok7 = 1u;
-    u8 tracked[128] = {MCRS_OPCODE, MCRS_SUB_TX_QUEUE_SEND};
-    u8 pollq[8] = {MCRS_OPCODE, MCRS_SUB_TX_QUEUE, 1u, 0u};
+    u8 tracked[128] = {MCEP_OPCODE, MCEP_SUB_TX_QUEUE_SEND};
+    u8 pollq[8] = {MCEP_OPCODE, MCEP_SUB_TX_QUEUE, 1u, 0u};
     memcpy(tracked + 6u, dm, 15u);
     for (u32 qi = 0u; qi < 7u; qi++) {
         wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 2000u + qi);
@@ -3028,6 +3490,7 @@ static void test_sec21_issues_25_30(void) {
     extern u32 mc_comp_txq_non_ack_full(const void *);
     expect_cond("queue: background producers wait when the only free slot is for ACK",
                 mc_comp_txq_non_ack_full(g_comp_txq), "background_wait");
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 2007u);
     wr_le32(tracked + 2u, 199u);
     n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
     expect_cond("queue: seven accepted, eighth text returns TABLE_FULL",
@@ -3036,8 +3499,8 @@ static void test_sec21_issues_25_30(void) {
     for (u32 tm = 2040u; tm < 10400u; tm += 40u)
         mc_comp_txq_poll(g_comp_txq, t_node_c, tm, t_duty, &ops21, g_comp_tx_pkt);
     u32 all_waiting = 1u;
-    for (u32 i = 0; i < 7u; ++i) {
-        wr_le32(pollq + 4u, 100u+i);
+    for (u32 i = 0u; i < 7u; ++i) {
+        wr_le32(pollq + 4u, 100u + i);
         n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
         if (n != 12u || frame_out[11] != 1u) all_waiting = 0u;
     }
@@ -3054,8 +3517,8 @@ static void test_sec21_issues_25_30(void) {
     for (u32 tm = 10410u; tm <= 11100u; tm += 10u)
         mc_comp_txq_poll(g_comp_txq, t_node_c, tm, t_duty, &ops21, g_comp_tx_pkt);
     u32 all_sent = 1u;
-    for (u32 i = 0; i < 7u; ++i) {
-        wr_le32(pollq + 4u, 100u+i);
+    for (u32 i = 0u; i < 7u; ++i) {
+        wr_le32(pollq + 4u, 100u + i);
         n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
         if (n != 12u || frame_out[11] != 2u) all_sent = 0u;
     }
@@ -3064,7 +3527,6 @@ static void test_sec21_issues_25_30(void) {
         if (g_t21_tx_cap_lens[i - 1u] >= g_t21_tx_cap_lens[i]) fifo = 0u;
     expect_cond("queue: seven data frames once, in FIFO order after the reserved ACK",
                 all_sent && g_t19_tx_calls == 8u && fifo, "queue_drain_once");
-
     expect_cond("queue: background producers can resume after the queue drains",
                 !mc_comp_txq_non_ack_full(g_comp_txq), "background_resume");
 
@@ -3089,31 +3551,28 @@ static void test_sec21_issues_25_30(void) {
     n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
     expect_cond("queue: expired at 60000ms without TX", n == 12u && frame_out[11] == 3u && !g_t19_tx_calls, "wrap_expiry");
 
-    /* 30 actual CAD deferrals straddle a retry timestamp of zero. They must
-     * not consume any of the duty retries or charge airtime. */
+    /* Busy deferrals straddling 32-bit timer rollover must not consume duty retries or airtime. */
     mc_comp_txq_init(g_comp_txq);
     memset(t_duty, 0, sizeof(t_duty));
-    g_t19_tx_calls = 0u; g_t19_cad_calls = 0u; g_t19_cad_busy_left = 30u;
-    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 0u - 1200u);
+    g_t19_tx_calls = 0u; g_t19_cad_calls = 0u; g_t19_cad_busy_left = 3u;
     wr_le32(dm + 3u, 1760000852u);
     t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    for (u32 k = 0u; k < 30u; k++)
-        mc_comp_txq_poll(g_comp_txq, t_node_c, (0u - 1200u) + k * 40u, t_duty, &ops21, g_comp_tx_pkt);
+    for (u32 k = 0u; k < 3u; k++)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, (0u - 900u) + k * 400u, t_duty, &ops21, g_comp_tx_pkt);
     u32 before_rollover = g_t19_duty_calls;
     g_t20_duty_force_wait = 3000u;
     mc_comp_txq_poll(g_comp_txq, t_node_c, 0u - 1u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: 30 CAD deferrals, no early TX at timer rollover",
-                g_t19_cad_calls == 30u && g_t19_tx_calls == 0u && g_t20_last_air == 0u &&
+    expect_cond("LBT-4S: 3 CAD deferrals, no early TX at timer rollover",
+                g_t19_cad_calls == 3u && g_t19_tx_calls == 0u && g_t20_last_air == 0u &&
                 g_t19_duty_calls == before_rollover, "cad_wrap");
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 0u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 300u, t_duty, &ops21, g_comp_tx_pkt);
     g_t20_duty_force_wait = 0u;
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 2999u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: mixed CAD and duty defer until duty wait ends",
-                g_t19_tx_calls == 0u && g_t19_cad_calls == 30u, "cad_duty_wait");
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 3000u, t_duty, &ops21, g_comp_tx_pkt);
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 3040u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: retained DM transmits once on duty grant and fresh clear CAD",
-                g_t19_tx_calls == 1u && g_t19_cad_calls == 31u && g_t20_last_air != 0u, "cad_duty_release");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 3299u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("LBT-4S: mixed CAD and duty defer until duty wait ends",
+                g_t19_tx_calls == 0u && g_t19_cad_calls == 3u, "cad_duty_wait");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 3300u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("LBT-4S: retained DM transmits once on duty grant and fresh clear CAD",
+                g_t19_tx_calls == 1u && g_t19_cad_calls == 4u && g_t20_last_air != 0u, "cad_duty_release");
 
     /* --- Issue #27: CAD busy does NOT consume airtime duty-cycle budget --- */
     comp_cmd("set cad on");
@@ -3147,29 +3606,60 @@ static void test_sec21_issues_25_30(void) {
     bal_start = (i32)rd_le32(t_duty);
     g_t19_cad_busy_left = 3u; g_t19_tx_calls = 0u;
     mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x06u, NULL);
-    mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops21); /* busy #1 -> +40ms */
-    mc_txq_poll(t_txq, t_node_r, 1040u, t_duty, &ops21); /* busy #2 -> +70ms */
-    mc_txq_poll(t_txq, t_node_r, 1110u, t_duty, &ops21); /* busy #3 -> +100ms */
+    mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops21); /* busy #1 -> +{120,240,360}ms */
+    mc_txq_poll(t_txq, t_node_r, 1400u, t_duty, &ops21); /* busy #2 -> +{120,240,360}ms */
+    mc_txq_poll(t_txq, t_node_r, 1800u, t_duty, &ops21); /* busy #3 -> +{120,240,360}ms */
     bal_after_busy = (i32)rd_le32(t_duty);
     expect_cond("#27: Repeater CAD busy (3x) never deducts airtime budget",
                 g_t19_tx_calls == 0u && bal_after_busy >= bal_start, "rptr_cad_zero_spend");
-    mc_txq_poll(t_txq, t_node_r, 1210u, t_duty, &ops21); /* free -> TX once */
+    mc_txq_poll(t_txq, t_node_r, 2200u, t_duty, &ops21); /* free -> TX once */
     bal_after_tx = (i32)rd_le32(t_duty);
-    /* Elapsed 100ms from 1110 to 1210 refills 100/10 = 10ms, then deducts air27 once */
+    /* Elapsed 400ms from 1800 to 2200 refills 400/10 = 40ms, then deducts air27 once */
     expect_cond("#27: Repeater TX after CAD clear deducts airtime once",
-                g_t19_tx_calls == 1u && bal_after_tx == bal_after_busy + 10 - (i32)air27,
+                g_t19_tx_calls == 1u && bal_after_tx == bal_after_busy + 40 - (i32)air27,
                 "rptr_tx_once");
 
     /* 27c: Exhausted duty budget still blocks TX AND skips CAD */
-    mc_dutycycle_allow(t_duty, 1210u, 20000u, 9u); /* drive balance negative */
+    mc_dutycycle_allow(t_duty, 2200u, 20000u, 9u); /* drive balance negative */
     g_t19_cad_calls = 0u; g_t19_tx_calls = 0u; g_t19_cad_busy_left = 0u;
-    u32 st_over = mc_comp_tx_exec(t_node_c, pkt, 1210u, t_duty, 9u, &ops21, &wait27);
+    u32 st_over = mc_comp_tx_exec(t_node_c, pkt, 2200u, t_duty, 9u, &ops21, &wait27);
     expect_cond("#27: exhausted duty budget blocks TX before CAD",
                 st_over == 1u && wait27 > 0u && g_t19_cad_calls == 0u && g_t19_tx_calls == 0u,
                 "over_limit_blocks");
 
+    /* 27d: Non-invasive is_receiving() gates TX even with cad=off and forces TX at 4 s */
+    comp_cmd("set cad off");
+    comp_cmd("set af 1");
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_cad_calls = 0u; g_t19_tx_calls = 0u;
+    g_t19_rx_busy_calls = 0u; g_t19_rx_busy_left = 2u;
+    mc_txq_set_rx_busy_cb(t19_rx_busy_cb);
+    u8 rawcmd[6] = { CMD_SEND_RAW_DATA, 0u, 'r', 'a', 'w', '1' };
+    t20_comp_cmd(rawcmd, sizeof(rawcmd), frame_out, sizeof(frame_out));
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10000u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10400u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: is_receiving() defers TX with cad=off (0 CAD calls)",
+                g_t19_rx_busy_calls == 2u && g_t19_cad_calls == 0u && g_t19_tx_calls == 0u, "rx_busy_defer");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10800u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: TX fires once is_receiving() clears (0 CAD calls)",
+                g_t19_rx_busy_calls == 3u && g_t19_cad_calls == 0u && g_t19_tx_calls == 1u, "rx_busy_clear");
+    /* Stuck is_receiving() forces TX at 4000 ms */
+    g_t19_rx_busy_left = 50u;
+    rawcmd[5] = '2';
+    t20_comp_cmd(rawcmd, sizeof(rawcmd), frame_out, sizeof(frame_out));
+    for (u32 t = 20000u; t < 24000u; t += 400u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, t, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: stuck is_receiving() holds < 4 s", g_t19_tx_calls == 1u, "rx_busy_hold");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 24000u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: stuck is_receiving() forces TX at 4 s",
+                g_t19_tx_calls == 2u && g_t19_cad_calls == 0u, "rx_busy_force_tx");
+    mc_txq_set_rx_busy_cb(NULL);
+
     /* --- Issue #28: Chained tempradio A -> B -> C reverts to original A --- */
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
     rptr_cmd("tempradio 915.0,125.0,9,6,5"); /* B */
     mc_cli_tempradio_tick(t_node_r, 1000u);  /* arm 2s delay */
     mc_cli_tempradio_tick(t_node_r, 3000u);  /* apply B */
@@ -3512,7 +4002,7 @@ static void test_sec23_issues_33_35(void) {
     mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
     mc_comp_txq_bind_duty(g_comp_txq, t_duty);
 
-    TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL, NULL };
+    TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
     g_t20_duty_force_wait = 0u;
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 0u;
@@ -3544,12 +4034,8 @@ static void test_sec23_issues_33_35(void) {
 
     /* Verify ACK table sent_ms was refreshed to actual TX time (t_tx1=7050, not enqueue t=1000) */
     u32 ack_sent_ms = 0u;
-#if defined(ARCH_ARM)
-    u32 ack_matched = mc_ack_table_match(0, ack_crc1, &ack_sent_ms);
-#else
     u8 ack_pub[32];
     u32 ack_matched = mc_ack_table_match(0, ack_crc1, &ack_sent_ms, ack_pub);
-#endif
     expect_cond("#33: ACK table sent_ms refreshed on actual TX (real radio RTT, not queue time)",
                 ack_matched == 1u && ack_sent_ms == t_tx1, "ack_sent_ms_refreshed");
 
@@ -3581,6 +4067,75 @@ static void test_sec23_issues_33_35(void) {
     expect_cond("#33: DM #2 transmits at t=25050 well before client timeout",
                 sent2 == 1u && g_t21_tx_cap_cnt == 2u && 25050u + to_idle <= 20100u + to_dm2,
                 "dm2_tx_before_timeout");
+
+    /* 33c: MCRS peer-data SUB_SEND_PEER_DATA uses the same dynamic packet +
+     * queue/duty timeout, and refreshes ACK sent_ms on actual radio TX. */
+    {
+        u8 pcmd[32];
+        memset(pcmd, 0, sizeof(pcmd));
+        pcmd[0] = MCEP_OPCODE;
+        pcmd[1] = MCEP_SUB_SEND_PEER_DATA;
+        pcmd[2] = 1u;
+        wr_le32(pcmd + 3u, 1760000804u);
+        memcpy(pcmd + 7u, t_node_r + NODE_OFF_PUB_KEY, 6u);
+        pcmd[13] = 0xEFu;
+        pcmd[14] = 0xBEu;
+        memcpy(pcmd + 15u, "Peer", 4u);
+
+        mc_comp_txq_init(g_comp_txq);
+        mc_ack_table_init(0);
+        memset(t_duty, 0, sizeof(t_duty));
+        mc_comp_txq_bind_duty(g_comp_txq, t_duty);
+        g_t20_duty_force_wait = 0u;
+        g_t21_tx_cap_cnt = 0u;
+        wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 30000u);
+        n = t20_comp_cmd(pcmd, 19u, frame_out, sizeof(frame_out));
+        u32 peer_ack = (n >= 14u && frame_out[3] == MCEP_OPCODE &&
+                        frame_out[4] == MCEP_SUB_SEND_PEER_DATA) ? rd_le32(frame_out + 6u) : 0u;
+        u32 to_peer = (n >= 14u) ? rd_le32(frame_out + 10u) : 0u;
+        u32 peer_base = mc_radio_est_timeout_ms(t_node_c + NODE_OFF_RADIO, g_comp_tx_pkt);
+        u32 peer_wait_idle = mc_comp_txq_est_wait_ms(g_comp_txq, t_node_c, 30000u);
+        expect_cond("#33: peer-data ACK timeout uses dynamic packet estimate (not hardcoded 4000)",
+                    peer_ack != 0u && to_peer == peer_base + peer_wait_idle && to_peer != 4000u,
+                    "peer_dynamic_timeout");
+
+        /* Deplete duty cycle so peer-data packet is deferred in the queue. */
+        (void)mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt);
+        mc_comp_txq_init(g_comp_txq);
+        mc_ack_table_init(0);
+        memset(t_duty, 0, sizeof(t_duty));
+        mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
+        mc_comp_txq_bind_duty(g_comp_txq, t_duty);
+        g_t20_duty_force_wait = 0u;
+        g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+        g_t19_cad_calls = 0u; g_t19_cad_busy_left = 0u;
+        g_t21_tx_cap_cnt = 0u;
+        wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 1000u);
+        u32 peer_dw = mc_comp_txq_est_wait_ms(g_comp_txq, t_node_c, 1000u);
+        wr_le32(pcmd + 3u, 1760000805u);
+        n = t20_comp_cmd(pcmd, 19u, frame_out, sizeof(frame_out));
+        u32 peer_ack2 = (n >= 14u && frame_out[3] == MCEP_OPCODE &&
+                         frame_out[4] == MCEP_SUB_SEND_PEER_DATA) ? rd_le32(frame_out + 6u) : 0u;
+        u32 to_peer2 = (n >= 14u) ? rd_le32(frame_out + 10u) : 0u;
+        u32 peer_base2 = mc_radio_est_timeout_ms(t_node_c + NODE_OFF_RADIO, g_comp_tx_pkt);
+        expect_cond("#33: peer-data ACK timeout includes duty-cycle queue wait (> base + 6000ms)",
+                    peer_ack2 != 0u && peer_dw >= 6000u &&
+                    to_peer2 == peer_base2 + peer_dw, "peer_includes_duty_wait");
+
+        mc_comp_txq_poll(g_comp_txq, t_node_c, 1000u, t_duty, &ops33, g_comp_tx_pkt);
+        u32 peer_mid = 1000u + peer_dw - 500u;
+        mc_comp_txq_poll(g_comp_txq, t_node_c, peer_mid, t_duty, &ops33, g_comp_tx_pkt);
+        expect_cond("#33: peer-data packet still queued during duty wait",
+                    g_t21_tx_cap_cnt == 0u && peer_mid < 1000u + peer_dw, "peer_not_tx_early");
+        u32 peer_tx = 1000u + peer_dw + 50u;
+        u32 peer_sent = mc_comp_txq_poll(g_comp_txq, t_node_c, peer_tx, t_duty, &ops33, g_comp_tx_pkt);
+        u32 peer_sent_ms = 0u;
+        u8 peer_pub32[32];
+        u32 peer_matched = mc_ack_table_match(0, peer_ack2, &peer_sent_ms, peer_pub32);
+        expect_cond("#33: peer-data ACK sent_ms refreshed on actual TX (real radio RTT, not queue time)",
+                    peer_sent == 1u && g_t21_tx_cap_cnt == 1u &&
+                    peer_matched == 1u && peer_sent_ms == peer_tx, "peer_ack_sent_ms_refreshed");
+    }
 
     /* --- Issue #35: Repeater Wi-Fi autostart retries after init error & reports in status --- */
     {
@@ -3652,6 +4207,99 @@ static void test_sec23_issues_33_35(void) {
         expect_cond("#35: disabling wifi.enabled stops pending retries",
                     r6 == 0u && g_t23_wifi_init_calls == calls_before_off, "wifi_off_stops_retry");
 
+        /* Issue #71: Persist repeater Wi-Fi power-save (`wifi ps 0|1` & `get/set wifi.ps`),
+         * survive STA restart & reboot, show `ps=0|1` in `wifi status`, and default to ON
+         * when loading legacy prefs without `wifi_ps=`. */
+        {
+            extern u32 g_rptr_wifi_ps;
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            static const char k_old_cfg[] = "name=OldR\nwifi_ssid=LegacyNet\nwifi_enabled=1\n";
+            expect_cond("#71: seed legacy prefs without wifi_ps",
+                        mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u,
+                                                  (const u8 *)k_old_cfg, (u32)strlen(k_old_cfg)) == 1u, "seed");
+            g_rptr_wifi_ps = 0u; /* dirty RAM before load */
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            n = rptr_cmd("get wifi.ps");
+            expect_eq("#71: legacy config defaults wifi.ps -> on", t_resp, n, "> on");
+            n = rptr_cmd("get wifi.ssid");
+            expect_eq("#71: legacy config preserves wifi.ssid", t_resp, n, "> LegacyNet");
+
+            /* Disable via `set wifi.ps off` -> persists across reboot & STA restart */
+            n = rptr_cmd("set wifi.ps off");
+            expect_eq("#71: set wifi.ps off", t_resp, n, "OK - wifi.ps off");
+            expect_cond("#71: save prefs with wifi_ps=0",
+                        mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "save0");
+            g_rptr_wifi_ps = 1u; /* simulate reboot */
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            n = rptr_cmd("get wifi.ps");
+            expect_eq("#71: wifi.ps stays off after reboot", t_resp, n, "> off");
+#if !defined(ARCH_ARM)
+            g_t23_wifi_init_fail_left = 0u;
+            mc_wifi_rt_start_sta((const u8 *)"LegacyNet", 9u, (const u8 *)"", 0u);
+            wn = mc_wifi_rt_cli((const u8 *)"wifi status", 11u, 3000u, wout, sizeof(wout));
+            expect_cond("#71: wifi status reports ps=0 after STA restart",
+                        t_strfind((const char *)wout, wn, " ps=0") >= 0, "ps0_sta");
+            /* Re-enable via `wifi ps 1` CLI -> persists across reboot & STA restart */
+            wn = mc_wifi_rt_cli((const u8 *)"wifi ps 1", 9u, 3100u, wout, sizeof(wout));
+            expect_eq("#71: wifi ps 1 ok", wout, wn, "OK WIFI PS ON");
+            expect_cond("#71: save prefs with wifi_ps=1",
+                        mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "save1");
+            g_rptr_wifi_ps = 0u;
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            mc_wifi_rt_start_sta((const u8 *)"LegacyNet", 9u, (const u8 *)"", 0u);
+            wn = mc_wifi_rt_cli((const u8 *)"wifi status", 11u, 3200u, wout, sizeof(wout));
+            expect_cond("#71: wifi status reports ps=1 after reboot + STA restart",
+                        t_strfind((const char *)wout, wn, " ps=1") >= 0, "ps1_sta");
+#endif
+        }
+
+        /* Issues #86 & #56: Screen auto-timeout (default 15s, 5..300s) & favorite home screen CLI + flash */
+        {
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            mc_cli_prefs_reset();
+            n = rptr_cmd("get screen.timeout");
+            expect_eq("#86: rptr default screen.timeout -> 15", t_resp, n, "> 15");
+            n = rptr_cmd("set screen.timeout 12");
+            expect_eq("#86: rptr set screen.timeout 12", t_resp, n, "OK");
+            n = rptr_cmd("set screen.timeout 2");
+            expect_pfx("#86: rptr rejects timeout < 5", t_resp, n, "Err");
+            n = rptr_cmd("get screen.home");
+            expect_eq("#56: rptr default screen.home -> 0 (home)", t_resp, n, "> 0 (home)");
+            n = rptr_cmd("set screen.home radio");
+            expect_eq("#56: rptr set screen.home radio", t_resp, n, "OK");
+            n = rptr_cmd("get screen.home");
+            expect_eq("#56: rptr get screen.home -> 3 (radio)", t_resp, n, "> 3 (radio)");
+            expect_cond("#86/#56: rptr save prefs",
+                        mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "rptr_save");
+            mc_cli_prefs_reset();
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            n = rptr_cmd("get screen.timeout");
+            expect_eq("#86: rptr screen.timeout persists across reboot", t_resp, n, "> 12");
+            n = rptr_cmd("get screen.home");
+            expect_eq("#56: rptr screen.home persists across reboot", t_resp, n, "> 3 (radio)");
+
+            /* Companion CLI + flash persistence */
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            mc_cli_prefs_reset();
+            n = comp_cmd("get screen.timeout");
+            expect_eq("#86: comp default screen.timeout -> 15", t_resp, n, "> 15");
+            n = comp_cmd("set screen.timeout 10");
+            expect_eq("#86: comp set screen.timeout 10", t_resp, n, "OK");
+            n = comp_cmd("set screen.home msgs");
+            expect_eq("#56: comp set screen.home msgs", t_resp, n, "OK");
+            n = comp_cmd("get screen.home");
+            expect_eq("#56: comp get screen.home -> 1 (msgs)", t_resp, n, "> 1 (msgs)");
+            expect_cond("#86/#56: comp save prefs",
+                        mc_companion_save_prefs(t_node_c, &k_con_fl, 0x2000u, g_con_scratch) == 1u, "comp_save");
+            mc_cli_prefs_reset();
+            mc_companion_load_prefs(t_node_c, &k_con_fl, 0x2000u, g_con_scratch);
+            n = comp_cmd("get screen.timeout");
+            expect_eq("#86: comp screen.timeout persists across reboot", t_resp, n, "> 10");
+            n = comp_cmd("get screen.home");
+            expect_eq("#56: comp screen.home persists across reboot", t_resp, n, "> 1 (msgs)");
+            mc_cli_prefs_reset();
+        }
+
         mc_wifi_rt_stop();
         g_t23_wifi_hal_en = 0u;
     }
@@ -3683,7 +4331,7 @@ static void test_sec24_led_off_tx(void) {
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
     pkt[PKT_OFF_PAYLOAD] = 0x55u;
 
-    TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, t24_led_cb, NULL, NULL };
+    TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, t24_led_cb, NULL };
     g_t19_tx_rc = 0u;
 
     /* 1. Repeater TX queue: led on -> led_set(1) called; set led off -> led_set(1) NOT called */
@@ -4794,109 +5442,583 @@ static void test_sec30_gps_guard(void) {
     sec_end();
 }
 
+/* Exercise the periodic producer and the real queue/encoder, not the radio. */
+extern void mc_companion_periodic_advert_poll(void *node, u32 now_ms, void *pkt, u32 inhibit);
+extern u32 mc_comp_txq_push(void *q, const void *pkt);
+extern u32 mc_packet_parse(const u8 *raw, u32 raw_len, void *pkt);
+extern u32 mc_advert_verify_packet(const void *pkt);
+
+static ALIGN4 u8 t_adv_pkt[PKT_STRUCT_SIZE];
+static u8 t_adv_raw[256];
+static u32 t_adv_raw_len;
+
+static u32 t_adv_capture(const u8 *buf, u32 len) {
+    t_adv_raw_len = len < sizeof(t_adv_raw) ? len : sizeof(t_adv_raw);
+    memcpy(t_adv_raw, buf, t_adv_raw_len);
+    return 0u;
+}
+
+static u32 t_adv_pop(u32 now) {
+    const TestTxOps ops = { NULL, NULL, t_adv_capture, NULL, NULL, NULL };
+    t_adv_raw_len = 0u;
+    return mc_comp_txq_poll(g_comp_txq, t_node_c, now, t_duty, &ops, g_comp_tx_pkt);
+}
+
+static void t_adv_poll(u32 now, u32 inhibit) {
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, now);
+    mc_companion_periodic_advert_poll(t_node_c, now, t_adv_pkt, inhibit);
+}
+
+static int t_adv_wire(u32 route, u32 loc) {
+    return t_adv_raw_len != 0u &&
+           mc_packet_parse(t_adv_raw, t_adv_raw_len, t_adv_pkt) != 0u &&
+           (t_adv_pkt[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK) == route &&
+           (t_adv_pkt[PKT_OFF_PATH_LEN] & 0x3Fu) == 0u &&
+           mc_advert_verify_packet(t_adv_pkt) != 0u &&
+           memcmp(t_adv_pkt + PKT_OFF_PAYLOAD, t_node_c + NODE_OFF_PUB_KEY, 32u) == 0 &&
+           ((t_adv_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK) != 0u) == loc;
+}
+
+static void test_sec31_periodic_comp_adverts(void) {
+    static const u8 legacy[] = "advert_interval=30\nflood_advert_interval=47\n";
+    const u32 hour = 3600000u;
+    u32 n;
+    TestPersistRetry retry = {0};
+    sec_begin("31. Companion periodic self-adverts");
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_comp_txq_init(g_comp_txq);
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+
+    n = rptr_cmd("get flood.advert.interval");
+    expect_eq("periodic: repeater default remains 47 h", t_resp, n, "> 47");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: fresh companion local is off", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: fresh companion flood is off", t_resp, n, "> 0");
+    expect_cond("periodic: legacy prefs pair loads",
+                mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, legacy, sizeof(legacy) - 1u) &&
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch), "legacy pair");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: ignore pre-feature local setting", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: ignore legacy 47 h", t_resp, n, "> 0");
+    t_adv_poll(0u, 0u);
+    t_adv_poll(168u * hour, 0u);
+    expect_cond("periodic: legacy and fresh prefs never enqueue", t_adv_pop(168u * hour) == 0u, "queue empty");
+
+    static const u8 malformed[] = "comp_local_2m=30oops\ncomp_flood_h=2\n";
+    expect_cond("periodic: malformed opt-in prefs pair loads",
+                mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, malformed, sizeof(malformed) - 1u) &&
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch), "opt-in pair");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: malformed local opt-in remains off", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: out-of-range flood opt-in remains off", t_resp, n, "> 0");
+
+    n = comp_cmd("set advert.interval 59");
+    expect_pfx("periodic: local range below 60 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set advert.interval 241");
+    expect_pfx("periodic: local range above 240 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set flood.advert.interval 2");
+    expect_pfx("periodic: flood range below 3 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set flood.advert.interval 169");
+    expect_pfx("periodic: flood range above 168 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set advert.interval 61");
+    expect_eq("periodic: odd local minutes accepted", t_resp, n, "OK");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: local interval rounds down to even minutes", t_resp, n, "> 60");
+    n = comp_cmd("set flood.advert.interval 168");
+    expect_eq("periodic: max flood accepted", t_resp, n, "OK");
+    expect_cond("periodic: CLI settings marked dirty and flushed",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, NULL) == 1u, "saved");
+    mc_cli_prefs_reset();
+    expect_cond("periodic: explicit settings reload",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "reloaded");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: reload effective local minutes", t_resp, n, "> 60");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: reload effective flood hours", t_resp, n, "> 168");
+    n = rptr_cmd("get flood.advert.interval");
+    expect_eq("periodic: companion update leaves repeater default", t_resp, n, "> 47");
+
+    /* Isolate the longest period and force millis wrap between arm and due. */
+    comp_cmd("set advert.interval 0");
+    const u32 wrap = 0xFFF00000u;
+    const u32 due = wrap + 168u * hour;
+    memset(g_comp_scope_key, 0, 16u);
+    g_comp_scope_name[0] = 0u;
+    t_adv_poll(wrap, 0u);
+    expect_cond("periodic: persisted enable waits on first poll", t_adv_pop(wrap) == 0u, "queue empty");
+    t_adv_poll(due - 1u, 0u);
+    expect_cond("periodic: 168 h not due before boundary across wrap", t_adv_pop(due - 1u) == 0u, "queue empty");
+    t_adv_poll(due, 0u);
+    expect_cond("periodic: 168 h sends signed unscoped flood on boundary",
+                t_adv_pop(due) == 1u && t_adv_wire(MC_ROUTE_FLOOD, 0u), "signed flood");
+    t_adv_poll(due, 0u);
+    expect_cond("periodic: same-time poll cannot duplicate flood", t_adv_pop(due) == 0u, "queue empty");
+
+    /* Simultaneous due timers, persisted flood scope, and an unrelated phone override. */
+    comp_cmd("set flood.advert.interval 3");
+    comp_cmd("set advert.interval 180");
+    strcpy((char *)g_comp_scope_name, "scoped-no-key");
+    t_adv_poll(due, 0u);
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, 1770010800u);
+    t_adv_poll(due + 3u * hour, 0u);
+    expect_cond("periodic: named scope without key blocks flood but not local",
+                t_adv_pop(due + 3u * hour) == 1u &&
+                t_adv_wire(MC_ROUTE_DIRECT, 0u), "signed local only");
+    t_adv_poll(due + 3u * hour + 5000u, 0u);
+    expect_cond("periodic: named scope without key never falls back to public flood",
+                t_adv_pop(due + 3u * hour + 5000u) == 0u, "queue empty");
+    g_comp_scope_name[0] = 0u;
+
+    const u32 phase = due + 4u * hour;
+    comp_cmd("set flood.advert.interval 0");
+    comp_cmd("set advert.interval 0");
+    t_adv_poll(phase, 0u);
+    comp_cmd("set advert.interval 180");
+    comp_cmd("set flood.advert.interval 3");
+    static const u8 unscoped[] = { CMD_SET_FLOOD_SCOPE_KEY, 1u };
+    static const u8 default_scope[] = { CMD_SET_FLOOD_SCOPE_KEY, 0u };
+    static const u8 manual_flood[] = { CMD_SEND_SELF_ADVERT, 1u };
+    static const u8 manual_local[] = { CMD_SEND_SELF_ADVERT, 0u };
+    memset(g_comp_scope_key, 0x6B, 16u);
+    (void)comp_bin_cmd(unscoped, sizeof(unscoped));
+    u32 at = phase + 30000u;
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: enabling both does not send immediately", t_adv_pop(at) == 0u, "queue empty");
+    at += 3u * hour;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, 1770025200u);
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: scoped automatic flood ignores phone unscoped override",
+                t_adv_pop(at) == 1u && t_adv_wire(MC_ROUTE_TRANSPORT_FLOOD, 0u) &&
+                rd_le16(t_adv_pkt + PKT_OFF_TC0) == mc_region_pkt_code(g_comp_scope_key, t_adv_pkt) &&
+                rd_le16(t_adv_pkt + PKT_OFF_TC1) == 0u, "scoped flood");
+    u32 flood_ts = rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 32u);
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: simultaneous local does not queue in same poll window", t_adv_pop(at) == 0u, "queue empty");
+
+    at += 5000u;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 5u);
+    wr_le32(t_node_c + NODE_OFF_LAT, 12345678u);
+    wr_le32(t_node_c + NODE_OFF_LAT + 4u, 23456789u);
+    t_node_c[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_PREFS;
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: second timer sends distinctly signed zero-hop local",
+                t_adv_pop(at) == 1u && t_adv_wire(MC_ROUTE_DIRECT, 1u) &&
+                (t_adv_pkt[PKT_OFF_PATH_LEN] & MC_PATH_HASH_COUNT_MASK) == 0u &&
+                (t_adv_pkt[PKT_OFF_PATH_LEN] >> 6) == g_comp_hash_mode &&
+                rd_le16(t_adv_pkt + PKT_OFF_TC0) == 0u && rd_le16(t_adv_pkt + PKT_OFF_TC1) == 0u &&
+                rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 32u) == flood_ts + 5u &&
+                rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 101u) == 12345678u, "signed zero-hop with location");
+
+    (void)comp_bin_cmd(manual_flood, sizeof(manual_flood));
+    expect_cond("periodic: manual flood still uses phone unscoped override",
+                t_out[3] == RESP_CODE_OK && t_adv_pop(at) == 1u &&
+                t_adv_wire(MC_ROUTE_FLOOD, 1u), "manual flood");
+    (void)comp_bin_cmd(manual_local, sizeof(manual_local));
+    expect_cond("periodic: manual advert still uses zero-hop direct",
+                t_out[3] == RESP_CODE_OK && t_adv_pop(at) == 1u &&
+                t_adv_wire(MC_ROUTE_DIRECT, 1u), "manual local");
+    (void)comp_bin_cmd(default_scope, sizeof(default_scope));
+    memset(g_comp_scope_key, 0, 16u);
+
+    /* Live reconfiguration resets this timer, and filling the queue must not overwrite
+     * unrelated traffic, create extra packets, or give up on the due advert. */
+    comp_cmd("set flood.advert.interval 0");
+    comp_cmd("set advert.interval 60");
+    t_adv_poll(at, 0u);
+    at += hour - 1u;
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: setting change starts a fresh local countdown", t_adv_pop(at) == 0u, "queue empty");
+
+    (void)comp_bin_cmd(manual_local, sizeof(manual_local));
+    (void)mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt);
+    u32 fills = 1u;
+    while (fills < 7u && mc_comp_txq_push(g_comp_txq, g_comp_tx_pkt)) ++fills;
+    expect_cond("periodic: fill real queue to non-ACK capacity", fills == 7u, "7 items");
+    ++at;
+    t_adv_poll(at, 1u);
+    t_adv_poll(at, 0u);
+    u32 drained = 0u;
+    while (drained < 9u && t_adv_pop(at)) ++drained;
+    expect_cond("periodic: inhibited/full queue does not add or clobber traffic", drained == 7u, "7 original items");
+
+    at += 20000u;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 25u);
+    t_adv_poll(at, 1u);
+    expect_cond("periodic: low-power inhibit prevents due advert", t_adv_pop(at) == 0u, "queue empty");
+    at += 20000u;
+    t_adv_poll(at, 0u);
+    t_node_c[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_NONE;
+    expect_cond("periodic: already-queued location is dropped on opt-out", t_adv_pop(at) == 0u && t_adv_raw_len == 0u,
+                "no encoded frame");
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: do not retry an already-admitted frame", t_adv_pop(at) == 0u, "queue empty");
+
+    at += 3u * hour;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 4u * 3600u);
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: late poll admits just one fresh local advert",
+                t_adv_pop(at) == 1u && t_adv_wire(MC_ROUTE_DIRECT, 0u), "one valid no-location advert");
+    t_adv_poll(at + 20000u, 0u);
+    expect_cond("periodic: no catch-up emissions for missed periods", t_adv_pop(at + 20000u) == 0u, "queue empty");
+
+    /* The USB setter must suppress a scheduled advert even if idle TX was
+     * blocked earlier. A manual advert already behind it is retained. */
+    at += hour;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 5u * 3600u);
+    t_adv_poll(at, 0u);
+    const TestTxOps cad_ops = { NULL, t19_cad_cb, t_adv_capture, NULL, NULL, NULL };
+    comp_cmd("set cad on");
+    g_t19_cad_busy_left = 1u;
+    t_adv_raw_len = 0u;
+    expect_cond("periodic: CAD busy defers existing periodic packet",
+                mc_comp_txq_poll(g_comp_txq, t_node_c, at, t_duty, &cad_ops, g_comp_tx_pkt) == 0u &&
+                t_adv_raw_len == 0u && g_t19_cad_busy_left == 0u, "no encoded frame");
+    static const u8 data[] = { CMD_SEND_RAW_DATA, 0u, 't', 'a', 'i', 'l' };
+    (void)comp_bin_cmd(data, sizeof(data));
+    expect_cond("periodic: unrelated data queues behind held advert",
+                t_out[3] == RESP_CODE_OK &&
+                mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt) == 1u, "second item");
+    comp_cmd("set advert.interval 0");
+    expect_cond("periodic: disabling cancels CAD-held advert but retains the tail intact",
+                t_adv_pop(at) == 1u &&
+                mc_packet_parse(t_adv_raw, t_adv_raw_len, t_adv_pkt) != 0u &&
+                t_adv_pkt[PKT_OFF_HEADER] == ((MC_PT_RAW_CUSTOM << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT) &&
+                rd_le16(t_adv_pkt + PKT_OFF_PAYLOAD_LEN) == sizeof(data) - 2u &&
+                memcmp(t_adv_pkt + PKT_OFF_PAYLOAD, data + 2u, sizeof(data) - 2u) == 0 &&
+                t_adv_pop(at) == 0u, "only exact tail remains");
+    comp_cmd("set flood.advert.interval 0");
+    t_adv_poll(at + 20000u, 0u);
+    t_adv_poll(at + 170u * hour, 0u);
+    expect_cond("periodic: setting both to zero stops both schedules", t_adv_pop(at + 170u * hour) == 0u, "queue empty");
+    expect_cond("periodic: disabling persists",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 2000u, &retry, NULL) == 1u, "saved");
+    mc_cli_prefs_reset();
+    (void)mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch);
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: local remains off after reload", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: flood remains off after reload", t_resp, n, "> 0");
+    sec_end();
+}
+
 /* ============================================================================
- * 31. Software LBT: defer TX while receiving / channel above int.thresh
+ * 32. BLE Message Delivery (peek->send->commit) & Contact Walk Link Ownership
  * ============================================================================ */
-static u32 g_t31_lbt_busy;
-static u32 t31_lbt_cb(void) { return g_t31_lbt_busy; }
+extern u32  mc_companion_push_msg(const u8 *body, u32 body_len);
+extern u32  mc_companion_send_next_msg(u32 (*send_body)(const u8 *body, u32 body_len));
+extern void mc_companion_ble_sync_request(u32 now_ms, u32 (*send)(const u8 *, u32));
+extern u32  mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32));
+extern void mc_companion_ble_sync_cancel(void);
+extern u32  mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const u8 *, u32));
+extern void mc_companion_cancel_iter(u8 owner);
+extern u32  g_msgq_head;
+extern u32  g_msgq_count;
+extern u8   g_comp_ble_msg_sync_pending;
+extern u8   g_comp_active_link;
+extern u8   g_comp_iter_owner;
+extern u32  g_comp_contact_iter;
 
-static void test_sec31_software_lbt(void) {
-    sec_begin("31. Software LBT (isReceiving + int.thresh)");
+static u32 s32_ble_accept;
+static u32 s32_ble_sent_cnt;
+static u8  s32_ble_last[200];
+static u32 s32_ble_last_len;
 
-    static TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, NULL, NULL, t31_lbt_cb };
-    static ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
-    memset(pkt, 0, sizeof(pkt));
-    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
-    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 10u);
-    pkt[PKT_OFF_PAYLOAD] = 0x42u;
+static u32 s32_mock_ble_send(const u8 *buf, u32 len) {
+    if (!s32_ble_accept) return 0u;
+    if (len > sizeof(s32_ble_last)) len = sizeof(s32_ble_last);
+    memcpy(s32_ble_last, buf, len);
+    s32_ble_last_len = len;
+    s32_ble_sent_cnt++;
+    return 1u;
+}
 
-    u32 wait = 0u;
-    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
-    g_t31_lbt_busy = 1u;
-    u32 st = mc_comp_tx_exec(t_node_c, pkt, 1000u, NULL, 0u, (const void *)&ops, &wait);
-    expect_cond("lbt: busy (receiving/hot) defers companion TX",
-                st == 1u && wait > 0u && g_t19_tx_calls == 0u, "comp_defer");
+static u32 s32_ser_accept;
+static u32 s32_ser_sent_cnt;
+static u8  s32_ser_last[220];
+static u32 s32_ser_last_len;
 
-    g_t31_lbt_busy = 0u;
-    wait = 0u;
-    st = mc_comp_tx_exec(t_node_c, pkt, 1400u, NULL, 0u, (const void *)&ops, &wait);
-    expect_cond("lbt: clear channel admits companion TX",
-                st == 0u && wait == 0u && g_t19_tx_calls == 1u, "comp_tx");
+static u32 s32_mock_ser_send(const u8 *buf, u32 len) {
+    if (!s32_ser_accept) return 0u;
+    if (len > sizeof(s32_ser_last)) len = sizeof(s32_ser_last);
+    memcpy(s32_ser_last, buf, len);
+    s32_ser_last_len = len;
+    s32_ser_sent_cnt++;
+    return 1u;
+}
 
-    /* Repeater relay queue: busy LBT keeps the item queued and retries. */
-    mc_txq_init(t_txq);
-    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 1000u);
-    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u; g_t31_lbt_busy = 1u;
-    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0u, NULL);
-    for (u32 tm = 1000u; tm <= 3000u; tm += 100u) (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, (const void *)&ops);
-    expect_cond("lbt: busy keeps relay packet queued (no TX)",
-                g_t19_tx_calls == 0u && g_rptr_txq_len != 0u, "relay_defer");
-    g_t31_lbt_busy = 0u;
-    for (u32 tm = 3000u; tm <= 5000u; tm += 100u) (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, (const void *)&ops);
-    expect_cond("lbt: relay TX proceeds once the channel is clear",
-                g_t19_tx_calls == 1u, "relay_tx");
+static void test_sec32_ble_sync_and_iter_owner(void) {
+    sec_begin("32. BLE Peek-Commit Delivery & Dual-Interface Contact Walk");
+    init_nodes();
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    mc_companion_ble_sync_cancel();
+    mc_companion_cancel_iter(0u);
 
-    /* Physical TX/CAD must never run at the expiry of a still-busy item. */
-    TestTxOps both = { t19_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, NULL, t31_lbt_cb };
-    rptr_cmd("set cad on");
-    mc_txq_init(t_txq);
-    g_t19_tx_calls = g_t19_cad_calls = g_t19_cad_busy_left = 0u;
-    g_t31_lbt_busy = 1u;
-    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 4u, NULL);
-    for (u32 tm = 1000u; tm <= 8000u; tm += 80u)
-        (void)mc_txq_poll(t_txq, t_node_r, tm, t_duty, &both);
-    expect_cond("lbt: relay expires while busy without falling through to CAD or TX",
-                g_t19_cad_calls == 0u && g_t19_tx_calls == 0u && g_rptr_txq_len == 0u, "relay_no_force");
+    /* Push 3 distinct messages M1, M2, M3 */
+    const u8 m1[5] = { 0x07u, 'M', 'S', 'G', '1' };
+    const u8 m2[5] = { 0x07u, 'M', 'S', 'G', '2' };
+    const u8 m3[5] = { 0x07u, 'M', 'S', 'G', '3' };
+    expect_cond("ble_sync: enqueue 3 messages",
+                mc_companion_push_msg(m1, 5u) == 1u &&
+                mc_companion_push_msg(m2, 5u) == 1u &&
+                mc_companion_push_msg(m3, 5u) == 1u &&
+                g_msgq_count == 3u, "3");
 
-    /* Real radio driver + mock SPI, not only the queue callback. */
-    extern u32 mc_radio_lbt_busy(u32);
-    extern i16 mc_stats_get_noise_floor(void);
-    extern u32 mock_millis;
-    extern u8 mock_lbt_rssi_raw;
-    mock_hal_reset_state();
-#if defined(ARCH_RV32)
-    extern u32 lr2021_init(const void *);
-    extern u32 mock_irq_flags;
-    u32 *irq = &mock_irq_flags;
-    const u32 pre = 1u << 5, header = 1u << 6, done = 1u << 18;
-    const u32 scale = 1u;
-    expect_cond("lbt: LR2021 mock initializes", lr2021_init(t_node_r + NODE_OFF_RADIO) == 0u, "lr_init");
-#else
-    extern u32 mock_next_irq;
-    u32 *irq = &mock_next_irq;
-    const u32 pre = 4u, header = 16u, done = 2u;
-    const u32 scale = 2u;
-    expect_cond("lbt: SX1262 mock initializes", sx1262_init(t_node_r + NODE_OFF_RADIO) == 0u, "sx_init");
-#endif
-    *irq = 0u;
-    mock_lbt_rssi_raw = 0u;
-    expect_cond("lbt: invalid 0 RSSI sample does not masquerade as energy",
-                mc_radio_lbt_busy(6u) == 0u, "rssi_invalid");
-    mock_lbt_rssi_raw = 255u;
-    expect_cond("lbt: invalid FF RSSI sample does not masquerade as energy",
-                mc_radio_lbt_busy(6u) == 0u, "rssi_invalid_ff");
-    i32 nf = mc_stats_get_noise_floor();
-    mock_lbt_rssi_raw = (u8)((-nf - 6) * (i32)scale);
-    expect_cond("lbt: RSSI equal to threshold is not busy",
-                mc_radio_lbt_busy(6u) == 0u, "rssi_equal");
-    mock_lbt_rssi_raw = (u8)((-nf - 7) * (i32)scale);
-    expect_cond("lbt: valid RSSI above threshold defers only with RSSI enabled",
-                mc_radio_lbt_busy(6u) == 1u && mc_radio_lbt_busy(0u) == 0u, "rssi_active");
-    mock_millis = 0u;
-    *irq = pre;
-    expect_cond("lbt: preamble at uptime zero defers with RSSI disabled",
-                mc_radio_lbt_busy(0u) == 1u, "pre_zero");
-    mock_millis = 1u;
-    *irq = header;
-    expect_cond("lbt: valid header takes over from preamble",
-                mc_radio_lbt_busy(0u) == 1u, "active_header");
-    mock_millis = 80000u;
-    *irq = done | header;
-    expect_cond("lbt: completed frame stays pending for the RX poller",
-                mc_radio_lbt_busy(0u) == 1u && *irq == (done | header), "rx_done");
-    *irq = 0u;
-    expect_cond("lbt: after RX consumes frame, channel is released",
-                mc_radio_lbt_busy(0u) == 0u, "rx_done_consumed");
+    /* BLE TX busy -> message MUST stay at head, pending retry active */
+    s32_ble_accept = 0u;
+    s32_ble_sent_cnt = 0u;
+    mc_companion_ble_sync_request(1000u, s32_mock_ble_send);
+    expect_cond("ble_sync: busy BLE keeps head intact",
+                g_msgq_count == 3u && g_comp_ble_msg_sync_pending == 1u && s32_ble_sent_cnt == 0u,
+                "kept");
+    expect_cond("ble_sync: poll while still busy stays pending",
+                mc_companion_ble_sync_poll(1200u, s32_mock_ble_send) == 1u && g_msgq_count == 3u,
+                "still_pending");
+
+    /* BLE TX frees -> M1 delivered once, FIFO preserved */
+    s32_ble_accept = 1u;
+    expect_cond("ble_sync: poll delivers M1 when BLE frees",
+                mc_companion_ble_sync_poll(1250u, s32_mock_ble_send) == 0u &&
+                g_msgq_count == 2u && s32_ble_sent_cnt == 1u &&
+                s32_ble_last_len == 5u && memcmp(s32_ble_last, m1, 5u) == 0,
+                "M1");
+
+    /* M2, M3, then NO_MORE_MSGS in exact order */
+    mc_companion_ble_sync_request(1300u, s32_mock_ble_send);
+    expect_cond("ble_sync: M2 delivered in order",
+                g_msgq_count == 1u && s32_ble_sent_cnt == 2u && memcmp(s32_ble_last, m2, 5u) == 0,
+                "M2");
+    mc_companion_ble_sync_request(1350u, s32_mock_ble_send);
+    expect_cond("ble_sync: M3 delivered in order",
+                g_msgq_count == 0u && s32_ble_sent_cnt == 3u && memcmp(s32_ble_last, m3, 5u) == 0,
+                "M3");
+    mc_companion_ble_sync_request(1400u, s32_mock_ble_send);
+    expect_cond("ble_sync: empty queue sends NO_MORE_MSGS",
+                s32_ble_sent_cnt == 4u && s32_ble_last_len == 1u &&
+                s32_ble_last[0] == RESP_CODE_NO_MORE_MSGS, "none");
+
+    /* Retry timeout expires pending flag WITHOUT dropping queued message */
+    mc_companion_push_msg(m1, 5u);
+    s32_ble_accept = 0u;
+    mc_companion_ble_sync_request(0xFFFFFF00u, s32_mock_ble_send);
+    expect_cond("ble_sync: timeout across u32 wrap clears pending but keeps M1",
+                mc_companion_ble_sync_poll(0xFFFFFF00u + 500u, s32_mock_ble_send) == 0u &&
+                g_comp_ble_msg_sync_pending == 0u && g_msgq_count == 1u, "wrap_safe");
+
+    /* Dual-interface contact walk isolation */
+    g_comp_contact_cnt = 0u;
+    u8 fin[140], fout[260];
+    for (u32 i = 0u; i < 3u; i++) {
+        memset(fin, 0, sizeof(fin));
+        fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+        fin[4] = (u8)(0xC0u + i); fin[36] = 1u; fin[103] = (u8)('A' + i);
+        mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+    }
+    u8 gc[4] = { '<', 1u, 0u, CMD_GET_CONTACTS };
+    g_comp_active_link = 2u; /* COMP_LINK_BLE */
+    u32 rn = mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    expect_cond("iter: BLE starts contact walk",
+                rn >= 8u && fout[3] == RESP_CODE_CONTACTS_START &&
+                g_comp_iter_owner == 2u && g_comp_contact_iter == 1u, "ble_owner");
+
+    /* Serial attempting concurrent walk MUST be refused without clobbering BLE cursor */
+    g_comp_active_link = 1u; /* COMP_LINK_SERIAL */
+    rn = mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    expect_cond("iter: concurrent Serial walk rejected with BAD_STATE",
+                rn >= 5u && fout[3] == RESP_CODE_ERR && fout[4] == ERR_CODE_BAD_STATE &&
+                g_comp_iter_owner == 2u && g_comp_contact_iter == 1u, "rejected");
+
+    /* Polling Serial link MUST NOT emit BLE-owned contacts */
+    s32_ser_accept = 1u;
+    s32_ser_sent_cnt = 0u;
+    expect_cond("iter: Serial poll does not hijack BLE walk",
+                mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send) == 0u &&
+                s32_ser_sent_cnt == 0u && g_comp_contact_iter == 1u, "isolated");
+
+    /* Busy BLE TX MUST NOT advance contact cursor */
+    s32_ble_accept = 0u;
+    s32_ble_sent_cnt = 0u;
+    expect_cond("iter: busy BLE does not skip contact 0",
+                mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send) == 0u &&
+                g_comp_contact_iter == 1u, "no_skip");
+
+    /* Free BLE TX -> drains all 3 contacts + END_OF_CONTACTS and releases ownership */
+    s32_ble_accept = 1u;
+    u32 got = 0u;
+    for (u32 step = 0u; step < 3u; step++) {
+        u32 n = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+        if (n > 0u && s32_ble_last[3] == RESP_CODE_CONTACT && s32_ble_last[4] == (u8)(0xC0u + step)) got++;
+    }
+    u32 end_n = mc_companion_poll_iter_for_link(2u, fout, s32_mock_ble_send);
+    expect_cond("iter: BLE receives all 3 contacts in order + END_OF_CONTACTS",
+                got == 3u && end_n > 0u && s32_ble_last[3] == RESP_CODE_END_OF_CONTACTS &&
+                g_comp_contact_iter == 0u && g_comp_iter_owner == 0u, "drained");
+
+    /* Cancel on BLE disconnect frees walk for Serial */
+    g_comp_active_link = 2u;
+    mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    mc_companion_cancel_iter(2u);
+    g_comp_active_link = 1u;
+    rn = mc_companion_handle_frame(t_node_c, gc, 4u, fout, sizeof(fout));
+    expect_cond("iter: BLE disconnect cancel lets Serial start walk",
+                rn >= 8u && fout[3] == RESP_CODE_CONTACTS_START && g_comp_iter_owner == 1u,
+                "serial_ok");
+
+    /* #04: Busy Serial TX MUST NOT skip contact 0; once ready drains all 3 + END_OF_CONTACTS */
+    s32_ser_accept = 0u;
+    s32_ser_sent_cnt = 0u;
+    expect_cond("iter: busy Serial does not skip contact 0",
+                mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send) == 0u &&
+                s32_ser_sent_cnt == 0u && g_comp_contact_iter == 1u, "ser_no_skip");
+    s32_ser_accept = 1u;
+    u32 sgot = 0u;
+    for (u32 step = 0u; step < 3u; step++) {
+        u32 n = mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send);
+        if (n > 0u && s32_ser_last[3] == RESP_CODE_CONTACT && s32_ser_last[4] == (u8)(0xC0u + step)) sgot++;
+    }
+    u32 send_n = mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send);
+    expect_cond("iter: Serial receives all 3 contacts in order + END_OF_CONTACTS",
+                sgot == 3u && send_n > 0u && s32_ser_last[3] == RESP_CODE_END_OF_CONTACTS &&
+                g_comp_contact_iter == 0u && g_comp_iter_owner == 0u, "ser_drained");
+
+    /* #04: Serial CMD_SYNC_NEXT_MESSAGE peek->send->commit (busy USB must not drop head) */
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    mc_companion_push_msg(m1, 5u);
+    mc_companion_push_msg(m2, 5u);
+    u32 saved_head = g_msgq_head;
+    s32_ser_accept = 0u;
+    s32_ser_sent_cnt = 0u;
+    expect_cond("ser_sync: busy Serial keeps M1 at head",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 0u &&
+                g_msgq_count == 2u && g_msgq_head == saved_head && s32_ser_sent_cnt == 0u,
+                "ser_kept");
+    s32_ser_accept = 1u;
+    expect_cond("ser_sync: ready Serial commits M1 once",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 1u &&
+                g_msgq_count == 1u && s32_ser_sent_cnt == 1u &&
+                s32_ser_last_len == 5u && memcmp(s32_ser_last, m1, 5u) == 0,
+                "ser_M1");
+    expect_cond("ser_sync: ready Serial commits M2 next",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 1u &&
+                g_msgq_count == 0u && s32_ser_sent_cnt == 2u &&
+                s32_ser_last_len == 5u && memcmp(s32_ser_last, m2, 5u) == 0,
+                "ser_M2");
+    expect_cond("ser_sync: empty queue sends NO_MORE_MSGS on Serial",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 1u &&
+                s32_ser_last_len == 1u && s32_ser_last[0] == RESP_CODE_NO_MORE_MSGS,
+                "ser_none");
+
+    mc_companion_cancel_iter(0u);
+    g_comp_active_link = 1u;
+    sec_end();
+}
+
+/* ============================================================================
+ * 33. Chained tempradio Save Safety, Unified GPS State & Read-Only Dirty Guard
+ * ============================================================================ */
+static void test_sec33_tempradio_gps_readonly(void) {
+    sec_begin("33. Chained tempradio, GPS Consistency & Read-Only Dirty Guard");
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    init_nodes();
+    mc_cli_prefs_reset();
+
+    /* 1) Chained tempradio: save during 2s pending phase (state==1, saved==1) must keep permanent freq */
+    rptr_cmd("set radio 869.525,250,11,5");
+    rptr_cmd("tempradio 868.1,125,9,5,10");
+    mc_cli_tempradio_tick(t_node_r, 1000u); /* arm 2s deadline */
+    mc_cli_tempradio_tick(t_node_r, 3100u); /* apply temp #1: state=2, saved=1 */
+    expect_cond("tempradio: #1 applied (868.1 MHz)",
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 868100000u, "868.1");
+    /* Issue second tempradio -> enters state=1 while node->radio is still 868.1 MHz */
+    rptr_cmd("tempradio 915.0,125,8,5,10");
+    rptr_cmd("set name ChainSafe");
+    expect_cond("tempradio: save prefs during chained state==1 succeeds",
+                mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "saved");
+    /* Simulated reboot -> reload from flash must restore permanent 869.525 MHz, NOT 868.1 MHz! */
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_repeater_save_identity(t_node_r, &k_con_fl, 0u);
+    mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+    expect_cond("tempradio: reboot keeps permanent 869.525 MHz (not temp 868.1)",
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 869525000u, "869.525");
+
+    /* 2) GPS CLI <-> custom var consistency and OFF != fix:1 */
+    init_nodes();
+    mc_cli_prefs_reset();
+    u32 n = comp_cmd("gps off");
+    expect_eq("gps: cli gps off", t_resp, n, "OK");
+    n = comp_cmd("gps diag");
+    expect_eq("gps: diag while OFF reports req:0 fix:0 sats:0", t_resp, n, "req:0 fix:0 sats:0");
+    n = comp_cmd("gps setloc");
+    expect_eq("gps: setloc while OFF reports no fix", t_resp, n, "no fix");
+    {
+        u8 cv_get[4] = { '<', 1u, 0u, CMD_GET_CUSTOM_VARS };
+        u8 cv_out[160];
+        u32 cn = mc_companion_handle_frame(t_node_c, cv_get, 4u, cv_out, sizeof(cv_out));
+        expect_cond("gps: custom vars reflects gps:0 after cli gps off",
+                    cn > 8u && memcmp(cv_out + 4u, "gps:0", 5u) == 0, "gps:0");
+        u8 cv_set[10] = { '<', 6u, 0u, CMD_SET_CUSTOM_VAR, 'g', 'p', 's', ':', '1', 0u };
+        cn = mc_companion_handle_frame(t_node_c, cv_set, 9u, cv_out, sizeof(cv_out));
+        expect_cond("gps: custom var gps:1 accepted", cn >= 4u && cv_out[3] == RESP_CODE_OK, "ok");
+    }
+    n = comp_cmd("gps");
+    expect_eq("gps: cli reflects custom var gps:1", t_resp, n, "> on (active)");
+    n = comp_cmd("gps diag");
+    expect_eq("gps: diag while ON no-fix reports req:1 fix:0 sats:0", t_resp, n, "req:1 fix:0 sats:0");
+
+    /* 3) Read-only CLI commands MUST NOT dirty prefs or trigger flash writes */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    TestPersistRetry retry = { 0u, 0u };
+    (void)mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, NULL);
+    comp_cmd("gps");
+    comp_cmd("gps advert");
+    comp_cmd("gps period");
+    comp_cmd("gps firstfix");
+    comp_cmd("gps diag");
+    comp_cmd("gps setloc");
+    comp_cmd("get radio");
+    comp_cmd("get name");
+    expect_cond("readonly: read commands leave prefs clean (0 flash writes)",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 2000u, &retry, NULL) == 0u,
+                "clean");
+
+    /* 4) Companion 6-digit Hz frequency persistence (500 Hz remainder survives reboot) */
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618500u);
+    expect_cond("freq6: comp save 869.618500 MHz",
+                mc_companion_save_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "saved");
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869525000u);
+    expect_cond("freq6: comp reload restores exact 869618500 Hz",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u &&
+                rd_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 869618500u, "869618500");
+
+    /* 5) B1: Spooler clock_qual must NOT trust unsynced/approx RTC even if >= 1.7e9 */
+    {
+        extern u8   g_spool_server[];
+        extern void mc_spool_server_init(void *srv);
+        extern u32  mc_spool_clock_sample(void *srv, const void *node, u32 now_ms, u8 *out_cq);
+        extern void mc_timesync_note_set(const void *node, u32 clock_state);
+        u8 cq = 99u;
+        mc_spool_server_init(g_spool_server);
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000500u);
+        mc_timesync_note_set(t_node_r, 0u); /* TIME_CLOCK_UNKNOWN */
+        u32 ts0 = mc_spool_clock_sample(g_spool_server, t_node_r, 42000u, &cq);
+        expect_cond("b1_clock: UNKNOWN rtc>=1.7e9 yields cq=0 uptime",
+                    cq == 0u && ts0 == 42u, "cq0_unknown");
+        mc_timesync_note_set(t_node_r, 1u); /* TIME_CLOCK_APPROX */
+        u32 ts1 = mc_spool_clock_sample(g_spool_server, t_node_r, 43000u, &cq);
+        expect_cond("b1_clock: APPROX rtc>=1.7e9 yields cq=0 uptime",
+                    cq == 0u && ts1 == 43u, "cq0_approx");
+        mc_timesync_note_set(t_node_r, 2u); /* TIME_CLOCK_TRUSTED */
+        u32 ts2 = mc_spool_clock_sample(g_spool_server, t_node_r, 44000u, &cq);
+        expect_cond("b1_clock: TRUSTED rtc>=1.7e9 yields cq=2 UTC",
+                    cq == 2u && ts2 == 1770000500u, "cq2_trusted");
+        mc_timesync_note_set(t_node_r, 0u);
+    }
     sec_end();
 }
 
@@ -4935,7 +6057,9 @@ void test_main(void) {
     test_sec29_rtc_millis();
     test_sec30_gps_guard();
     test_sec26_comp_full_persistence();
-    test_sec31_software_lbt();
+    test_sec31_periodic_comp_adverts();
+    test_sec32_ble_sync_and_iter_owner();
+    test_sec33_tempradio_gps_readonly();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

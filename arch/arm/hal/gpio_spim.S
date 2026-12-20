@@ -47,27 +47,10 @@
     .equ NVIC_IPR_GPIOTE,       0xE000E406  /* IRQ 6 priority byte (P6 = 0xC0, SoftDevice-safe) */
     .equ GPIOTE_IRQ_BIT,        (1 << 6)
 
-    .equ BCFG_BOARD_ID_GP,      0
-    .equ BCFG_RADIO_SCK,        4
-    .equ BCFG_RADIO_MOSI,       5
-    .equ BCFG_RADIO_MISO,       6
-    .equ BCFG_RADIO_NSS,        7
-    .equ BCFG_RADIO_RST,        8
-    .equ BCFG_RADIO_DIO1,       9
-    .equ BCFG_RADIO_BUSY,       10
-    .equ BCFG_RADIO_RXEN,       11
-    .equ BCFG_RADIO_PWR,        12
-    .equ BCFG_TCXO_PWR,         13
-    .equ BCFG_FEM_PWR,          14
-    .equ BCFG_FEM_CSD,          15
-    .equ BCFG_FEM_CTX,          16
-    .equ BCFG_VEXT_PIN,         17
-    .equ BCFG_LED_PIN,          18
-    .equ BCFG_LED_ACT_LOW,      19
-    .equ BCFG_BTN_PIN,          20
-    .equ BCFG_BATT_EN,          22
+    .include "board_desc_consts.inc"
 
     .weak g_nrf_sim_flash_ptr
+    .weak board_power_quiesce
 
     .bss
     .align 2
@@ -81,7 +64,7 @@ spim_rx_dummy:
     .align 2
     .global g_fem_lna_en
 g_fem_lna_en:
-    .word 1
+    .word 0
 
     .text
 
@@ -187,13 +170,34 @@ hal_gpio_read:
     .thumb_func
 hal_led_set:
     push    {r4, lr}
-    ldr     r4, =board_config
-    ldrb    r2, [r4, #BCFG_LED_ACT_LOW]
+    ldr     r4, =g_board_desc
+    ldr     r2, [r4, #BDESC_HW_CAPS]
+    ubfx    r2, r2, #11, #1         /* bit 11 = HW_CAP_LED_ACT_LOW */
     eor     r1, r0, r2
     ands    r1, r1, #1
-    ldrb    r0, [r4, #BCFG_LED_PIN]
+    ldrb    r0, [r4, #BDESC_LED_PIN]
     bl      hal_gpio_write
     pop     {r4, pc}
+
+/* u32 hal_btn_read(void) -> 1 if active-LOW button pressed, 0 otherwise */
+    .section .text.hal_btn_read, "ax", %progbits
+    .global hal_btn_read
+    .type hal_btn_read, %function
+    .thumb_func
+hal_btn_read:
+    push    {lr}
+    ldr     r0, =g_board_desc
+    ldrb    r0, [r0, #BDESC_BTN_PIN]
+    cmp     r0, #0xFF
+    beq     1f
+    bl      hal_gpio_read
+    eor     r0, r0, #1
+    ands    r0, r0, #1
+    pop     {pc}
+1:  movs    r0, #0
+    pop     {pc}
+    .size hal_btn_read, . - hal_btn_read
+    .text
 
 
 /* ----------------------------------------------------------------------------
@@ -205,25 +209,25 @@ hal_led_set:
     .thumb_func
 hal_radio_gpio_spi_init:
     push    {r4-r5, lr}
-    ldr     r4, =board_config
+    ldr     r4, =g_board_desc
 
     /* NSS high, RST high, BUSY input nopull, DIO1 input pulldown */
-    ldrb    r0, [r4, #BCFG_RADIO_NSS];  movs r1, #1; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_RADIO_RST];  movs r1, #1; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_RADIO_BUSY]; movs r1, #0; bl hal_gpio_cfg_in
-    ldrb    r0, [r4, #BCFG_RADIO_DIO1]; movs r1, #1; bl hal_gpio_cfg_in
-    ldrb    r0, [r4, #BCFG_RADIO_SCK];  movs r1, #0; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_RADIO_MOSI]; movs r1, #0; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_RADIO_MISO]; movs r1, #0; bl hal_gpio_cfg_in
+    ldrb    r0, [r4, #BDESC_RADIO_NSS];  movs r1, #1; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_RADIO_RST];  movs r1, #1; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_RADIO_BUSY]; movs r1, #0; bl hal_gpio_cfg_in
+    ldrb    r0, [r4, #BDESC_RADIO_DIO_IRQ]; movs r1, #1; bl hal_gpio_cfg_in
+    ldrb    r0, [r4, #BDESC_RADIO_SCK];  movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_RADIO_MOSI]; movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_RADIO_MISO]; movs r1, #0; bl hal_gpio_cfg_in
 
     /* Configure SPIM2 */
     ldr     r5, =NRF_SPIM2_BASE
     movs    r0, #0
     str     r0, [r5, #SPIM_ENABLE]
 
-    ldrb    r0, [r4, #BCFG_RADIO_SCK];  str r0, [r5, #SPIM_PSEL_SCK]
-    ldrb    r0, [r4, #BCFG_RADIO_MOSI]; str r0, [r5, #SPIM_PSEL_MOSI]
-    ldrb    r0, [r4, #BCFG_RADIO_MISO]; str r0, [r5, #SPIM_PSEL_MISO]
+    ldrb    r0, [r4, #BDESC_RADIO_SCK];  str r0, [r5, #SPIM_PSEL_SCK]
+    ldrb    r0, [r4, #BDESC_RADIO_MOSI]; str r0, [r5, #SPIM_PSEL_MOSI]
+    ldrb    r0, [r4, #BDESC_RADIO_MISO]; str r0, [r5, #SPIM_PSEL_MISO]
 
     ldr     r0, =SPIM_FREQ_2M
     str     r0, [r5, #SPIM_FREQUENCY]
@@ -235,7 +239,7 @@ hal_radio_gpio_spi_init:
     str     r0, [r5, #SPIM_ENABLE]
 
     /* Enable zero-power GPIOTE PORT wake on SX1262 DIO1 rising edge (instant WFE wake on RX_DONE) */
-    ldrb    r0, [r4, #BCFG_RADIO_DIO1]
+    ldrb    r0, [r4, #BDESC_RADIO_DIO_IRQ]
     bl      _gpio_resolve
     cmp     r1, #0
     beq     1f
@@ -262,7 +266,7 @@ hal_radio_gpio_spi_init:
 
 /* ----------------------------------------------------------------------------
  * void hal_btn_wake_arm(u32 enable)
- * Arms/disarms GPIOTE PORT SENSE=Low (3 << 16) on board_config[BCFG_BTN_PIN]
+ * Arms/disarms GPIOTE PORT SENSE=Low (3 << 16) on g_board_desc[BDESC_BTN_PIN]
  * ONLY while the button currently reads HIGH (prevents PORT IRQ storm if held).
  * ---------------------------------------------------------------------------- */
     .global hal_btn_wake_arm
@@ -271,8 +275,8 @@ hal_radio_gpio_spi_init:
 hal_btn_wake_arm:
     push    {r4, lr}
     mov     r4, r0                  /* enable */
-    ldr     r0, =board_config
-    ldrb    r0, [r0, #BCFG_BTN_PIN]
+    ldr     r0, =g_board_desc
+    ldrb    r0, [r0, #BDESC_BTN_PIN]
     bl      _gpio_resolve
     cmp     r1, #0
     beq     2f
@@ -299,7 +303,7 @@ hal_btn_wake_arm:
  * Cuts all board peripheral rails, disarms DIO1 SENSE, waits for BTN release,
  * arms BTN SENSE=Low wake, and enters nRF52840 System OFF (~0.5 uA).
  * No-op under QEMU simulation (g_nrf_sim_flash_ptr != 0).
- * Register map: r4=board_config, r5=btn_pin, r6=loop_cnt
+ * Register map: r4=g_board_desc, r5=btn_pin, r6=loop_cnt
  * ---------------------------------------------------------------------------- */
     .section .text.hal_power_off, "ax", %progbits
     .global hal_power_off
@@ -314,13 +318,13 @@ hal_power_off:
     cmp     r0, #0
     bne     .Lpwr_ret
 1:
-    ldr     r4, =board_config
+    ldr     r4, =g_board_desc
 
     /* 1. Disable SPIM2 and clear DIO1 SENSE so radio cannot wake System OFF */
     ldr     r0, =NRF_SPIM2_BASE
     movs    r1, #0
     str     r1, [r0, #SPIM_ENABLE]
-    ldrb    r0, [r4, #BCFG_RADIO_DIO1]
+    ldrb    r0, [r4, #BDESC_RADIO_DIO_IRQ]
     bl      _gpio_resolve
     cmp     r1, #0
     beq     2f
@@ -331,28 +335,23 @@ hal_power_off:
     /* 2. Turn off LEDs and all board peripheral power rails */
     movs    r0, #0
     bl      hal_led_set
-    ldrb    r0, [r4, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_FEM_CSD];    movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_FEM_PWR];    movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_TCXO_PWR];   movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_RADIO_PWR];  movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_VEXT_PIN];   movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_BATT_EN];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_FEM_CSD];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_FEM_PWR];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_TCXO_PWR];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_RADIO_PWR];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_VEXT_PIN];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_BATT_EN_PIN];    movs r1, #0; bl hal_gpio_write
 
-    /* T-Echo extra pins: RGB LEDs P0.13/14/15 off (high), GPS P1.02/05 & BL P1.11 off (low) */
-    ldrb    r0, [r4, #BCFG_BOARD_ID_GP]
-    cmp     r0, #BOARD_TECHO
-    bne     3f
-    movs    r0, #13;        movs r1, #1; bl hal_gpio_write
-    movs    r0, #14;        movs r1, #1; bl hal_gpio_write
-    movs    r0, #15;        movs r1, #1; bl hal_gpio_write
-    movs    r0, #(32 + 2);  movs r1, #0; bl hal_gpio_write
-    movs    r0, #(32 + 5);  movs r1, #0; bl hal_gpio_write
-    movs    r0, #(32 + 11); movs r1, #0; bl hal_gpio_write
+    /* Optional board-specific extra pin quiesce hook (e.g. T-Echo RGB/GPS/frontlight) */
+    ldr     r0, =board_power_quiesce
+    cmp     r0, #0
+    beq     3f
+    blx     r0
 3:
     /* 3. Wait until user releases BTN (HIGH), bounded to 5s, + 80ms debounce */
-    ldrb    r5, [r4, #BCFG_BTN_PIN]
+    ldrb    r5, [r4, #BDESC_BTN_PIN]
     cmp     r5, #0xFF
     beq     5f
     movw    r6, #500
@@ -425,7 +424,7 @@ hal_power_off:
  * in ultra-low-power System ON WFE (~2 uA, RTC1 running + WDT fed every 2s)
  * for up to `secs` seconds. Wakes immediately on BTN press or USB VBUS.
  * Returns: 0 = timer expired, 1 = BTN pressed, 2 = USB VBUS detected (or QEMU).
- * Register map: r4=board_config, r5=btn_pin, r6=start_ms, r7=target_ms
+ * Register map: r4=g_board_desc, r5=btn_pin, r6=start_ms, r7=target_ms
  * ---------------------------------------------------------------------------- */
     .section .text.hal_deep_sleep_sec, "ax", %progbits
     .global hal_deep_sleep_sec
@@ -451,13 +450,13 @@ hal_deep_sleep_sec:
     movw    r1, #1000
     mul     r7, r7, r1              /* target_ms */
 
-    ldr     r4, =board_config
+    ldr     r4, =g_board_desc
 
     /* 1. Disable SPIM2 and clear DIO1 SENSE */
     ldr     r0, =NRF_SPIM2_BASE
     movs    r1, #0
     str     r1, [r0, #SPIM_ENABLE]
-    ldrb    r0, [r4, #BCFG_RADIO_DIO1]
+    ldrb    r0, [r4, #BDESC_RADIO_DIO_IRQ]
     bl      _gpio_resolve
     cmp     r1, #0
     beq     2f
@@ -468,24 +467,19 @@ hal_deep_sleep_sec:
     /* 2. Cut LEDs and all peripheral power rails */
     movs    r0, #0
     bl      hal_led_set
-    ldrb    r0, [r4, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_FEM_CSD];    movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_FEM_PWR];    movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_TCXO_PWR];   movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_RADIO_PWR];  movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_VEXT_PIN];   movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_BATT_EN];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_FEM_CSD];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_FEM_PWR];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_TCXO_PWR];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_RADIO_PWR];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_VEXT_PIN];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_BATT_EN_PIN];    movs r1, #0; bl hal_gpio_write
 
-    ldrb    r0, [r4, #BCFG_BOARD_ID_GP]
-    cmp     r0, #BOARD_TECHO
-    bne     3f
-    movs    r0, #13;        movs r1, #1; bl hal_gpio_write
-    movs    r0, #14;        movs r1, #1; bl hal_gpio_write
-    movs    r0, #15;        movs r1, #1; bl hal_gpio_write
-    movs    r0, #(32 + 2);  movs r1, #0; bl hal_gpio_write
-    movs    r0, #(32 + 5);  movs r1, #0; bl hal_gpio_write
-    movs    r0, #(32 + 11); movs r1, #0; bl hal_gpio_write
+    ldr     r0, =board_power_quiesce
+    cmp     r0, #0
+    beq     3f
+    blx     r0
 3:
     /* 3. Drop USBD pull-up & disable USBD */
     ldr     r0, =NRF_USBD_BASE_GP
@@ -497,7 +491,7 @@ hal_deep_sleep_sec:
     bl      hal_batt_ema_reset
 
     /* 5. Wait for BTN release (bounded 5s + 80ms) and arm SENSE=Low */
-    ldrb    r5, [r4, #BCFG_BTN_PIN]
+    ldrb    r5, [r4, #BDESC_BTN_PIN]
     cmp     r5, #0xFF
     beq     5f
     movw    r8, #500
@@ -636,8 +630,8 @@ hal_spi_xfer:
     ldreq   r5, =spim_rx_dummy
 
     /* Assert NSS low */
-    ldr     r8, =board_config
-    ldrb    r0, [r8, #BCFG_RADIO_NSS]
+    ldr     r8, =g_board_desc
+    ldrb    r0, [r8, #BDESC_RADIO_NSS]
     movs    r1, #0
     bl      hal_gpio_write
 
@@ -679,7 +673,7 @@ hal_spi_xfer:
 3:
     /* Flush bus writes before NSS deassert (#46/#53) */
     dsb
-    ldrb    r0, [r8, #BCFG_RADIO_NSS]
+    ldrb    r0, [r8, #BDESC_RADIO_NSS]
     movs    r1, #1
     bl      hal_gpio_write
 
@@ -697,16 +691,24 @@ hal_spi_xfer:
     .thumb_func
 hal_radio_reset:
     mov     r1, r0
-    ldr     r2, =board_config
-    ldrb    r0, [r2, #BCFG_RADIO_RST]
+    ldr     r2, =g_board_desc
+    ldrb    r0, [r2, #BDESC_RADIO_RST]
     b       hal_gpio_write
 
     .global hal_radio_busy
     .type hal_radio_busy, %function
     .thumb_func
 hal_radio_busy:
-    ldr     r1, =board_config
-    ldrb    r0, [r1, #BCFG_RADIO_BUSY]
+    ldr     r1, =g_board_desc
+    ldrb    r0, [r1, #BDESC_RADIO_BUSY]
+    b       hal_gpio_read
+
+    .global hal_radio_irq
+    .type hal_radio_irq, %function
+    .thumb_func
+hal_radio_irq:
+    ldr     r1, =g_board_desc
+    ldrb    r0, [r1, #BDESC_RADIO_DIO_IRQ]
     b       hal_gpio_read
 
 /* void hal_radio_fem_mode(u32 mode): 0=off, 1=rx, 2=tx */
@@ -716,7 +718,7 @@ hal_radio_busy:
 hal_radio_fem_mode:
     push    {r4-r5, lr}
     mov     r4, r0                  /* mode */
-    ldr     r5, =board_config
+    ldr     r5, =g_board_desc
 
     cmp     r4, #2
     beq     .Lfem_tx
@@ -724,26 +726,26 @@ hal_radio_fem_mode:
     beq     .Lfem_rx
 
     /* Mode 0: off -> rxen=0, fem_csd=0, fem_ctx=0 */
-    ldrb    r0, [r5, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_FEM_CSD];    movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_FEM_CSD];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_FEM_CTX];    movs r1, #0; bl hal_gpio_write
     pop     {r4-r5, pc}
 
 .Lfem_rx:
     /* Mode 1: RX -> rxen=1 (ProMicro), fem_csd=1, fem_ctx=(g_fem_lna_en ? 0 : 1) on KCT8103L */
-    ldrb    r0, [r5, #BCFG_RADIO_RXEN]; movs r1, #1; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_FEM_CSD];    movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_RADIO_RXEN]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_FEM_CSD];    movs r1, #1; bl hal_gpio_write
     ldr     r1, =g_fem_lna_en
     ldr     r1, [r1]
     eor     r1, r1, #1
     ands    r1, r1, #1
-    ldrb    r0, [r5, #BCFG_FEM_CTX];    bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_FEM_CTX];    bl hal_gpio_write
     pop     {r4-r5, pc}
 
 .Lfem_tx:
     /* Mode 2: TX -> rxen=0 (ProMicro), fem_csd=1, fem_ctx=1 (T096 KCT8103L TX PA) */
-    ldrb    r0, [r5, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_FEM_CSD];    movs r1, #1; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_FEM_CTX];    movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_FEM_CSD];    movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_FEM_CTX];    movs r1, #1; bl hal_gpio_write
     pop     {r4-r5, pc}
     .size hal_radio_fem_mode, . - hal_radio_fem_mode

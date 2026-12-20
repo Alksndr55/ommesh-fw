@@ -57,11 +57,31 @@
 .equ GPIO_STATUS1_W1TC_OFF,     0x58
 .equ GPIO_PIN0_OFF_CLK,         0x74
 .equ INTR_CORE0_GPIO_PRO_MAP,   0x600C2040
+.equ INTR_CORE0_UART0_MAP,      0x600C206C  /* source 27 = UART0_INTR */
+.equ INTR_CORE0_USB_DEVICE_MAP, 0x600C2180  /* source 96 = USB_DEVICE_INTR */
+
+.equ UART0_BASE_CLK,            0x60000000
+.equ UART0_INT_ENA_OFF,         0x0C
+.equ UART0_INT_CLR_OFF,         0x10
+.equ UART0_STATUS_OFF,          0x1C
+.equ UART0_CONF1_OFF,           0x20
+
+.equ USB_JTAG_BASE_CLK,         0x60038000
+.equ USB_JTAG_EP1_CONF_CLK,     0x04
+.equ USB_JTAG_INT_ENA_OFF,      0x10
+.equ USB_JTAG_INT_CLR_OFF,      0x14
+
+#include "board_desc_consts.inc"
+#include "s3_irq_consts.inc"
 
     .weak g_esp_sim_flash_ptr
     .weak g_s3_ble_running
     .weak mc_wifi_rt_is_awake
-    .weak g_board_cfg
+    .weak g_board_desc
+
+    .bss
+    .align 4
+g_s3_pre_idle_mhz: .space 4
 
     .text
 
@@ -413,9 +433,9 @@ hal_cpu_power_init:
     /* Drop CPU/APB to 40 MHz XTAL until Wi-Fi activates */
     call8   hal_cpu_set_xtal40
 
-    /* Route GPIO interrupt (source 16) -> PRO CPU level-1 IRQ 14 for waiti wakeup */
+    /* Route GPIO interrupt (source 16) -> PRO CPU level-1 S3_WAKE_CPU_IRQ for waiti wakeup */
     movi    a4, INTR_CORE0_GPIO_PRO_MAP
-    movi    a5, 14
+    movi    a5, S3_WAKE_CPU_IRQ
     s32i    a5, a4, 0
     memw
 .Lcpup_done:
@@ -472,6 +492,9 @@ hal_idle_ms:
     .type hal_cpu_set_xtal10, @function
 hal_cpu_set_xtal10:
     entry   sp, 32
+    movi    a4, g_s3_pre_idle_mhz
+    movi    a5, 0
+    s32i    a5, a4, 0
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, 1f
     l32i    a4, a4, 0
@@ -487,6 +510,20 @@ hal_cpu_set_xtal10:
     callx8  a8
     bnez    a10, .Lxt10_done
 3:
+    /* ESP32-S3 USB-Serial/JTAG requires APB >= 40 MHz when a USB host is connected */
+    movi    a8, hal_usb_host_active
+    beqz    a8, 35f
+    callx8  a8
+    bnez    a10, .Lxt10_done
+35:
+    /* Remember pre-idle CPU MHz (40 or 80) so hal_cpu_restore_clock() restores accurately */
+    movi    a8, ROM_ETS_GET_CPU_FREQ
+    callx8  a8
+    bnez    a10, 4f
+    movi    a10, 40
+4:  movi    a4, g_s3_pre_idle_mhz
+    s32i    a10, a4, 0
+
     /* SOC_CLK_SEL[11:10] = 0 (XTAL), PRE_DIV_CNT[9:0] = 3 -> 40 MHz / 4 = 10 MHz */
     movi    a4, SYSTEM_BASE_CLK
     l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
@@ -505,6 +542,32 @@ hal_cpu_set_xtal10:
     .size hal_cpu_set_xtal10, .-hal_cpu_set_xtal10
 
 /* ----------------------------------------------------------------------------
+ * void hal_cpu_restore_clock(void)
+ *   Restores the ESP32-S3 CPU clock saved by hal_cpu_set_xtal10() (80 MHz PLL
+ *   or 40 MHz XTAL). No-op if hal_cpu_set_xtal10() did not lower the clock.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_cpu_restore_clock, "ax", @progbits
+    .align 4
+    .global hal_cpu_restore_clock
+    .type hal_cpu_restore_clock, @function
+hal_cpu_restore_clock:
+    entry   sp, 32
+    movi    a4, g_s3_pre_idle_mhz
+    l32i    a5, a4, 0
+    beqz    a5, .Lrc_done
+    movi    a6, 0
+    s32i    a6, a4, 0
+    movi    a8, 80
+    beq     a5, a8, .Lrc_pll80
+    call8   hal_cpu_set_xtal40
+    retw.n
+.Lrc_pll80:
+    call8   hal_cpu_set_pll80
+.Lrc_done:
+    retw.n
+    .size hal_cpu_restore_clock, .-hal_cpu_restore_clock
+
+/* ----------------------------------------------------------------------------
  * u32 hal_idle_sleep_ms(u32 ms) -> actual slept ms
  *   a2 = max sleep duration in ms (clamped to 2000 ms).
  *   Arms TIMER0 (IRQ 6) + instant level-triggered GPIO wakeup (IRQ 14) on
@@ -515,6 +578,9 @@ hal_cpu_set_xtal10:
  * ---------------------------------------------------------------------------- */
     .section .text.hal_idle_sleep_ms, "ax", @progbits
     .align 4
+    .global hal_idle_yield_ms
+    .type hal_idle_yield_ms, @function
+hal_idle_yield_ms:
     .global hal_idle_sleep_ms
     .type hal_idle_sleep_ms, @function
 hal_idle_sleep_ms:
@@ -531,19 +597,36 @@ hal_idle_sleep_ms:
 2:
     call8   hal_wdt_feed
 
-    /* Ensure GPIO interrupt source 16 -> PRO CPU level-1 IRQ 14 */
+    /* Ensure GPIO interrupt source 16 -> PRO CPU level-1 S3_WAKE_CPU_IRQ */
     movi    a8, INTR_CORE0_GPIO_PRO_MAP
-    movi    a9, 14
+    movi    a9, S3_WAKE_CPU_IRQ
     s32i    a9, a8, 0
 
-    /* Load board DIO1 (+11) and BTN (+18) pins; 0xFF if unavailable */
+    /* Load board serial_type, radio_dio_irq, and btn_pin from g_board_desc */
+    movi    a3, 0xFF                /* serial_type: 0=USB-JTAG, 1=UART0, 0xFF=none */
     movi    a4, 0xFF                /* dio1_pin */
     movi    a5, 0xFF                /* btn_pin */
-    movi    a8, g_board_cfg
+    movi    a8, g_board_desc
     beqz    a8, .Lism_arm
-    l8ui    a4, a8, 11              /* pin_radio_dio1 */
-    l8ui    a5, a8, 18              /* pin_btn */
+    l8ui    a3, a8, BDESC_SERIAL_TYPE
+    l8ui    a4, a8, BDESC_RADIO_DIO_IRQ
+    l8ui    a5, a8, BDESC_BTN_PIN
 
+    /* If serial RX already has a byte waiting -> return 0 immediately */
+    beqz    a3, .Lism_chk_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_chk_dio
+    movi    a8, UART0_BASE_CLK
+    l32i    a8, a8, UART0_STATUS_OFF
+    extui   a8, a8, 0, 8
+    bnez    a8, .Lism_zero
+    j       .Lism_chk_dio
+.Lism_chk_usb:
+    movi    a8, USB_JTAG_BASE_CLK
+    l32i    a8, a8, USB_JTAG_EP1_CONF_CLK
+    bbsi    a8, 2, .Lism_zero
+
+.Lism_chk_dio:
     movi    a7, GPIO_BASE_CLK
     /* If DIO1 is already HIGH -> return 0 immediately (handle pin >= 32 bank 1!) */
     movi    a9, 49
@@ -612,10 +695,59 @@ hal_idle_sleep_ms:
     s32i    a8, a7, GPIO_STATUS1_W1TC_OFF
     memw
 
+    /* Arm serial RX wakeup (USB-JTAG or UART0) -> PRO CPU level-1 S3_WAKE_CPU_IRQ */
+    movi    a8, 0
+    s32i    a8, sp, 0               /* saved UART0_CONF1 (0 if unused) */
+    beqz    a3, .Lism_arm_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_arm_ser_done
+    movi    a8, INTR_CORE0_UART0_MAP
+    movi    a9, S3_WAKE_CPU_IRQ
+    s32i    a9, a8, 0
+    movi    a8, UART0_BASE_CLK
+    l32i    a9, a8, UART0_CONF1_OFF
+    s32i    a9, sp, 0
+    movi    a10, ~0x3FF
+    and     a9, a9, a10
+    movi    a10, 1                  /* RXFIFO_FULL_THRHD = 1 -> wake on first byte */
+    or      a9, a9, a10
+    s32i    a9, a8, UART0_CONF1_OFF
+    movi    a9, -1
+    s32i    a9, a8, UART0_INT_CLR_OFF
+    movi    a9, ((1 << 0) | (1 << 8)) /* RXFIFO_FULL | RXFIFO_TOUT */
+    s32i    a9, a8, UART0_INT_ENA_OFF
+    memw
+    j       .Lism_arm_ser_done
+.Lism_arm_usb:
+    movi    a8, INTR_CORE0_USB_DEVICE_MAP
+    movi    a9, S3_WAKE_CPU_IRQ
+    s32i    a9, a8, 0
+    movi    a8, USB_JTAG_BASE_CLK
+    movi    a9, (1 << 2)            /* SERIAL_OUT_RECV_PKT_INT */
+    s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+    s32i    a9, a8, USB_JTAG_INT_ENA_OFF
+    memw
+.Lism_arm_ser_done:
+
     /* Record t0 = hal_millis() in a6 */
     call8   hal_millis
     mov     a6, a10
 
+    /* Final race check: bail to cleanup before waiti if serial RX arrived during arm */
+    beqz    a3, .Lism_race_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_do_waiti
+    movi    a8, UART0_BASE_CLK
+    l32i    a8, a8, UART0_STATUS_OFF
+    extui   a8, a8, 0, 8
+    bnez    a8, .Lism_cleanup
+    j       .Lism_do_waiti
+.Lism_race_usb:
+    movi    a8, USB_JTAG_BASE_CLK
+    l32i    a8, a8, USB_JTAG_EP1_CONF_CLK
+    bbsi    a8, 2, .Lism_cleanup
+
+.Lism_do_waiti:
     /* Program CCOMPARE0 for ms at current CPU MHz */
     movi    a8, ROM_ETS_GET_CPU_FREQ
     callx8  a8
@@ -629,23 +761,45 @@ hal_idle_sleep_ms:
     add     a8, a8, a9
     wsr     a8, ccompare0
 
-    /* Enable TIMER0 (bit 6) and GPIO (bit 14), preserving BLE IRQs 12/13! */
+    /* Enable TIMER0 (IRQ 6) and GPIO/Serial (S3_WAKE_CPU_IRQ), preserving BLE IRQs 12/13! */
     rsr     a8, intenable
-    movi    a9, ((1 << 6) | (1 << 14))
+    movi    a9, S3_WAKE_INTENABLE_MASK
     or      a8, a8, a9
     wsr     a8, intenable
     rsync
     waiti   0
 
+.Lism_cleanup:
     /* Cleanup immediately on wake */
     rsr     a8, intenable
-    movi    a9, ~((1 << 6) | (1 << 14))
+    movi    a9, ~S3_WAKE_INTENABLE_MASK
     and     a8, a8, a9
     wsr     a8, intenable
     movi    a8, 0
     wsr     a8, ccompare0
     rsync
 
+    /* Disable serial RX wakeup IRQ and restore UART0_CONF1 */
+    beqz    a3, .Lism_clr_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_clr_gpio
+    movi    a8, UART0_BASE_CLK
+    movi    a9, 0
+    s32i    a9, a8, UART0_INT_ENA_OFF
+    movi    a9, -1
+    s32i    a9, a8, UART0_INT_CLR_OFF
+    l32i    a9, sp, 0
+    beqz    a9, .Lism_clr_gpio
+    s32i    a9, a8, UART0_CONF1_OFF
+    j       .Lism_clr_gpio
+.Lism_clr_usb:
+    movi    a8, USB_JTAG_BASE_CLK
+    movi    a9, 0
+    s32i    a9, a8, USB_JTAG_INT_ENA_OFF
+    movi    a9, (1 << 2)
+    s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+
+.Lism_clr_gpio:
     movi    a7, GPIO_BASE_CLK
     movi    a9, 49
     movi    a12, ~0x0003FF80
@@ -685,7 +839,7 @@ hal_idle_sleep_ms:
  *   waits for PRG/BOOT button release, arms EXT0 wakeup on BTN (GPIO0 LOW),
  *   and enters true ESP32-S3 Deep Sleep (DG_WRAP powered down).
  *   No-op under QEMU simulation (g_esp_sim_flash_ptr != 0).
- *   Register map: a4=g_board_cfg/MMIO, a5=btn_pin, a6=loop_cnt
+ *   Register map: a4=g_board_desc/MMIO, a5=btn_pin, a6=loop_cnt
  * ---------------------------------------------------------------------------- */
     .section .text.hal_power_off, "ax", @progbits
     .align 4
@@ -700,61 +854,60 @@ hal_power_off:
 1:
     call8   hal_wdt_disable
 
-    /* 1. Power off board peripherals via g_board_cfg */
-    movi    a4, g_board_cfg
+    /* 1. Power off board peripherals via g_board_desc */
+    movi    a4, g_board_desc
     movi    a5, 0xFF
     beqz    a4, .Lxpo_sleep
 
-    /* LED (+17) -> 0 */
-    l8ui    a10, a4, 17
-    movi    a8, 0xFF
-    beq     a10, a8, 2f
-    movi    a11, 0
-    call8   hal_gpio_write
-2:
-    /* FEM CSD (+13), CPS (+14), CTX (+15), LDO (+12) -> 0 */
-    l8ui    a10, a4, 13
+    /* LED -> off */
+    movi    a10, 0
+    call8   hal_led_set
+
+    /* FEM CSD, CPS, CTX, PWR -> 0 */
+    l8ui    a10, a4, BDESC_FEM_CSD
     movi    a8, 0xFF
     beq     a10, a8, 3f
     movi    a11, 0
     call8   hal_gpio_write
 3:
-    l8ui    a10, a4, 14
+    l8ui    a10, a4, BDESC_FEM_CPS
     movi    a8, 0xFF
     beq     a10, a8, 4f
     movi    a11, 0
     call8   hal_gpio_write
 4:
-    l8ui    a10, a4, 15
+    l8ui    a10, a4, BDESC_FEM_CTX
     movi    a8, 0xFF
     beq     a10, a8, 5f
     movi    a11, 0
     call8   hal_gpio_write
 5:
-    l8ui    a10, a4, 12
+    l8ui    a10, a4, BDESC_FEM_PWR
     movi    a8, 0xFF
     beq     a10, a8, 6f
     movi    a11, 0
     call8   hal_gpio_write
 6:
-    /* VEXT (+16): Heltec active-LOW -> write 1 to cut rail */
-    l8ui    a10, a4, 16
+    /* VEXT: drive inactive level (HW_CAP_VEXT_ACT_LOW ? 1 : 0) */
+    l8ui    a10, a4, BDESC_VEXT_PIN
     movi    a8, 0xFF
     beq     a10, a8, 7f
-    movi    a11, 1
+    l32i    a11, a4, BDESC_HW_CAPS
+    extui   a11, a11, 10, 1         /* bit 10 = HW_CAP_VEXT_ACT_LOW */
     call8   hal_gpio_write
 7:
-    /* BATT_CTRL (+26): write inactive level (batt_ctrl_pol ^ 1) */
-    l8ui    a10, a4, 26
+    /* BATT_EN: drive inactive level (HW_CAP_BATT_EN_ACT_HIGH ^ 1) */
+    l8ui    a10, a4, BDESC_BATT_EN_PIN
     movi    a8, 0xFF
     beq     a10, a8, 8f
-    l8ui    a11, a4, 27
+    l32i    a11, a4, BDESC_HW_CAPS
+    extui   a11, a11, 12, 1         /* bit 12 = HW_CAP_BATT_EN_ACT_HIGH */
     movi    a8, 1
     xor     a11, a11, a8
     call8   hal_gpio_write
 8:
-    /* 2. Wait until BTN (+18) is released (reads 1), bounded to 5s, + 80ms debounce */
-    l8ui    a5, a4, 18
+    /* 2. Wait until BTN is released (reads 1), bounded to 5s, + 80ms debounce */
+    l8ui    a5, a4, BDESC_BTN_PIN
     movi    a8, 0xFF
     beq     a5, a8, .Lxpo_sleep
     movi    a6, 500
@@ -916,7 +1069,7 @@ hal_woke_from_low_batt:
  *   timer wakeup for `secs` seconds (clamped 1..21600, ZERO muluh/quou/remu!),
  *   marks RTC_CNTL_STORE0="LBAT", and enters true ESP32-S3 Deep Sleep (~10 uA).
  *   No-op (returns 1) under QEMU simulation (g_esp_sim_flash_ptr != 0).
- *   Register map: a4=MMIO/g_board_cfg, a5=btn_pin, a6=wakeup_ena, a7=secs
+ *   Register map: a4=MMIO/g_board_desc, a5=btn_pin, a6=wakeup_ena, a7=secs
  * ---------------------------------------------------------------------------- */
     .section .text.hal_deep_sleep_sec, "ax", @progbits
     .align 4
@@ -938,51 +1091,50 @@ hal_deep_sleep_sec:
 12:
     call8   hal_wdt_disable
 
-    /* 1. Power off board peripherals via g_board_cfg */
-    movi    a4, g_board_cfg
+    /* 1. Power off board peripherals via g_board_desc */
+    movi    a4, g_board_desc
     movi    a5, 0xFF
     beqz    a4, .Lxds_sleep
 
-    l8ui    a10, a4, 17             /* LED -> 0 */
-    movi    a8, 0xFF
-    beq     a10, a8, 2f
-    movi    a11, 0
-    call8   hal_gpio_write
-2:  l8ui    a10, a4, 13             /* FEM CSD -> 0 */
+    movi    a10, 0
+    call8   hal_led_set
+    l8ui    a10, a4, BDESC_FEM_CSD
     movi    a8, 0xFF
     beq     a10, a8, 3f
     movi    a11, 0
     call8   hal_gpio_write
-3:  l8ui    a10, a4, 14             /* FEM CPS -> 0 */
+3:  l8ui    a10, a4, BDESC_FEM_CPS
     movi    a8, 0xFF
     beq     a10, a8, 4f
     movi    a11, 0
     call8   hal_gpio_write
-4:  l8ui    a10, a4, 15             /* FEM CTX -> 0 */
+4:  l8ui    a10, a4, BDESC_FEM_CTX
     movi    a8, 0xFF
     beq     a10, a8, 5f
     movi    a11, 0
     call8   hal_gpio_write
-5:  l8ui    a10, a4, 12             /* FEM LDO -> 0 */
+5:  l8ui    a10, a4, BDESC_FEM_PWR
     movi    a8, 0xFF
     beq     a10, a8, 6f
     movi    a11, 0
     call8   hal_gpio_write
-6:  l8ui    a10, a4, 16             /* VEXT active-LOW -> 1 */
+6:  l8ui    a10, a4, BDESC_VEXT_PIN
     movi    a8, 0xFF
     beq     a10, a8, 7f
-    movi    a11, 1
+    l32i    a11, a4, BDESC_HW_CAPS
+    extui   a11, a11, 10, 1         /* bit 10 = HW_CAP_VEXT_ACT_LOW */
     call8   hal_gpio_write
-7:  l8ui    a10, a4, 26             /* BATT_CTRL -> inactive */
+7:  l8ui    a10, a4, BDESC_BATT_EN_PIN
     movi    a8, 0xFF
     beq     a10, a8, 8f
-    l8ui    a11, a4, 27
+    l32i    a11, a4, BDESC_HW_CAPS
+    extui   a11, a11, 12, 1         /* bit 12 = HW_CAP_BATT_EN_ACT_HIGH */
     movi    a8, 1
     xor     a11, a11, a8
     call8   hal_gpio_write
 8:
     /* 2. Wait for BTN release (+80ms debounce) */
-    l8ui    a5, a4, 18
+    l8ui    a5, a4, BDESC_BTN_PIN
     movi    a8, 0xFF
     beq     a5, a8, .Lxds_sleep
     movi    a6, 500

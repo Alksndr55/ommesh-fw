@@ -126,8 +126,11 @@ def _fixed_str(data: bytes) -> str:
 
 
 def is_meshcore_rs_version(firmware_version: str | None) -> bool:
-    """Exact port of meshcore_protocol::mcrs::is_meshcore_rs_version."""
-    return bool(firmware_version and firmware_version.strip().endswith("-rs"))
+    """Detect ommesh-fw / legacy meshcore-rs firmware version strings."""
+    if not firmware_version:
+        return False
+    s = firmware_version.strip()
+    return s.startswith("ommesh-fw") or s.endswith("-rs")
 
 
 def path_hash_count(raw_path_len: int) -> int:
@@ -221,23 +224,45 @@ class McrsInfo:
     counter: int
     caps: int
     product_version: str
+    features: dict[int, int] | None = None
 
 
 def parse_mcrs_info_body(data: bytes) -> McrsInfo | None:
-    """Exact port of meshcore_protocol::mcrs::read_mcrs_info (NO leading 0x70)."""
-    if len(data) < 13 or data[0] != MCRS_SUB_INFO:
+    """Parse MCEP v4 (versioned feature list) or legacy MCRS v1..v3 SUB_INFO (NO leading 0x70)."""
+    if len(data) < 10 or data[0] != MCRS_SUB_INFO:
         return None
     version, board, role = data[1], data[2], data[3]
+    if version >= 4:
+        counter, vlen = struct.unpack_from("<IB", data, 4)
+        if vlen > 31 or len(data) < 10 + vlen:
+            return None
+        pver = data[9 : 9 + vlen].decode("utf-8", errors="replace")
+        fcnt = data[9 + vlen]
+        if len(data) < 10 + vlen + fcnt * 2:
+            return None
+        feats: dict[int, int] = {}
+        caps = 0
+        for i in range(fcnt):
+            fid = data[10 + vlen + i * 2]
+            fver = data[11 + vlen + i * 2]
+            feats[fid] = fver
+            if fid == 0x0E and fver >= 1:
+                caps |= CAP_POWERSAVING
+            elif fid == 0x10 and fver >= 1:
+                caps |= CAP_PEER_DATA
+        return McrsInfo(version=version, board=board, role=role, counter=counter, caps=caps, product_version=pver, features=feats)
+    if len(data) < 13:
+        return None
     counter, caps, vlen = struct.unpack_from("<IIB", data, 4)
     if vlen > 31 or len(data) < 13 + vlen:
         return None
     pver = data[13 : 13 + vlen].decode("utf-8", errors="replace")
-    return McrsInfo(version=version, board=board, role=role, counter=counter, caps=caps, product_version=pver)
+    return McrsInfo(version=version, board=board, role=role, counter=counter, caps=caps, product_version=pver, features={})
 
 
 def parse_mcrs_info(body: bytes) -> McrsInfo | None:
-    """Parse Companion USB/BLE RESP_MCRS frame ([0x70, 0x00, ...])."""
-    if len(body) < 14 or body[0] != RESP_MCRS:
+    """Parse Companion USB/BLE RESP_MCEP frame ([0x70, 0x00, ...])."""
+    if len(body) < 11 or body[0] != RESP_MCRS:
         return None
     return parse_mcrs_info_body(body[1:])
 

@@ -31,7 +31,7 @@ def run_board(arch: str, board: str) -> None:
     elf = root / "build" / "comp-alerts" / board / "suite.elf"
     toolchain.build_qemu_elf(
         arch, src, elf,
-        defines=["ROLE_COMPANION=1", macro, "MC_ALERT_TEST_REGS=1"],
+        defines=["ROLE_COMPANION=1", macro, *toolchain.board_cap_defines(board), "MC_ALERT_TEST_REGS=1"],
     )
     result = toolchain.run_qemu_capture(arch, elf)
     print(f"{board} ({arch}):\n{result.stdout}{result.stderr}", end="", flush=True)

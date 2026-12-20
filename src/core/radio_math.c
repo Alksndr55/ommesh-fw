@@ -3,6 +3,7 @@
  * Matches meshcore::radio::RadioParams::{est_airtime_ms, dynamic_cr}.
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_radio.h"
 
 static inline u32 clamp_u32(u32 v, u32 lo, u32 hi) {
     if (v < lo) return lo;
@@ -67,7 +68,7 @@ u8 mc_radio_dynamic_cr(const RadioParams *cfg, i8 snr_x4) {
 }
 
 /* Supported LoRa bandwidth table per radio chip (Hz) */
-#if defined(ARCH_RV32)
+#if MC_RADIO_IS_LR2021
 /* LR2021 supported LoRa bandwidths within 7..500 kHz */
 static const u32 k_radio_bws[] = {
     31250u, 41670u, 62500u, 83340u, 101563u,
@@ -98,7 +99,7 @@ u32 mc_radio_match_bw_hz(u32 bw_hz) {
 }
 
 u32 mc_radio_snap_bw_hz(u32 bw_hz) {
-#if defined(ARCH_RV32)
+#if MC_RADIO_IS_LR2021
     u32 best_hz = 62500u;
     u32 best_diff = 0xFFFFFFFFu;
     for (u32 i = 0u; i < RADIO_BW_COUNT; i++) {
@@ -147,20 +148,4 @@ u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt) {
         hops = ((u32)pkt->payload_len - 9u) >> psz;
     }
     return 500u + ((air * 6u + 250u) * (hops + 1u));
-}
-
-/* ----------------------------------------------------------------------------
- * Software LBT hooks. Weak defaults keep QEMU/unit builds linkable; the radio
- * drivers provide strong definitions (SX1262 on ARM/Xtensa, LR2021 on RV32).
- * ------------------------------------------------------------------------- */
-__attribute__((weak)) u32 mc_radio_is_receiving(void) { return 0u; }
-__attribute__((weak)) i32 mc_radio_rssi_inst(void) { return 0; }
-
-u32 mc_radio_lbt_busy(u32 int_thresh) {
-    if (mc_radio_is_receiving() != 0u) return 1u;
-    if (int_thresh == 0u) return 0u;
-    i32 rssi = mc_radio_rssi_inst();
-    if (rssi >= 0) return 0u; /* no RSSI sample; IRQ guard already passed */
-    i32 nf   = (i32)mc_stats_get_noise_floor();
-    return (rssi > nf + (i32)int_thresh) ? 1u : 0u;
 }

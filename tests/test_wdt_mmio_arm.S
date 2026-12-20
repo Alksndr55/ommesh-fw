@@ -5,8 +5,8 @@
 .thumb
 .bss
 .align 2
-.global board_config
-board_config: .space 64  /* unused, referenced by other routines in clock_rtc.S */
+.global g_board_desc
+g_board_desc: .space 80  /* unused, referenced by other routines in clock_rtc.S */
 .section .wdt_mock,"aw",%nobits
 .align 2
 .global mock_wdt

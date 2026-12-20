@@ -85,23 +85,7 @@ static u32 bridge_unwrap_core(SeenTable *seen, const u8 *sec, u32 slen,
     return 1u;
 }
 
-#if defined(ARCH_ARM)
-i32 mc_bridge_wrap(SeenTable *seen, const u8 *sec, u32 slen,
-                   const Packet *pkt, u8 *out250) {
-    return bridge_wrap_core(seen, sec, slen, pkt, out250, BRIDGE_MAX_FRAME);
-}
-u32 mc_bridge_unwrap(SeenTable *seen, const u8 *sec, u32 slen,
-                     const u8 *frame, u32 flen, Packet *out_pkt) {
-    return bridge_unwrap_core(seen, sec, slen, frame, flen, out_pkt);
-}
-#else
-typedef struct {
-    SeenTable seen;
-    u32       sec_len;
-    u8        secret[32];
-} BridgeState;
-
-void mc_bridge_init(BridgeState *b, const u8 *sec, u32 slen) {
+void mc_bridge_init(McBridgeState *b, const u8 *sec, u32 slen) {
     if (!b) return;
     memset(b, 0, sizeof(*b));
     if (!sec) { sec = k_br_def_secret; slen = 9u; }
@@ -110,37 +94,19 @@ void mc_bridge_init(BridgeState *b, const u8 *sec, u32 slen) {
     if (slen > 0u) memcpy(b->secret, sec, slen);
 }
 
-#if defined(ARCH_RV32)
-i32 mc_bridge_wrap(BridgeState *b, const Packet *pkt, u8 *out, u32 cap) {
+i32 mc_bridge_wrap(McBridgeState *b, const Packet *pkt, u8 *out, u32 cap) {
     if (!b) return -1;
     const u8 *sec = b->sec_len ? b->secret : 0;
     return bridge_wrap_core(&b->seen, sec, b->sec_len, pkt, out, cap);
 }
-#else /* ARCH_XTENSA: returns 0 on drop */
-u32 mc_bridge_wrap(BridgeState *b, const Packet *pkt, u8 *out, u32 cap) {
-    if (!b) return 0u;
-    const u8 *sec = b->sec_len ? b->secret : 0;
-    i32 r = bridge_wrap_core(&b->seen, sec, b->sec_len, pkt, out, cap);
-    return (r < 0) ? 0u : (u32)r;
-}
-#endif
 
-u32 mc_bridge_unwrap(BridgeState *b, const u8 *frame, u32 flen, Packet *out_pkt) {
+u32 mc_bridge_unwrap(McBridgeState *b, const u8 *frame, u32 flen, Packet *out_pkt) {
     if (!b) return 0u;
     const u8 *sec = b->sec_len ? b->secret : 0;
     return bridge_unwrap_core(&b->seen, sec, b->sec_len, frame, flen, out_pkt);
 }
-#endif
 
 /* ---- MQTT 3.1.1 ---- */
-#if !defined(ARCH_RV32)
-static u32 c_strlen(const u8 *s) {
-    if (!s) return 0u;
-    u32 n = 0;
-    while (s[n] != 0u) n++;
-    return n;
-}
-#endif
 
 static u32 mqtt_put_remlen(u32 v, u8 *dst) {
     u32 n = 0;
@@ -218,58 +184,20 @@ static u32 mqtt_publish_core(const u8 *topic, u32 tlen,
     return total;
 }
 
-#if defined(ARCH_ARM)
-u32 mc_mqtt_encode_connect(const u8 *cid, const u8 *user, const u8 *pass,
-                           u32 keepalive, u8 *out, u32 cap) {
-    return mqtt_connect_core(cid, c_strlen(cid), user, c_strlen(user),
-                             pass, c_strlen(pass), 0, 0u, 0, 0u, 0u, 0u,
-                             (u16)keepalive, out, cap);
-}
-u32 mc_mqtt_encode_publish(const u8 *topic, const u8 *pay, u32 plen,
-                           u32 flags_id, u8 *out, u32 cap) {
-    return mqtt_publish_core(topic, c_strlen(topic), pay, plen,
-                             (u8)(flags_id & 3u), (u8)((flags_id >> 2) & 1u),
-                             (u16)(flags_id >> 16), out, cap);
-}
-#elif defined(ARCH_RV32)
-u32 mc_mqtt_encode_connect(const u8 *cid, u32 clen, const u8 *user, u32 ulen,
-                           const u8 *pass, u32 plen, u32 keepalive, u8 *out, u32 cap) {
+u32 mc_mqtt_encode_connect(const u8 *cid, u32 clen,
+                           const u8 *user, u32 ulen,
+                           const u8 *pass, u32 plen,
+                           u16 keepalive, u8 *out, u32 cap) {
     return mqtt_connect_core(cid, clen, user, ulen, pass, plen,
-                             0, 0u, 0, 0u, 0u, 0u, (u16)keepalive, out, cap);
+                             0, 0u, 0, 0u, 0u, 0u, keepalive, out, cap);
 }
-u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                           u32 flags_id, u8 *out, u32 cap) {
-    return mqtt_publish_core(topic, tlen, pay, plen,
-                             (u8)((flags_id >> 1) & 3u), (u8)(flags_id & 1u),
-                             (u16)(flags_id >> 16), out, cap);
-}
-#else /* ARCH_XTENSA */
-typedef struct {
-    const u8 *cid;    u32 cid_len;
-    const u8 *user;   u32 user_len;
-    const u8 *pass;   u32 pass_len;
-    const u8 *wtopic; u32 wtopic_len;
-    const u8 *wpay;   u32 wpay_len;
-    u16 keepalive;
-    u8  wqos;
-    u8  wretain;
-} MqttConnectOptsXt;
 
-u32 mc_mqtt_encode_connect(const MqttConnectOptsXt *o, u8 *out, u32 cap) {
-    if (!o) return 0u;
-    return mqtt_connect_core(o->cid, o->cid_len, o->user, o->user_len,
-                             o->pass, o->pass_len, o->wtopic, o->wtopic_len,
-                             o->wpay, o->wpay_len, o->wqos, o->wretain,
-                             o->keepalive, out, cap);
+u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen,
+                           const u8 *pay, u32 plen,
+                           u8 qos, u8 retain, u16 pkt_id,
+                           u8 *out, u32 cap) {
+    return mqtt_publish_core(topic, tlen, pay, plen, qos, retain, pkt_id, out, cap);
 }
-u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                           u32 flags_id, u8 *out) {
-    u8 qos    = (u8)((flags_id >> 16) & 3u);
-    u8 retain = (u8)((flags_id >> 18) & 1u);
-    u16 pid   = (u16)(flags_id & 0xFFFFu);
-    return mqtt_publish_core(topic, tlen, pay, plen, qos, retain, pid, out, 0x7FFFFFFFu);
-}
-#endif
 
 /* ---- WebSocket RFC 6455 ---- */
 u32 mc_ws_frame_encode(u8 opcode, const u8 *pay, u32 plen,
@@ -358,16 +286,8 @@ static u32 jwt_build_core(const u8 *prv64, const u8 *pub32,
     return pos;
 }
 
-#if defined(ARCH_RV32)
 u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
                          const u8 *aud, u32 aud_len, u32 iat_sec,
                          u8 *out, u32 out_cap) {
     return jwt_build_core(prv64, pub32, aud, aud_len, iat_sec, out, out_cap);
 }
-#else
-u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
-                         const u8 *aud, u32 iat_sec,
-                         u8 *out, u32 out_cap) {
-    return jwt_build_core(prv64, pub32, aud, c_strlen(aud), iat_sec, out, out_cap);
-}
-#endif

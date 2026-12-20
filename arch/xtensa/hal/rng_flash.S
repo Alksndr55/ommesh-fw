@@ -13,11 +13,8 @@
  *   esp_rom_spiflash_unlock       = 0x40000A2C (void) -> i32
  * ============================================================================ */
 
-#undef BOARD_HELTEC_V4
-#undef BOARD_HELTEC_V3
-#undef BOARD_HELTEC_PAPER
-#undef BOARD_T3S3
 #include "meshcore_consts.inc"
+#include "board_desc_consts.inc"
 
 .equ WDEV_RND_REG,              0x6003507C
 .equ SENS_SAR_BASE,             0x60008800
@@ -30,12 +27,9 @@
 .equ APB_SARADC_BASE,           0x60040000
 .equ USB_DEVICE_CONF0_RF,       0x60038018
 .equ ROM_I2C_WRITE_MASK,        0x40005D6C
+    .weak g_s3_ble_running
+    .weak hal_ble_poll
 
-.equ BCFG_OFF_BOARD_ID_RF,      0
-.equ BCFG_OFF_SERIAL_TYPE_RF,   1
-.equ BCFG_OFF_BATT_ADC,         25
-.equ BCFG_OFF_BATT_CTRL,        26
-.equ BCFG_OFF_BATT_POL,         27
 .equ BATT_DEADBAND_MV,          25
 
 .equ ROM_SPIFLASH_ERASE_SECTOR, 0x400009FC
@@ -48,32 +42,30 @@
 .equ ROM_CACHE_RESUME_DCACHE,   0x400018C0
 
 .equ DEF_OTADATA_BASE,          0x00E000
-#if defined(TARGET_BOARD_HELTEC_V4)
-.equ DEF_OTA0_BASE,             0x010000
-.equ DEF_OTA0_SIZE,             0x3F0000
-.equ DEF_OTA1_BASE,             0x410000
-.equ DEF_OTA1_SIZE,             0x3F0000
-.equ DEF_MC_BASE,               0x400000
-.equ DEF_COMP_BASE,             0x800000
-.equ DEF_COMP_SIZE,             0x100000
-#elif defined(TARGET_BOARD_T3S3)
-.equ DEF_OTA0_BASE,             0x010000
-.equ DEF_OTA0_SIZE,             0x1C0000
-.equ DEF_OTA1_BASE,             0x1D0000
-.equ DEF_OTA1_SIZE,             0x1C0000
-.equ DEF_MC_BASE,               0x390000
-.equ DEF_COMP_BASE,             0x3A0000
-.equ DEF_COMP_SIZE,             0x060000
-#else
-/* heltec-v3 & heltec-paper (8 MB flash) */
-.equ DEF_OTA0_BASE,             0x010000
-.equ DEF_OTA0_SIZE,             0x370000
-.equ DEF_OTA1_BASE,             0x390000
-.equ DEF_OTA1_SIZE,             0x370000
-.equ DEF_MC_BASE,               0x380000
-.equ DEF_COMP_BASE,             0x700000
-.equ DEF_COMP_SIZE,             0x100000
-#endif
+/* Runtime flash-size fallback layouts selected via g_board_desc[BDESC_FLASH_MB] */
+.equ DEF16_OTA0_BASE,           0x010000
+.equ DEF16_OTA0_SIZE,           0x3F0000
+.equ DEF16_OTA1_BASE,           0x410000
+.equ DEF16_OTA1_SIZE,           0x3F0000
+.equ DEF16_MC_BASE,             0x400000
+.equ DEF16_COMP_BASE,           0x800000
+.equ DEF16_COMP_SIZE,           0x100000
+
+.equ DEF8_OTA0_BASE,            0x010000
+.equ DEF8_OTA0_SIZE,            0x370000
+.equ DEF8_OTA1_BASE,            0x390000
+.equ DEF8_OTA1_SIZE,            0x370000
+.equ DEF8_MC_BASE,              0x380000
+.equ DEF8_COMP_BASE,            0x700000
+.equ DEF8_COMP_SIZE,            0x100000
+
+.equ DEF4_OTA0_BASE,            0x010000
+.equ DEF4_OTA0_SIZE,            0x1C0000
+.equ DEF4_OTA1_BASE,            0x1D0000
+.equ DEF4_OTA1_SIZE,            0x1C0000
+.equ DEF4_MC_BASE,              0x390000
+.equ DEF4_COMP_BASE,            0x3A0000
+.equ DEF4_COMP_SIZE,            0x060000
 
 .equ ESP_OTA_STATE_NEW,         0
 .equ ESP_OTA_STATE_PENDING,     1
@@ -343,8 +335,8 @@ hal_read_batt_mv:
     l32i    a4, a4, 0
     bnez    a4, .Lbatt_nom
 
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_BATT_ADC
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_BATT_AIN
     beqz    a5, .Lbatt_nom
     movi    a8, 20
     bltu    a8, a5, .Lbatt_nom      /* ADC1=GPIO1..10, ADC2=GPIO11..20 */
@@ -363,11 +355,12 @@ hal_read_batt_mv:
     s32i    a6, sp, 20              /* sp+20 = is_adc2 (1) */
 
 .Lbatt_load_ctrl:
-    l8ui    a5, a4, BCFG_OFF_BATT_CTRL
-    l8ui    a6, a4, BCFG_OFF_BATT_POL
-    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
-    movi    a9, BOARD_HELTEC_V3
-    bne     a8, a9, .Lbatt_store_ctrl
+    l8ui    a5, a4, BDESC_BATT_EN_PIN
+    l32i    a6, a4, BDESC_HW_CAPS
+    extui   a6, a6, 12, 1           /* bit 12 = HW_CAP_BATT_EN_ACT_HIGH */
+    l32i    a8, a4, BDESC_HW_CAPS
+    bbci    a8, 13, .Lbatt_store_ctrl   /* bit 13 = HW_CAP_BATT_POL_FLIP */
+.Lbatt_apply_flip:
     movi    a8, g_batt_v3_pol_flip
     l32i    a8, a8, 0
     xor     a6, a6, a8
@@ -375,20 +368,39 @@ hal_read_batt_mv:
     s32i    a5, sp, 12
     s32i    a6, sp, 16
     movi    a8, 0
-    s32i    a8, sp, 24              /* sp+24 = tried_v3_flip (0) */
+    s32i    a8, sp, 24              /* sp+24 = tried_pol_flip (0) */
 
     /* On UART0 boards using GPIO19/20 (Heltec Paper), detach USB_SERIAL_JTAG PHY pads
-     * BEFORE toggling GPIO19 divider switch or sampling GPIO20 ADC2_CH9! */
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE_RF
+     * and override USB D+ pull-up (PAD_PULL_OVERRIDE=1, DP_PULLUP=0) BEFORE toggling
+     * GPIO19 divider switch or sampling GPIO20 ADC2_CH9! */
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     beqz    a8, .Lbatt_en_ctrl
     l32i    a8, sp, 0
     movi    a9, 19
     bltu    a8, a9, .Lbatt_en_ctrl
+    /* Ensure USB_DEVICE APB clock (SYSTEM_PERIP_CLK_EN1 bit 10) is enabled */
+    movi    a8, SYSTEM_BASE_RF
+    l32i    a9, a8, 0x1C
+    movi    a10, (1 << 10)          /* USB_DEVICE_CLK_EN */
+    or      a9, a9, a10
+    s32i    a9, a8, 0x1C
+    memw
+    /* Clear USB_PAD_ENABLE(14) + DM/DP pulls(12:9) AND set PAD_PULL_OVERRIDE(8)
+     * (matches ESP-IDF gpio_ll_pullup_dis / rtcio_ll_pullup_disable for GPIO20 USB_DP) */
     movi    a8, USB_DEVICE_CONF0_RF
     l32i    a9, a8, 0
-    movi    a10, ~0x7E00            /* clear USB_PAD_ENABLE(14) + DP/DM pullup/pulldown(12:9) */
+    movi    a10, ~0x7E00
     and     a9, a9, a10
+    movi    a10, (1 << 8)           /* USB_SERIAL_JTAG_PAD_PULL_OVERRIDE */
+    or      a9, a9, a10
     s32i    a9, a8, 0
+    memw
+    /* Enable RTC_IO clock (IOMUX_CLK_EN bit 31) BEFORE writing RTC_IO_RTC_PAD19_REG */
+    movi    a8, SENS_SAR_BASE
+    l32i    a9, a8, 0x104
+    movi    a10, (1 << 31)          /* SENS_IOMUX_CLK_EN */
+    or      a9, a9, a10
+    s32i    a9, a8, 0x104
     memw
     /* Ensure GPIO19 RTC_PAD19 is digital (MUX_SEL=0, RUE=0, RDE=0) */
     movi    a8, RTC_IO_BASE + 0xD0
@@ -399,7 +411,9 @@ hal_read_batt_mv:
     memw
 
 .Lbatt_en_ctrl:
-    /* Enable battery voltage divider switch + 10ms RC settle (matches meshcore_rust) */
+    /* Enable battery voltage divider switch + 10ms RC settle (matches meshcore_rust).
+     * While BLE is active, pump hal_ble_poll() during the 10ms settle instead of
+     * blind busy-waiting so Heltec V3/V4 never starve BLE/Wi-Fi TDM! */
     movi    a8, 0xFF
     beq     a5, a8, .Lbatt_adc_cfg
     mov     a10, a5
@@ -407,6 +421,24 @@ hal_read_batt_mv:
     call8   hal_gpio_write
     mov     a10, a5
     call8   hal_gpio_set_output
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lbatt_delay_plain
+    l32i    a8, a8, 0
+    beqz    a8, .Lbatt_delay_plain
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lbatt_delay_plain
+    call8   hal_millis
+    mov     a7, a10                 /* a7 = start_ms */
+.Lbatt_settle_lp:
+    call8   hal_millis
+    mov     a6, a10                 /* a6 = now_ms */
+    mov     a10, a6
+    movi    a8, hal_ble_poll
+    callx8  a8
+    sub     a8, a6, a7
+    bltui   a8, 10, .Lbatt_settle_lp
+    j       .Lbatt_adc_cfg
+.Lbatt_delay_plain:
     movi    a10, 10
     call8   hal_delay_ms
 
@@ -448,6 +480,9 @@ hal_read_batt_mv:
     ssl     a5
     sll     a8, a8
     s32i    a8, a4, 0x28            /* GPIO_ENABLE_W1TC */
+    movi    a4, RTC_IO_BASE
+    slli    a9, a8, 10              /* RTC_GPIO_ENABLE_W1TC[31:10] = 1 << (pin + 10) */
+    s32i    a9, a4, 0x14
     movi    a4, IO_MUX_BASE_RF + 4
     addx4   a4, a5, a4
     movi    a8, 0x00001000          /* MCU_SEL=1, IE=0, WPU=0, WPD=0 */
@@ -457,7 +492,7 @@ hal_read_batt_mv:
     l32i    a8, a4, 0
     movi    a9, (1 << 19)           /* MUX_SEL = 1 (RTC analog) */
     or      a8, a8, a9
-    movi    a9, ~((1 << 13) | (1 << 27) | (1 << 28)) /* FUN_IE=0, RUE=0, RDE=0 */
+    movi    a9, ~((1 << 13) | (3 << 17) | (1 << 27) | (1 << 28)) /* FUN_IE=0, FUN_SEL=0, RUE=0, RDE=0 */
     and     a8, a8, a9
     s32i    a8, a4, 0
     memw
@@ -536,34 +571,54 @@ hal_read_batt_mv:
     movi    a9, 0x80
     or      a8, a8, a9
     s32i    a8, a4, 0
+    /* Enable I2C_SAR_ADC analog bus (matches ESP-IDF regi2c_ctrl_ll_i2c_saradc_enable
+     * and hal_read_temp_dC): ANA_CONFIG_REG[18]=0, ANA_CONFIG2_REG[16]=1 */
+    movi    a4, 0x6000E044
+    l32i    a8, a4, 0
+    movi    a9, ~(1 << 18)
+    and     a8, a8, a9
+    s32i    a8, a4, 0
+    l32i    a8, a4, 4               /* ANA_CONFIG2_REG = 0x6000E048 */
+    movi    a9, (1 << 16)
+    or      a8, a8, a9
+    s32i    a8, a4, 4
     memw
     /* reg_base: 0 for SAR1 (regs 0,1,2), 3 for SAR2 (regs 3,4,5) */
     l32i    a6, sp, 20
     movi    a7, 0
     beqz    a6, 1f
     movi    a7, 3
-1:  movi    a4, ROM_I2C_WRITE_MASK
-    movi    a10, 0x69
+1:  movi    a10, 0x69
     movi    a11, 1
     addi    a12, a7, 2              /* reg 2 (SAR1_DREF) or reg 5 (SAR2_DREF) */
     movi    a13, 6
     movi    a14, 4
     movi    a15, 4
-    callx8  a4
+    call8   _s3_i2c_write_mask_safe
     extui   a15, a5, 8, 4
     movi    a10, 0x69
     movi    a11, 1
     addi    a12, a7, 1              /* reg 1 (SAR1_HIGH) or reg 4 (SAR2_HIGH) */
     movi    a13, 3
     movi    a14, 0
-    callx8  a4
+    call8   _s3_i2c_write_mask_safe
     extui   a15, a5, 0, 8
     movi    a10, 0x69
     movi    a11, 1
     mov     a12, a7                 /* reg 0 (SAR1_LOW) or reg 3 (SAR2_LOW) */
     movi    a13, 7
     movi    a14, 0
-    callx8  a4
+    call8   _s3_i2c_write_mask_safe
+    /* Ensure internal GND calibration switch is off (reg 7, bit 5 for SAR1 / bit 7 for SAR2) */
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 7
+    movi    a13, 5
+    beqz    a6, 2f
+    movi    a13, 7
+2:  mov     a14, a13
+    movi    a15, 0
+    call8   _s3_i2c_write_mask_safe
 
     /* 5. Configure SENS (0x60008800) for RTC SW ADC1/ADC2 oneshot @ 11dB attenuation */
     movi    a4, SENS_SAR_BASE
@@ -625,21 +680,24 @@ hal_read_batt_mv:
 
 .Lbatt_sens_adc2:
     /* ADC2 SENS + APB_SARADC arbiter setup */
-    l32i    a8, a4, 0x24            /* SAR_READER2_CTRL |= SAR2_CLK_GATED(18) */
+    l32i    a8, a4, 0x24            /* SAR_READER2_CTRL: SAR2_CLK_GATED(18)=1, SAR2_DATA_INV(29)=0 */
+    movi    a9, ~(1 << 29)
+    and     a8, a8, a9
     movi    a9, (1 << 18)
     or      a8, a8, a9
     s32i    a8, a4, 0x24
-    l32i    a8, a4, 0x34            /* SAR_MEAS2_MUX |= SAR2_RTC_FORCE(31) */
-    movi    a9, 0x80000000
+    l32i    a8, a4, 0x34            /* SAR_MEAS2_MUX: SAR2_RTC_FORCE(31)=1 | PWDET_CCT(30:28)=4 */
+    movi    a9, 0x0FFFFFFF
+    and     a8, a8, a9
+    movi    a9, 0xC0000000
     or      a8, a8, a9
     s32i    a8, a4, 0x34
     l32i    a8, a4, 0x38            /* SAR_ATTEN2 */
     or      a8, a8, a10
     s32i    a8, a4, 0x38
     movi    a11, APB_SARADC_BASE
-    l32i    a8, a11, 0x38           /* APB_SARADC_ARB_CTRL |= RTC_FORCE(3) */
-    movi    a9, (1 << 3)
-    or      a8, a8, a9
+    /* Shield arbiter to RTC: FIX_PRI(12)|RTC_PRI=2(9:8)|APB_PRI=1(7:6)|GRANT_FORCE(5)|RTC_FORCE(3) */
+    movi    a8, 0x00001268
     s32i    a8, a11, 0x38
 
 .Lbatt_save_cal:
@@ -665,10 +723,15 @@ hal_read_batt_mv:
     addi    a13, a4, 0x0C
     j       .Lbatt_samp_go
 .Lbatt_ptr_adc2:
-    movi    a11, APB_SARADC_BASE
-    l32i    a8, a11, 0x38
-    movi    a9, (1 << 3)
+    /* Re-assert ADC2 RTC mux + shielded arbiter on every read (survives Wi-Fi/BLE init) */
+    l32i    a8, a4, 0x34
+    movi    a9, 0x0FFFFFFF
+    and     a8, a8, a9
+    movi    a9, 0xC0000000
     or      a8, a8, a9
+    s32i    a8, a4, 0x34
+    movi    a11, APB_SARADC_BASE
+    movi    a8, 0x00001268
     s32i    a8, a11, 0x38
     memw
     addi    a13, a4, 0x30
@@ -699,6 +762,11 @@ hal_read_batt_mv:
     bnez    a11, .Lbatt_wait_done
     j       .Lbatt_samp_err
 .Lbatt_got_s:
+    l32i    a9, sp, 20
+    beqz    a9, .Lbatt_acc_s
+    extui   a9, a8, 14, 2           /* ADC2 arbiter flag[15:14]: 0=valid */
+    bnez    a9, .Lbatt_samp_err
+.Lbatt_acc_s:
     extui   a8, a8, 0, 12
     add     a7, a7, a8
     s32i    a5, a13, 0              /* clear START */
@@ -763,21 +831,14 @@ hal_read_batt_mv:
     j       .Lbatt_ema
 
 .Lbatt_def_div:
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
-    movi    a9, BOARD_T3S3
-    beq     a8, a9, .Lbatt_div2
-    movi    a9, BOARD_HELTEC_PAPER
-    beq     a8, a9, .Lbatt_div2
-    movi    a8, 49
-    mull    a10, a10, a8
-    addi    a10, a10, 5
-    movi    a11, 10
+    movi    a4, g_board_desc
+    l16ui   a8, a4, BDESC_BATT_SCALE /* divider * 1000 (4900 on V4/V3, 2000 on T3S3/Paper) */
+    mull    a10, a10, a8            /* <= 3300*4900 = 16.2M, fits u32 */
+    movi    a8, 500
+    add     a10, a10, a8
+    movi    a11, 1000
     call8   xt_udiv32
     mov     a7, a10
-    j       .Lbatt_chk_rng
-.Lbatt_div2:
-    slli    a7, a10, 1
 
 .Lbatt_chk_rng:
     movi    a8, 1500
@@ -820,12 +881,11 @@ hal_read_batt_mv:
     retw.n
 
 .Lbatt_try_flip:
-    /* Heltec V3.1 uses GPIO37 active-LOW (pol=0), V3.2 uses active-HIGH (pol=1).
-     * If reading is out of range on V3, flip polarity once and retry. */
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
-    movi    a9, BOARD_HELTEC_V3
-    bne     a8, a9, .Lbatt_nom
+    /* Allow one-shot divider polarity auto-flip on boards with HW_CAP_BATT_POL_FLIP (V3/Paper). */
+    movi    a4, g_board_desc
+    l32i    a8, a4, BDESC_HW_CAPS
+    bbci    a8, 13, .Lbatt_nom
+.Lbatt_do_flip:
     l32i    a8, sp, 24
     bnez    a8, .Lbatt_nom
     movi    a8, 1
@@ -864,6 +924,100 @@ hal_batt_ema_reset:
     retw.n
     .size hal_batt_ema_reset, .-hal_batt_ema_reset
 
+    .section .text.hal_is_sim, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_is_sim
+    .type hal_is_sim, @function
+hal_is_sim:
+    entry   sp, 16
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    movi    a2, 0
+    beqz    a4, 1f
+    movi    a2, 1
+1:  retw.n
+    .size hal_is_sim, .-hal_is_sim
+
+    .text
+
+/* ----------------------------------------------------------------------------
+ * RF-5: _s3_i2c_write_mask_safe(block, host, reg, msb, lsb, val)
+ *   When BLE HW auto-hop is active (g_s3_ble_running != 0), masks Level-1 BLE
+ *   IRQs and pauses HW auto-hop (0x6000E0C4 bit 25) around I2C host-1 writes.
+ * ---------------------------------------------------------------------------- */
+    .section .text._s3_i2c_write_mask_safe, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_i2c_write_mask_safe, @function
+_s3_i2c_write_mask_safe:
+    entry   sp, 32
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Li2cs_direct
+    l32i    a8, a8, 0
+    beqz    a8, .Li2cs_direct
+
+    rsil    a8, 3                   /* mask Level-1 BLE IRQs 12/13 */
+    s32i    a8, sp, 0
+    movi    a9, 0
+    s32i    a9, sp, 4               /* paused = 0 */
+    movi    a8, 0x6000E0C4
+    l32i    a9, a8, 0
+    bbsi    a9, 25, .Li2cs_call
+    movi    a10, 0x02000000         /* set bit 25 (disable HW auto-hop) */
+    or      a9, a9, a10
+    s32i    a9, a8, 0
+    memw
+    movi    a9, 1
+    s32i    a9, sp, 4               /* paused = 1 */
+    movi    a8, 0x6000E168          /* wait until HW freq-set busy (bit 31) clears */
+    movi    a10, 2000
+1:  memw
+    l32i    a9, a8, 0
+    bgez    a9, .Li2cs_call
+    addi    a10, a10, -1
+    bnez    a10, 1b
+
+.Li2cs_call:
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    mov     a15, a7
+    movi    a8, ROM_I2C_WRITE_MASK
+    callx8  a8
+
+    l32i    a9, sp, 4
+    beqz    a9, 2f
+    movi    a8, 0x6000E0C4
+    l32i    a9, a8, 0
+    movi    a10, 0xFDFFFFFF         /* clear bit 25 (resume HW auto-hop) */
+    and     a9, a9, a10
+    s32i    a9, a8, 0
+    memw
+2:  l32i    a8, sp, 0
+    extui   a8, a8, 0, 4            /* restore ONLY PS.INTLEVEL[3:0] */
+    rsr     a9, ps
+    movi    a10, ~0xF
+    and     a9, a9, a10
+    or      a9, a9, a8
+    wsr     a9, ps
+    rsync
+    retw.n
+
+.Li2cs_direct:
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    mov     a15, a7
+    movi    a8, ROM_I2C_WRITE_MASK
+    callx8  a8
+    retw.n
+    .size _s3_i2c_write_mask_safe, .-_s3_i2c_write_mask_safe
+
     .text
 
 /* ----------------------------------------------------------------------------
@@ -883,10 +1037,10 @@ hal_read_temp_dC:
     l32i    a4, a4, 0
     bnez    a4, .Lts_inv
 
-    /* One-time init (before Wi-Fi PHY): set TSENS_DAC=0xF (offset=0) & cache eFuse delta */
+    /* One-time eFuse TEMP_CALIB cache (BLOCK2 word 4: BLK_VERSION_MAJOR[1:0], TEMP_CALIB[12:4]) */
     movi    a4, g_tsens_inited
     l32i    a5, a4, 0
-    bnez    a5, .Lts_measure
+    bnez    a5, .Lts_cfg_i2c
 
     /* Enable APB_SARADC clock (bit 28) & clear reset in SYSTEM_PERIP_CLK_EN0/RST_EN0 */
     movi    a5, SYSTEM_BASE_RF
@@ -900,44 +1054,6 @@ hal_read_temp_dC:
     and     a8, a8, a9
     s32i    a8, a5, 0x20
     memw
-
-    /* Power up analog I2C master (safe even if hal_read_batt_mv was not called first) */
-    movi    a5, 0x60008034          /* RTC_CNTL_ANA_CONF */
-    l32i    a8, a5, 0
-    movi    a9, 0xFFFBFFFF          /* clear I2C_RESET_POR_FORCE_PD(18) */
-    and     a8, a8, a9
-    movi    a9, 0x00480000          /* set I2C_RESET_POR_FORCE_PU(19) | SAR_I2C_PU(22) */
-    or      a8, a8, a9
-    s32i    a8, a5, 0
-    movi    a5, 0x60008000          /* RTC_CNTL_OPTIONS0 |= BB_I2C_FORCE_PU(7) */
-    l32i    a8, a5, 0
-    movi    a9, 0x80
-    or      a8, a8, a9
-    s32i    a8, a5, 0
-    memw
-
-    /* Enable I2C_SAR_ADC analog bus (regi2c_ctrl_ll_i2c_saradc_enable):
-     * ANA_CONFIG_REG (0x6000E044) &= ~BIT(18); ANA_CONFIG2_REG (0x6000E048) |= BIT(16) */
-    movi    a5, 0x6000E044
-    l32i    a8, a5, 0
-    movi    a9, ~(1 << 18)
-    and     a8, a8, a9
-    s32i    a8, a5, 0
-    l32i    a8, a5, 4               /* ANA_CONFIG2_REG = 0x6000E048 */
-    movi    a9, (1 << 16)
-    or      a8, a8, a9
-    s32i    a8, a5, 4
-    memw
-
-    /* Set I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) = 0xF (offset 0, -10..80 C) */
-    movi    a6, ROM_I2C_WRITE_MASK
-    movi    a10, 0x69
-    movi    a11, 1
-    movi    a12, 6
-    movi    a13, 3
-    movi    a14, 0
-    movi    a15, 0xF
-    callx8  a6
 
     /* Read factory eFuse BLOCK2 word 4: BLK_VERSION_MAJOR[1:0], TEMP_CALIB[12:4] */
     movi    a5, EFUSE_BLK2_BASE
@@ -953,6 +1069,41 @@ hal_read_temp_dC:
     s32i    a7, a5, 0
     movi    a8, 1
     s32i    a8, a4, 0               /* g_tsens_inited = 1 */
+
+.Lts_cfg_i2c:
+    /* Always ensure analog I2C master + SARADC bus + TSENS_DAC=0xF (offset=0, -10..80 C)
+     * so Wi-Fi/BLE PHY I2C resets can never shift TSENS range */
+    movi    a5, 0x60008034          /* RTC_CNTL_ANA_CONF */
+    l32i    a8, a5, 0
+    movi    a9, 0xFFFBFFFF          /* clear I2C_RESET_POR_FORCE_PD(18) */
+    and     a8, a8, a9
+    movi    a9, 0x00480000          /* set I2C_RESET_POR_FORCE_PU(19) | SAR_I2C_PU(22) */
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    movi    a5, 0x60008000          /* RTC_CNTL_OPTIONS0 |= BB_I2C_FORCE_PU(7) */
+    l32i    a8, a5, 0
+    movi    a9, 0x80
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    movi    a5, 0x6000E044          /* ANA_CONFIG_REG[18]=0, ANA_CONFIG2_REG[16]=1 */
+    l32i    a8, a5, 0
+    movi    a9, ~(1 << 18)
+    and     a8, a8, a9
+    s32i    a8, a5, 0
+    l32i    a8, a5, 4
+    movi    a9, (1 << 16)
+    or      a8, a8, a9
+    s32i    a8, a5, 4
+    memw
+
+    /* Set I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) = 0xF (offset 0, -10..80 C) */
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 6
+    movi    a13, 3
+    movi    a14, 0
+    movi    a15, 0xF
+    call8   _s3_i2c_write_mask_safe
 
 .Lts_measure:
     movi    a4, SENS_SAR_BASE
@@ -1224,7 +1375,7 @@ hal_flash_erase_sector:
     retw.n
     .size hal_flash_erase_sector, .-hal_flash_erase_sector
 
-/* FlashOps wrappers for Xtensa storage_fs.S (returns 1=ok, 0=err!) */
+/* FlashOps wrappers (ctx=a2 ignored; canonical 0=ok, non-zero=err) */
     .align 4
     .type esp_fops_read, @function
 esp_fops_read:
@@ -1233,10 +1384,8 @@ esp_fops_read:
     mov     a11, a4
     mov     a12, a5
     call8   hal_flash_read
-    movi    a2, 0
-    bnez    a10, 1f
-    movi    a2, 1
-1:  retw.n
+    mov     a2, a10
+    retw.n
     .size esp_fops_read, .-esp_fops_read
 
     .align 4
@@ -1247,16 +1396,14 @@ esp_fops_write:
     mov     a11, a4
     mov     a12, a5
     call8   hal_flash_write
-    movi    a2, 0
-    bnez    a10, 1f
-    movi    a2, 1
-1:  retw.n
+    mov     a2, a10
+    retw.n
     .size esp_fops_write, .-esp_fops_write
 
     .align 4
     .type esp_fops_erase, @function
 esp_fops_erase:
-    /* a2=ctx, a3=addr, a4=len -> 1=ok, 0=err */
+    /* a2=ctx, a3=addr, a4=len -> 0=ok, non-zero=err */
     entry   sp, 32
     beqz    a4, .Lxfoe_ok
     add     a5, a3, a4              /* end */
@@ -1269,10 +1416,10 @@ esp_fops_erase:
     add     a3, a3, a8
     j       .Lxfoe_loop
 .Lxfoe_ok:
-    movi    a2, 1
+    movi    a2, 0
     retw.n
 .Lxfoe_err:
-    movi    a2, 0
+    mov     a2, a10
     retw.n
     .size esp_fops_erase, .-esp_fops_erase
 
@@ -1344,19 +1491,48 @@ hal_esp_ota_init:
     movi    a8, DEF_OTADATA_BASE
     movi    a9, g_esp_otadata_base
     s32i    a8, a9, 0
-    movi    a2, DEF_OTA0_BASE       /* a2 = ota0_base */
-    movi    a3, DEF_OTA0_SIZE       /* a3 = ota0_size */
-    movi    a4, DEF_OTA1_BASE       /* a4 = ota1_base */
-    movi    a5, DEF_OTA1_SIZE       /* a5 = ota1_size */
-    movi    a8, DEF_MC_BASE
-    movi    a9, g_esp_mc_base
-    s32i    a8, a9, 0
-    movi    a8, DEF_COMP_BASE
-    movi    a9, g_esp_comp_base
-    s32i    a8, a9, 0
-    movi    a8, DEF_COMP_SIZE
-    movi    a9, g_esp_comp_size
-    s32i    a8, a9, 0
+
+    /* Select default fallback partition map from g_board_desc[BDESC_FLASH_MB] (4/8/16 MB) */
+    movi    a8, g_board_desc
+    l8ui    a8, a8, BDESC_FLASH_MB
+    beqi    a8, 16, .Lxeoi_def16
+    beqi    a8, 4, .Lxeoi_def4
+    /* Default: 8 MB (Heltec V3 / Paper) */
+    movi    a2, DEF8_OTA0_BASE
+    movi    a3, DEF8_OTA0_SIZE
+    movi    a4, DEF8_OTA1_BASE
+    movi    a5, DEF8_OTA1_SIZE
+    movi    a8, DEF8_MC_BASE
+    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF8_COMP_BASE
+    movi    a9, g_esp_comp_base; s32i a8, a9, 0
+    movi    a8, DEF8_COMP_SIZE
+    movi    a9, g_esp_comp_size; s32i a8, a9, 0
+    j       .Lxeoi_scan_pt
+.Lxeoi_def16:
+    movi    a2, DEF16_OTA0_BASE
+    movi    a3, DEF16_OTA0_SIZE
+    movi    a4, DEF16_OTA1_BASE
+    movi    a5, DEF16_OTA1_SIZE
+    movi    a8, DEF16_MC_BASE
+    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF16_COMP_BASE
+    movi    a9, g_esp_comp_base; s32i a8, a9, 0
+    movi    a8, DEF16_COMP_SIZE
+    movi    a9, g_esp_comp_size; s32i a8, a9, 0
+    j       .Lxeoi_scan_pt
+.Lxeoi_def4:
+    movi    a2, DEF4_OTA0_BASE
+    movi    a3, DEF4_OTA0_SIZE
+    movi    a4, DEF4_OTA1_BASE
+    movi    a5, DEF4_OTA1_SIZE
+    movi    a8, DEF4_MC_BASE
+    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF4_COMP_BASE
+    movi    a9, g_esp_comp_base; s32i a8, a9, 0
+    movi    a8, DEF4_COMP_SIZE
+    movi    a9, g_esp_comp_size; s32i a8, a9, 0
+.Lxeoi_scan_pt:
 
     movi    a6, 0x8000              /* pt_addr */
     movi    a7, 16                  /* max entries */
@@ -1760,6 +1936,7 @@ hal_esp_ota_confirm:
     mov     a13, sp
     mov     a14, a4
     call8   mc_storage_save_pair_safe
+    beqz    a10, .Lxec_fail
 
 .Lxec_ota:
     movi    a8, g_esp_active_dslot

@@ -30,40 +30,27 @@ extern u32  mc_timeserve_poll(void *node, void *out_pkt);
 extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
 extern u8   mc_radio_dynamic_cr(const void *rcfg, i8 snr_x4);
 
-/* ---------- mcrs_ext prototypes ---------- */
-extern u32  mc_mcrs_handle_cmd(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
+/* ---------- mcep_ext prototypes ---------- */
+extern u32  mc_mcep_handle_cmd(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
 extern u32  mc_pass_throttle_check(void *node, u32 now_ms, u32 failed);
 extern u32  mc_dutycycle_allow(void *duty, u32 now_ms, u32 airtime_ms, u32 factor);
-extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
-#if defined(ARCH_ARM)
 extern void mc_ack_table_init(void *tbl);
-extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms);
-extern u32  mc_mcrs_push_peer_data(const u8 *frame, u32 len);
-extern void mc_mcrs_queue_reset(void);
+extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
+extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pfx6);
+extern u32  mc_mcep_queue_peer_data(const u8 *frame, u32 len);
+extern void mc_mcep_queue_reset(void);
 extern void mc_acl_clear(void);
 extern u32  mc_acl_add(const u8 *pub6, u8 perm);
-extern u32  mc_flood_guard_check(void *fg, u32 mode, u32 now_ms, const u8 *arg1, u32 arg2);
-#elif defined(ARCH_RV32)
-extern void mc_ack_table_init(void *tbl);
-extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pub32);
-extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len);
-extern void mc_mcrs_queue_reset(void);
 extern void mc_flood_guard_init(void *fg);
-extern u32  mc_flood_guard_peer_dup(void *fg, const u8 *sender6, u32 ts, u16 app_id, const u8 *hash8);
-extern u32  mc_flood_guard_path_allow(void *fg, const u8 *peer6, u32 now_ms);
-extern void mc_flood_guard_note_confirmed(void *fg, const u8 *peer6, u32 now_ms);
-extern u32  mc_flood_guard_keep_short(void *fg, const u8 *peer6, u32 old_hops, u32 now_ms);
-#else /* ARCH_XTENSA */
-extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pfx6);
-extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len);
-extern void mc_mcrs_acl_clear(void);
-extern u32  mc_mcrs_acl_add(const u8 *pub6, u8 perm);
-extern u32  mc_flood_guard_check(void *fg, u32 op, const u8 *peer6, u32 now_ms, u32 arg1, u32 arg2);
-#endif
+extern u32  mc_flood_guard_check(void *fg, u32 mode, u32 now_ms, const u8 *arg1, u32 arg2);
 
-/* ---------- region_room prototypes ---------- */
+/* ---------- region_room & bridge_net prototypes ---------- */
 extern u16  mc_region_transport_code(const u8 *name, u32 len);
+extern u32  mc_region_table_add(void *tbl, const u8 *name, u32 len, u8 flags);
+extern u32  mc_region_filter_check(const void *tbl, const void *pkt);
+extern void mc_room_init(void *room, const u8 *seed32);
 extern u32  mc_room_handle_post(void *room, const u8 *author32, u32 ts, const u8 *text, u32 text_len);
+extern u32  mc_room_cli(void *room, u32 now_sec, const u8 *cmd, u32 len, u8 *resp, u32 cap);
 extern u32  mc_timesync_verify_token(const u8 *tok85, const u8 *pub32, const u8 *nonce8, u64 *out_ms);
 extern void mc_timesync_set_key(const u8 *pub32);
 extern void mc_timesync_set_mode(u32 mode);
@@ -72,22 +59,6 @@ extern void mc_timesync_note_set(void *node, u32 clock_state);
 extern u32  mc_timesync_rx_packet(void *node, const void *pkt);
 extern u32  mc_timesync_poll(void *node, void *out_pkt);
 extern u32  mc_ws_frame_encode(u8 opcode, const u8 *pay, u32 pay_len, const u8 *mask4, u8 *out, u32 cap);
-#if defined(ARCH_ARM)
-extern u32  mc_region_filter_check(const void *tbl, const void *pkt);
-extern u32  mc_room_cli(void *room, u32 now_sec, const u8 *cmd, u32 len, u8 *resp, u32 cap);
-extern u32  mc_timesync_apply(u64 *cur_ms, const u8 *tok85, const u8 *pub32, const u8 *nonce8, u32 rtt_ms);
-extern u16  mc_fletcher16(const u8 *data, u32 len);
-extern i32  mc_bridge_wrap(void *seen, const u8 *sec, u32 slen, const void *pkt, u8 *out, u32 cap);
-extern u32  mc_bridge_unwrap(void *seen, const u8 *sec, u32 slen, const u8 *frame, u32 flen, void *pkt_out);
-extern u32  mc_mqtt_encode_connect(const u8 *cid, const u8 *user, const u8 *pass, u32 keepalive, u8 *out, u32 cap);
-extern u32  mc_mqtt_encode_publish(const u8 *topic, const u8 *pay, u32 plen, u32 flags_id, u8 *out, u32 cap);
-extern u32  mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32, const u8 *aud, u32 iat, u8 *out, u32 cap);
-#elif defined(ARCH_RV32)
-extern u32  mc_region_table_add(void *tbl, const u8 *name, u32 len, u8 flags);
-extern u32  mc_region_filter_check(const void *tbl, const void *pkt);
-extern void mc_room_init(void *room, const u8 *seed32);
-extern u32  mc_room_cli(void *room, const u8 *cmd, u32 len, u8 *resp, u32 cap);
-extern u32  mc_timesync_apply(void *st, const u8 *tok85, const u8 *pub32, const u8 *nonce8, u32 rtt_ms);
 extern u16  mc_fletcher16(const u8 *data, u32 len);
 extern void mc_bridge_init(void *br, const u8 *sec, u32 slen);
 extern i32  mc_bridge_wrap(void *br, const void *pkt, u8 *out, u32 cap);
@@ -95,50 +66,21 @@ extern u32  mc_bridge_unwrap(void *br, const u8 *frame, u32 flen, void *pkt_out)
 extern u32  mc_mqtt_encode_connect(const u8 *cid, u32 clen, const u8 *user, u32 ulen,
                                    const u8 *pass, u32 plen, u32 keepalive, u8 *out, u32 cap);
 extern u32  mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                                   u32 flags_id, u8 *out, u32 cap);
+                                   u8 qos, u8 retain, u16 pkt_id, u8 *out, u32 cap);
 extern u32  mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32, const u8 *aud, u32 aud_len,
                                  u32 iat, u8 *out, u32 cap);
-#else /* ARCH_XTENSA */
-extern u32  mc_region_filter_check(const void *tbl, u16 transport_code);
-extern u32  mc_room_cli(void *room, u32 now_sec, const u8 *cmd, u32 len, u8 *resp, u32 cap);
-extern u32  mc_timesync_apply(u64 *cur_ms, const u8 *tok85, const u8 *pub32, const u8 *nonce8, u32 rtt_ms);
-extern u16  mc_bridge_fletcher16(const u8 *data, u32 len);
-extern u32  mc_bridge_wrap(void *br, const void *pkt, u8 *out, u32 cap);
-extern u32  mc_bridge_unwrap(void *br, const u8 *frame, u32 flen, void *pkt_out);
-extern u32  mc_mqtt_encode_connect(const void *opts, u8 *out, u32 cap);
-extern u32  mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                                   u32 flags_id, u8 *out);
-extern u32  mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32, const u8 *aud, u32 iat, u8 *out, u32 cap);
-#endif
 
 /* ---------- storage_fs prototypes ---------- */
 extern u32  mc_storage_save_pair_safe(const void *ops, u32 addr0, u32 addr1, const u8 *data, u32 len);
 extern i32  mc_storage_load_pair_safe(const void *ops, u32 addr0, u32 addr1, u8 *out, u32 cap);
 extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
-extern u32  mc_crash_format(const void *rec, u8 *out, u32 cap);
-#if defined(ARCH_ARM)
-extern u32  mc_log_append_safe(const void *ops, void *st, const u8 *data, u32 len);
-extern i32  mc_log_read_latest(const void *ops, u8 *out, u32 cap);
-extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 cfsr, u32 extra, u32 rel);
-extern u32  mc_noise_floor_update(void *nf, i16 rssi_dbm);
-#elif defined(ARCH_RV32)
-extern u32  mc_log_append_safe(void *st, const void *ops, const u8 *data, u32 len);
-extern i32  mc_log_read_latest(void *st, const void *ops, u8 *out, u32 cap);
-extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 extra);
-extern i32  mc_noise_floor_update(void *nf, i32 rssi_dbm);
-#else /* ARCH_XTENSA */
 extern u32  mc_log_append_safe(const void *ops, void *st, const u8 *data, u32 len);
 extern i32  mc_log_read_latest(const void *ops, u32 start_addr, u32 end_addr, u8 *out, u32 cap);
-extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 extra, u32 rel);
-extern u32  mc_noise_floor_update(void *nf, i32 rssi_dbm);
-#endif
+extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 cfsr, u32 extra, u32 rel);
+extern u32  mc_crash_format(const void *rec, u8 *out, u32 cap);
+extern u32  mc_noise_floor_update(void *nf, i16 rssi_dbm);
 
 /* ---------- sensors_gps_ui prototypes ---------- */
-extern u32  mc_sensor_decode_sht3x_4x(const u8 *raw6, u32 is_sht4x, void *out);
-extern u32  mc_sensor_decode_ds3231(const u8 *cal7, u8 ctrl, u8 status, u32 *out_epoch);
-extern u32  mc_gps_parse_nmea(void *gps, const u8 *line, u32 len, u32 now_ms);
-extern u32  mc_ui_btn_event(void *btn, u32 down, u32 now_ms);
-#if defined(ARCH_ARM)
 extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
 extern u32  mc_lpp_add_hum(u8 *b, u32 cap, u32 pos, u8 ch, u32 h2);
 extern u32  mc_lpp_add_baro(u8 *b, u32 cap, u32 pos, u8 ch, u32 p10);
@@ -149,39 +91,12 @@ extern u32  mc_lpp_add_gps(u8 *b, u32 cap, u32 pos, u8 ch, i32 lat, i32 lon, i32
 extern u32  mc_sensor_decode_ina219(const u8 *regs6, u16 cfg, void *out);
 extern u32  mc_sensor_decode_ina226(const u8 *regs6, u16 die_id, u16 cfg, void *out);
 extern u32  mc_sensor_decode_bme280(const u8 *cal33, const u8 *d8, void *out);
+extern u32  mc_sensor_decode_sht3x_4x(const u8 *raw6, u32 is_sht4x, void *out);
+extern u32  mc_sensor_decode_ds3231(const u8 *cal7, u8 ctrl, u8 status, u32 *out_epoch);
 extern u32  mc_sensor_eval_descriptor(const void *desc, const u8 *raw, u32 rlen, i32 *out);
+extern u32  mc_gps_parse_nmea(void *gps, const u8 *line, u32 len, u32 now_ms);
+extern u32  mc_ui_btn_event(void *btn, u32 down, u32 now_ms);
 extern u32  mc_ui_render(void *ui, const void *node, u32 now_ms, u8 *fb);
-#elif defined(ARCH_RV32)
-extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u8 ch, i32 t10);
-extern u32  mc_lpp_add_hum(u8 *b, u32 cap, u8 ch, u32 h2);
-extern u32  mc_lpp_add_baro(u8 *b, u32 cap, u8 ch, u32 p10);
-extern u32  mc_lpp_add_volt(u8 *b, u32 cap, u8 ch, i32 cv);
-extern u32  mc_lpp_add_curr(u8 *b, u32 cap, u8 ch, i32 ma);
-extern u32  mc_lpp_add_power(u8 *b, u32 cap, u8 ch, u32 w);
-extern u32  mc_lpp_add_gps(u8 *b, u32 cap, u8 ch, i32 lat, i32 lon, i32 alt);
-extern u16  mc_sensor_ina219_config(void);
-extern u32  mc_sensor_decode_ina219(u16 bus, i16 cur, u16 pwr, void *out);
-extern u16  mc_sensor_ina226_config(void);
-extern u32  mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, void *out);
-extern u32  mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, void *out);
-extern u32  mc_sensor_eval_descriptor(const void *desc, const u8 *raw, u32 rlen, i32 *out);
-extern u32  mc_ui_render(void *ui, const void *node, u8 *fb);
-#else /* ARCH_XTENSA */
-extern u32  mc_lpp_add_temp(u8 *b, u32 pos, u32 cap, u8 ch, i32 t10);
-extern u32  mc_lpp_add_hum(u8 *b, u32 pos, u32 cap, u8 ch, u32 h2);
-extern u32  mc_lpp_add_baro(u8 *b, u32 pos, u32 cap, u8 ch, u32 p10);
-extern u32  mc_lpp_add_volt(u8 *b, u32 pos, u32 cap, u8 ch, i32 mv);
-extern u32  mc_lpp_add_curr(u8 *b, u32 pos, u32 cap, u8 ch, i32 ma);
-extern u32  mc_lpp_add_power(u8 *b, u32 pos, u32 cap, u8 ch, u32 w);
-extern u32  mc_lpp_add_gps(u8 *b, u32 pos, u32 cap, u8 ch, i32 lat, i32 lon, i32 alt);
-extern u16  mc_sensor_ina219_config(u32 mode);
-extern void mc_sensor_decode_ina219(u16 bus, i16 cur, i16 pwr, i32 *out3);
-extern u16  mc_sensor_ina226_config(u32 trig);
-extern u32  mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3);
-extern u32  mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, i32 *out3);
-extern i32  mc_sensor_eval_descriptor(const u8 *raw, u32 len_flags, i32 snum, i32 sden, i32 off);
-extern u32  mc_ui_render(void *ui, const void *node, u32 now_ms, u8 *fb);
-#endif
 
 /* ---------- Shared aligned buffers ---------- */
 static ALIGN4 u8 g_nodeA[NODE_STRUCT_SIZE];
@@ -269,13 +184,8 @@ static void sim_fl_reset(void) {
     g_fl_viol = 0; g_fl_rerr_lo = 0; g_fl_rerr_hi = 0;
 }
 
-#if defined(ARCH_XTENSA)
-#define FL_OK  1u
-#define FL_ERR 0u
-#else
 #define FL_OK  0u
 #define FL_ERR 1u
-#endif
 
 static u32 sim_fl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     (void)ctx;
@@ -298,40 +208,6 @@ static u32 sim_fl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     }
     return FL_OK;
 }
-#if defined(ARCH_RV32)
-static u32 sim_fl_erase(void *ctx, u32 addr) {
-    (void)ctx;
-    if ((addr & 4095u) || addr + 4096u > SIM_FLASH_SZ) { g_fl_viol++; return FL_ERR; }
-    memset(g_flash + addr, 0xFF, 4096u);
-    memset(g_nwrite + (addr >> 2), 0, 1024u);
-    return FL_OK;
-}
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32);
-    void *ctx;
-} SimFlashOps;
-static const SimFlashOps g_flops = { sim_fl_read, sim_fl_write, sim_fl_erase, 0 };
-#elif defined(ARCH_ARM)
-static u32 sim_fl_erase(void *ctx, u32 addr, u32 len) {
-    (void)ctx;
-    if ((addr & 4095u) || addr + len > SIM_FLASH_SZ) { g_fl_viol++; return FL_ERR; }
-    memset(g_flash + addr, 0xFF, len);
-    memset(g_nwrite + (addr >> 2), 0, len >> 2);
-    return FL_OK;
-}
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32, u32);
-    void *ctx;
-    u32 base;
-    u32 size;
-} SimFlashOps;
-static const SimFlashOps g_flops_log = { sim_fl_read, sim_fl_write, sim_fl_erase, 0, 0, 8192u };
-static const SimFlashOps g_flops_all = { sim_fl_read, sim_fl_write, sim_fl_erase, 0, 0, SIM_FLASH_SZ };
-#else /* ARCH_XTENSA */
 static u32 sim_fl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
     if ((addr & 4095u) || addr + len > SIM_FLASH_SZ) { g_fl_viol++; return FL_ERR; }
@@ -346,7 +222,6 @@ typedef struct {
     void *ctx;
 } SimFlashOps;
 static const SimFlashOps g_flops = { sim_fl_read, sim_fl_write, sim_fl_erase, 0 };
-#endif
 
 static const u8 SEED_A[32] = {
     0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x01,
@@ -414,7 +289,7 @@ int test_main(void) {
 
     /* 3. #22/#23/#28 Repeater CLI & Dynamic CR */
     u32 n = run_cli("mcrs");
-    CHECK(n >= 9 && memcmp(g_out, "> MCRS v3", 9) == 0, "cli_mcrs");
+    CHECK(n >= 9 && memcmp(g_out, "> MCEP v4", 9) == 0, "cli_mcep");
     n = run_cli("fw");
     CHECK(n >= 10 && t_memfind(g_out, n, "ommesh-fw 1", 11) >= 0, "cli_fw");
     n = run_cli("set seen.size 100");
@@ -434,69 +309,41 @@ int test_main(void) {
     CHECK_EQ(mc_radio_dynamic_cr(g_nodeA + NODE_OFF_RADIO, -20), 8u, "dyncr_poor_snr");  /* margin=20<28 -> CR8 */
     t_pass("repeater_cli_22_23_28_and_dyncr");
 
-    /* 4. MCRS v3 SUB_INFO + Peer Data queue + 32-slot ACK table */
-    const u8 mcrs_info[] = { MCRS_OPCODE, MCRS_SUB_INFO };
-    n = mc_mcrs_handle_cmd(g_nodeA, mcrs_info, sizeof(mcrs_info), g_out, sizeof(g_out));
-    CHECK(n >= 16 && g_out[0] == MCRS_OPCODE && g_out[1] == MCRS_SUB_INFO && g_out[2] == MCRS_VERSION, "mcrs_info");
+    /* 4. MCEP v4 SUB_INFO + Peer Data queue + 32-slot ACK table */
+    const u8 mcep_info[] = { MCEP_OPCODE, MCEP_SUB_INFO };
+    n = mc_mcep_handle_cmd(g_nodeA, mcep_info, sizeof(mcep_info), g_out, sizeof(g_out));
+    CHECK(n >= 16 && g_out[0] == MCEP_OPCODE && g_out[1] == MCEP_SUB_INFO && g_out[2] == MCEP_VERSION, "mcep_info");
 
-    const u8 pd_frame[16] = { MCRS_OPCODE, MCRS_SUB_SYNC_PEER_DATA, 1,2,3,4,5,6,7,8,9,10,11,12,13,14 };
-#if defined(ARCH_ARM)
-    mc_mcrs_queue_reset();
-    CHECK_EQ(mc_mcrs_push_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcrs_q_push");
-#elif defined(ARCH_RV32)
-    mc_mcrs_queue_reset();
-    CHECK_EQ(mc_mcrs_queue_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcrs_q_push");
-#else
-    CHECK_EQ(mc_mcrs_queue_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcrs_q_push");
-#endif
-    const u8 mcrs_sync[] = { MCRS_OPCODE, MCRS_SUB_SYNC_PEER_DATA };
-    n = mc_mcrs_handle_cmd(g_nodeA, mcrs_sync, sizeof(mcrs_sync), g_out, sizeof(g_out));
+    const u8 pd_frame[16] = { MCEP_OPCODE, MCEP_SUB_SYNC_PEER_DATA, 1,2,3,4,5,6,7,8,9,10,11,12,13,14 };
+    mc_mcep_queue_reset();
+    CHECK_EQ(mc_mcep_queue_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcep_q_push");
+    const u8 mcep_sync[] = { MCEP_OPCODE, MCEP_SUB_SYNC_PEER_DATA };
+    n = mc_mcep_handle_cmd(g_nodeA, mcep_sync, sizeof(mcep_sync), g_out, sizeof(g_out));
     CHECK_EQ(n, sizeof(pd_frame), "mcrs_q_pop_len");
     CHECK_MEM(g_out, pd_frame, sizeof(pd_frame), "mcrs_q_pop_data");
 
     /* 32-slot ACK table (8 primary + 24 overflow) */
     memset(g_ack_tbl, 0, sizeof(g_ack_tbl));
-#if defined(ARCH_ARM) || defined(ARCH_RV32)
     mc_ack_table_init(g_ack_tbl);
-#endif
     u8 p32[32]; memset(p32, 0xC1, 32);
     for (u32 i = 1; i <= 32; i++) {
         mc_ack_table_add(g_ack_tbl, 0x1000u + i, 100u * i, p32);
     }
     u32 out_ms = 0;
-#if defined(ARCH_ARM)
-    CHECK_EQ(mc_ack_table_match(g_ack_tbl, 0x1001u, &out_ms), 1u, "ack32_slot1");
-    CHECK_EQ(out_ms, 100u, "ack32_slot1_ms");
-    CHECK_EQ(mc_ack_table_match(g_ack_tbl, 0x1020u, &out_ms), 1u, "ack32_slot32");
-    CHECK_EQ(out_ms, 3200u, "ack32_slot32_ms");
-    CHECK_EQ(mc_ack_table_match(g_ack_tbl, 0x1001u, &out_ms), 0u, "ack32_consumed");
-#else
-    u8 out_p[32];
+    u8 out_p[6];
     CHECK_EQ(mc_ack_table_match(g_ack_tbl, 0x1001u, &out_ms, out_p), 1u, "ack32_slot1");
     CHECK_EQ(out_ms, 100u, "ack32_slot1_ms");
     CHECK_EQ(mc_ack_table_match(g_ack_tbl, 0x1020u, &out_ms, out_p), 1u, "ack32_slot32");
     CHECK_EQ(out_ms, 3200u, "ack32_slot32_ms");
     CHECK_EQ(mc_ack_table_match(g_ack_tbl, 0x1001u, &out_ms, out_p), 0u, "ack32_consumed");
-#endif
     t_pass("mcrs_v3_queue_and_32slot_ack_table");
 
     /* 5. Flood guard + Password throttle + Shared duty-cycle budget */
-    memset(g_fg, 0, sizeof(g_fg));
+    mc_flood_guard_init(g_fg);
     const u8 peer6[6] = { 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6 };
-#if defined(ARCH_ARM)
     CHECK_EQ(mc_flood_guard_check(g_fg, 1, 1000, peer6, 0), 0u, "fg_path_first");
     CHECK_EQ(mc_flood_guard_check(g_fg, 1, 5000, peer6, 0), 1u, "fg_path_cooldown");
     CHECK_EQ(mc_flood_guard_check(g_fg, 1, 22000, peer6, 0), 0u, "fg_path_after20s");
-#elif defined(ARCH_RV32)
-    mc_flood_guard_init(g_fg);
-    CHECK_EQ(mc_flood_guard_path_allow(g_fg, peer6, 1000), 1u, "fg_path_first");
-    CHECK_EQ(mc_flood_guard_path_allow(g_fg, peer6, 5000), 0u, "fg_path_cooldown");
-    CHECK_EQ(mc_flood_guard_path_allow(g_fg, peer6, 22000), 1u, "fg_path_after20s");
-#else
-    CHECK_EQ(mc_flood_guard_check(g_fg, 1, peer6, 1000, 0, 0), 1u, "fg_path_first");
-    CHECK_EQ(mc_flood_guard_check(g_fg, 1, peer6, 5000, 0, 0), 0u, "fg_path_cooldown");
-    CHECK_EQ(mc_flood_guard_check(g_fg, 1, peer6, 22000, 0, 0), 1u, "fg_path_after20s");
-#endif
 
     mk_node(g_nodeA, SEED_A, MC_ADV_TYPE_REPEATER);
     for (u32 i = 0; i < 9; i++) {
@@ -518,16 +365,10 @@ int test_main(void) {
     CHECK_EQ(mc_region_transport_code((const u8 *)"#Russia", 7), 0x4068u, "reg_russia");
 
     memset(g_room, 0, sizeof(g_room));
-#if defined(ARCH_RV32)
     mc_room_init(g_room, SEED_A);
-#endif
     u32 ack = mc_room_handle_post(g_room, g_nodeB + NODE_OFF_PUB_KEY, 1792670000u, (const u8 *)"hi all", 6);
     CHECK(ack != 0u, "room_post_ack");
-#if defined(ARCH_RV32)
-#define CALL_ROOM_CLI(cmd_s, cmd_l) mc_room_cli(g_room, (const u8 *)(cmd_s), (cmd_l), g_out, sizeof(g_out))
-#else
 #define CALL_ROOM_CLI(cmd_s, cmd_l) mc_room_cli(g_room, 1792670000u, (const u8 *)(cmd_s), (cmd_l), g_out, sizeof(g_out))
-#endif
     n = CALL_ROOM_CLI("room.stats", 10);
     CHECK(t_memfind(g_out, n, "posts=1", 7) >= 0, "room_cli_stats");
     n = CALL_ROOM_CLI("get role", 8);
@@ -721,65 +562,33 @@ int test_main(void) {
     }
 
     /* 8. Bridge (Fletcher-16 + LVSITANOS wrap/unwrap + anti-loop + tamper reject) */
-#if defined(ARCH_XTENSA)
-    CHECK_EQ(mc_bridge_fletcher16((const u8 *)"abcde", 5), 0xC8F0u, "bridge_fletcher16");
-#else
     CHECK_EQ(mc_fletcher16((const u8 *)"abcde", 5), 0xC8F0u, "bridge_fletcher16");
-#endif
     memset(g_pkt, 0, PKT_STRUCT_SIZE);
     g_pkt[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD;
     wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, 5);
     memcpy(g_pkt + PKT_OFF_PAYLOAD, "hello", 5);
     memset(g_br, 0, sizeof(g_br));
     memset(g_pkt2, 0, PKT_STRUCT_SIZE);
-#if defined(ARCH_ARM)
-    i32 flen = mc_bridge_wrap(g_br, (const u8 *)"LVSITANOS", 9, g_pkt, g_out, sizeof(g_out));
-    CHECK(flen > 6, "br_wrap");
-    CHECK_EQ(mc_bridge_unwrap(0, (const u8 *)"LVSITANOS", 9, g_out, (u32)flen, g_pkt2), 1u, "br_unwrap");
-    CHECK_EQ(mc_bridge_unwrap(g_br, (const u8 *)"LVSITANOS", 9, g_out, (u32)flen, g_pkt2), 0u, "br_antiloop");
-    CHECK_EQ(mc_bridge_unwrap(0, (const u8 *)"LVSITANOX", 9, g_out, (u32)flen, g_pkt2), 0u, "br_bad_secret");
-#elif defined(ARCH_RV32)
     mc_bridge_init(g_br, (const u8 *)"LVSITANOS", 9);
     i32 flen = mc_bridge_wrap(g_br, g_pkt, g_out, sizeof(g_out));
     CHECK(flen > 6, "br_wrap");
     CHECK_EQ(mc_bridge_unwrap(g_br, g_out, (u32)flen, g_pkt2), 0u, "br_antiloop");
-    memset(g_br, 0, sizeof(g_br));
+    mc_bridge_init(g_br, (const u8 *)"LVSITANOX", 9);
+    CHECK_EQ(mc_bridge_unwrap(g_br, g_out, (u32)flen, g_pkt2), 0u, "br_bad_secret");
     mc_bridge_init(g_br, (const u8 *)"LVSITANOS", 9);
     CHECK_EQ(mc_bridge_unwrap(g_br, g_out, (u32)flen, g_pkt2), 1u, "br_unwrap");
     g_out[flen - 1] ^= 0xFF;
     CHECK_EQ(mc_bridge_unwrap(g_br, g_out, (u32)flen, g_pkt2), 0u, "br_tamper");
-#else
-    i32 flen = (i32)mc_bridge_wrap(g_br, g_pkt, g_out, sizeof(g_out));
-    CHECK(flen > 6, "br_wrap");
-    CHECK_EQ(mc_bridge_unwrap(g_br, g_out, (u32)flen, g_pkt2), 0u, "br_antiloop");
-    memset(g_br, 0, sizeof(g_br));
-    CHECK_EQ(mc_bridge_unwrap(g_br, g_out, (u32)flen, g_pkt2), 1u, "br_unwrap");
-    g_out[flen - 1] ^= 0xFF;
-    CHECK_EQ(mc_bridge_unwrap(g_br, g_out, (u32)flen, g_pkt2), 0u, "br_tamper");
-#endif
     CHECK_MEM(g_pkt2 + PKT_OFF_PAYLOAD, "hello", 5, "br_payload");
     t_pass("bridge_fletcher16_lvsitanos_antiloop");
 
     /* 9. Uplink: MQTT CONNECT/PUBLISH + WebSocket RFC6455 + Ed25519 JWT */
     const u8 exp_mqtt_pub[] = { 0x33, 9, 0, 3, 'a', '/', 'b', 0, 7, 'h', 'i' };
-#if defined(ARCH_ARM)
-    n = mc_mqtt_encode_connect((const u8 *)"mqtt_x", (const u8 *)"meshcore", (const u8 *)"s3cret", 30, g_out, sizeof(g_out));
+    n = mc_mqtt_encode_connect((const u8 *)"mqtt_x", 6, (const u8 *)"meshcore", 8,
+                               (const u8 *)"s3cret", 6, 30, g_out, sizeof(g_out));
     CHECK(n > 20 && g_out[0] == 0x10 && g_out[4] == 'M', "mqtt_conn");
-    n = mc_mqtt_encode_publish((const u8 *)"a/b", (const u8 *)"hi", 2, (1u) | (1u << 2) | (7u << 16), g_out, sizeof(g_out));
-#elif defined(ARCH_RV32)
-    n = mc_mqtt_encode_connect((const u8 *)"mqtt_x", 6, (const u8 *)"meshcore", 8, (const u8 *)"s3cret", 6, 30, g_out, sizeof(g_out));
-    CHECK(n > 20 && g_out[0] == 0x10 && g_out[4] == 'M', "mqtt_conn");
-    n = mc_mqtt_encode_publish((const u8 *)"a/b", 3, (const u8 *)"hi", 2, (1u) | (1u << 1) | (7u << 16), g_out, sizeof(g_out));
-#else
-    typedef struct {
-        const u8 *cid; u32 clen; const u8 *usr; u32 ulen; const u8 *pwd; u32 plen;
-        const u8 *wt; u32 wtlen; const u8 *wp; u32 wplen; u16 ka; u8 wq; u8 wr;
-    } MqttOpts;
-    MqttOpts mo = { (const u8 *)"mqtt_x", 6, (const u8 *)"meshcore", 8, (const u8 *)"s3cret", 6, 0, 0, 0, 0, 30, 0, 0 };
-    n = mc_mqtt_encode_connect(&mo, g_out, sizeof(g_out));
-    CHECK(n > 20 && g_out[0] == 0x10 && g_out[4] == 'M', "mqtt_conn");
-    n = mc_mqtt_encode_publish((const u8 *)"a/b", 3, (const u8 *)"hi", 2, (1u << 18) | (1u << 16) | 7u, g_out);
-#endif
+    n = mc_mqtt_encode_publish((const u8 *)"a/b", 3, (const u8 *)"hi", 2,
+                               1u, 1u, 7u, g_out, sizeof(g_out));
     CHECK_EQ(n, sizeof(exp_mqtt_pub), "mqtt_pub_len");
     CHECK_MEM(g_out, exp_mqtt_pub, sizeof(exp_mqtt_pub), "mqtt_pub_bytes");
 
@@ -792,11 +601,8 @@ int test_main(void) {
     u8 jwt_seed[32], jwt_prv[64], jwt_pub[32];
     memset(jwt_seed, 9, 32);
     mc_ed25519_from_seed(jwt_seed, jwt_prv, jwt_pub);
-#if defined(ARCH_RV32)
-    n = mc_jwt_build_ed25519(jwt_prv, jwt_pub, (const u8 *)"agent.ommesh.ru", 15, 1792670000u, g_out, sizeof(g_out));
-#else
-    n = mc_jwt_build_ed25519(jwt_prv, jwt_pub, (const u8 *)"agent.ommesh.ru", 1792670000u, g_out, sizeof(g_out));
-#endif
+    n = mc_jwt_build_ed25519(jwt_prv, jwt_pub, (const u8 *)"agent.ommesh.ru", 15,
+                             1792670000u, g_out, sizeof(g_out));
     CHECK(n > 200 && memcmp(g_out, "eyJhbGciOiJFZDI1NTE5IiwidHlwIjoiSldUIn0.", 40) == 0, "jwt_hdr");
     t_pass("uplink_mqtt_ws_and_ed25519_jwt");
 
@@ -804,36 +610,19 @@ int test_main(void) {
     sim_fl_reset();
     ALIGN4 u8 logst[32];
     memset(logst, 0, sizeof(logst));
-#if defined(ARCH_ARM)
-    CHECK_EQ(mc_log_append_safe(&g_flops_log, logst, (const u8 *)"snapA", 5), 1u, "log_app1");
-    CHECK_EQ(mc_log_append_safe(&g_flops_log, logst, (const u8 *)"snapB-longer", 12), 1u, "log_app2");
-    i32 lrd = mc_log_read_latest(&g_flops_log, g_out, sizeof(g_out));
-#elif defined(ARCH_RV32)
-    wr_le32(logst + 0, 0u); wr_le32(logst + 4, 8192u);
-    CHECK_EQ(mc_log_append_safe(logst, &g_flops, (const u8 *)"snapA", 5), 1u, "log_app1");
-    CHECK_EQ(mc_log_append_safe(logst, &g_flops, (const u8 *)"snapB-longer", 12), 1u, "log_app2");
-    i32 lrd = mc_log_read_latest(logst, &g_flops, g_out, sizeof(g_out));
-#else
     wr_le32(logst + 0, 0u); wr_le32(logst + 4, 8192u);
     CHECK_EQ(mc_log_append_safe(&g_flops, logst, (const u8 *)"snapA", 5), 1u, "log_app1");
     CHECK_EQ(mc_log_append_safe(&g_flops, logst, (const u8 *)"snapB-longer", 12), 1u, "log_app2");
     i32 lrd = mc_log_read_latest(&g_flops, 0u, 8192u, g_out, sizeof(g_out));
-#endif
     CHECK_EQ(lrd, 12, "log_read_len");
     CHECK_MEM(g_out, "snapB-longer", 12, "log_read_data");
     CHECK_EQ(g_fl_viol, 0u, "log_nor_rules_ok");
 
     /* Double-sector blob save/load + peer read error never erases live slot (#59) */
     sim_fl_reset();
-#if defined(ARCH_ARM)
-    const void *p_ops = &g_flops_all;
-    CHECK_EQ(mc_storage_save_pair_safe(p_ops, 8192u, 12288u, (const u8 *)"cfg-v1", 6), 1u, "pair_save1");
-    CHECK_EQ(mc_storage_save_pair_safe(p_ops, 8192u, 12288u, (const u8 *)"cfg-v2", 6), 1u, "pair_save2");
-#else
     const void *p_ops = &g_flops;
     CHECK_EQ(mc_storage_save_pair_safe(p_ops, 8192u, 12288u, (const u8 *)"cfg-v1", 6), 1u, "pair_save1");
     CHECK_EQ(mc_storage_save_pair_safe(p_ops, 8192u, 12288u, (const u8 *)"cfg-v2", 6), 1u, "pair_save2");
-#endif
     CHECK_EQ(mc_storage_load_pair_safe(p_ops, 8192u, 12288u, g_out, sizeof(g_out)), 6, "pair_load_len");
     CHECK_MEM(g_out, "cfg-v2", 6, "pair_load_v2");
     CHECK_EQ(g_fl_viol, 0u, "pair_nor_rules_ok");
@@ -842,50 +631,25 @@ int test_main(void) {
     /* 11. Crash log (E01..E08) & Noise floor tracker */
     ALIGN4 u8 crash_rec[32];
     memset(crash_rec, 0, sizeof(crash_rec));
-#if defined(ARCH_ARM)
     mc_crash_record(crash_rec, 3, 0x00012345u, 0x00023456u, 0, 0x20001000u, 7);
-#elif defined(ARCH_RV32)
-    mc_crash_record(crash_rec, 3, 0x00012345u, 0x00023456u, 0x20001000u);
-#else
-    mc_crash_record(crash_rec, 3, 0x00012345u, 0x00023456u, 0x20001000u, 7);
-#endif
     n = mc_crash_format(crash_rec, g_out, sizeof(g_out));
     CHECK(n >= 15 && t_memfind(g_out, n, "E03 ", 4) >= 0 && t_memfind(g_out, n, "pc=00012345", 11) >= 0, "crash_fmt_e03");
 
     ALIGN4 u8 nf[16];
     memset(nf, 0, sizeof(nf));
-    i32 fl_val = 0;
     for (u32 i = 0; i < 64; i++) {
-#if defined(ARCH_RV32)
-        fl_val = mc_noise_floor_update(nf, -108);
-#else
         mc_noise_floor_update(nf, -108);
-#endif
     }
-#if defined(ARCH_ARM)
-    fl_val = (i16)rd_le16(nf);
-#elif defined(ARCH_XTENSA)
-    fl_val = (i32)rd_le32(nf);
-#endif
+    i32 fl_val = (i16)rd_le16(nf);
     CHECK(fl_val >= -112 && fl_val <= -104, "noise_floor_batch64");
     t_pass("crash_log_and_noise_floor_tracker");
 
     /* 12. CayenneLPP exact wire bytes */
     u8 lpp[32];
     u32 pos = 0;
-#if defined(ARCH_ARM)
     pos = mc_lpp_add_volt(lpp, sizeof(lpp), pos, 2, 4130); /* 4.13 V -> 0x019D */
     pos = mc_lpp_add_curr(lpp, sizeof(lpp), pos, 2, -12);  /* -12 mA -> 0xFFF4 */
     pos = mc_lpp_add_temp(lpp, sizeof(lpp), pos, 1, -25);  /* -2.5 C -> 0xFFE7 */
-#elif defined(ARCH_RV32)
-    pos += mc_lpp_add_volt(lpp + pos, sizeof(lpp) - pos, 2, 413);
-    pos += mc_lpp_add_curr(lpp + pos, sizeof(lpp) - pos, 2, -12);
-    pos += mc_lpp_add_temp(lpp + pos, sizeof(lpp) - pos, 1, -25);
-#else
-    pos = mc_lpp_add_volt(lpp, pos, sizeof(lpp), 2, 413);
-    pos = mc_lpp_add_curr(lpp, pos, sizeof(lpp), 2, -12);
-    pos = mc_lpp_add_temp(lpp, pos, sizeof(lpp), 1, -25);
-#endif
     const u8 exp_lpp[] = { 2, 116, 0x01, 0x9D, 2, 117, 0xFF, 0xF4, 1, 103, 0xFF, 0xE7 };
     CHECK_EQ(pos, sizeof(exp_lpp), "lpp_len");
     CHECK_MEM(lpp, exp_lpp, sizeof(exp_lpp), "lpp_wire");
@@ -917,29 +681,15 @@ int test_main(void) {
     };
     const u8 bme_d8[8] = { 0x65, 0x5A, 0xC0, 0x7E, 0xED, 0x00, 0x80, 0x00 };
     ALIGN4 i32 bme_out[4];
-#if defined(ARCH_ARM)
     CHECK_EQ(mc_sensor_decode_bme280(bme_cal, bme_d8, bme_out), 1u, "bme280_ok");
-#else
-    CHECK_EQ(mc_sensor_decode_bme280(bme_cal, bme_cal + 26, bme_d8, bme_out), 1u, "bme280_ok");
-#endif
     CHECK(bme_out[0] >= 2500 && bme_out[0] <= 2520, "bme280_temp");
     CHECK(bme_out[1] >= 100600 && bme_out[1] <= 100700, "bme280_press");
 
     /* INA226 DIE_ID check (#43) */
     ALIGN4 i32 ina_out[4];
-#if defined(ARCH_ARM)
     const u8 ina_regs[6] = { 0x0C, 0x80, 0x10, 0x00, 0x80, 0x00 };
     CHECK_EQ(mc_sensor_decode_ina226(ina_regs, 0x2261, 0x4523, ina_out), 1u, "ina226_ok");
     CHECK_EQ(mc_sensor_decode_ina226(ina_regs, 0x1234, 0x4523, ina_out), 0u, "ina226_bad_id");
-#else
-    CHECK_EQ(mc_sensor_ina226_config(
-#if defined(ARCH_XTENSA)
-        1
-#endif
-    ), 0x4523u, "ina226_trig_cfg");
-    CHECK_EQ(mc_sensor_decode_ina226(0x2261, 0x0C80, 0x1000, 0x8000, ina_out), 1u, "ina226_ok");
-    CHECK_EQ(mc_sensor_decode_ina226(0x1234, 0x0C80, 0x1000, 0x8000, ina_out), 0u, "ina226_bad_id");
-#endif
     t_pass("sensors_sht_ds3231_bme280_ina226");
 
     /* 14. #48 GPS NMEA coherent UTC & checksum/date validation */
@@ -951,33 +701,17 @@ int test_main(void) {
     const char *gga_next = "$GNGGA,000000.00,5501.2345,N,07324.5678,E,1,09,0.9,130.5,M,0.0,M,,*4A";
     CHECK_EQ(mc_gps_parse_nmea(gps, (const u8 *)rmc_bad, (u32)strlen(rmc_bad), 1000u), 0u, "gps_bad_cksum");
     mc_gps_parse_nmea(gps, (const u8 *)rmc_apr31, (u32)strlen(rmc_apr31), 1000u);
-#if defined(ARCH_XTENSA)
-    CHECK_EQ(rd_le32(gps + 20), 0u, "gps_bad_date_no_utc");
-#else
     CHECK_EQ(rd_le32(gps + 12), 0u, "gps_bad_date_no_utc");
-#endif
     CHECK_EQ(mc_gps_parse_nmea(gps, (const u8 *)rmc_ok, (u32)strlen(rmc_ok), 1000u), 1u, "gps_rmc_ok");
-#if defined(ARCH_XTENSA)
-    u32 utc1 = rd_le32(gps + 20);
-#else
     u32 utc1 = rd_le32(gps + 12);
-#endif
     CHECK(utc1 > 1790000000u, "gps_utc_valid");
     /* GGA at 00:00:00 MUST NOT corrupt UTC from RMC 23:59:59 (#48 midnight coherence!) */
     mc_gps_parse_nmea(gps, (const u8 *)gga_next, (u32)strlen(gga_next), 1500u);
-#if defined(ARCH_XTENSA)
-    CHECK_EQ(rd_le32(gps + 20), utc1, "gps_gga_preserves_utc");
-#else
     CHECK_EQ(rd_le32(gps + 12), utc1, "gps_gga_preserves_utc");
-#endif
     /* v1.19 (#3972): GpsGuard rejects dates before 2020 (yy < 20) even with valid checksum */
     const char *rmc_2019 = "$GNRMC,120000.00,A,5501.2345,N,07324.5678,E,0.02,,010119,,,A*58";
     CHECK_EQ(mc_gps_parse_nmea(gps, (const u8 *)rmc_2019, (u32)strlen(rmc_2019), 2000u), 1u, "gps_2019_parsed");
-#if defined(ARCH_XTENSA)
-    CHECK_EQ(rd_le32(gps + 20), 0u, "gps_2019_utc_rejected");
-#else
     CHECK_EQ(rd_le32(gps + 12), 0u, "gps_2019_utc_rejected");
-#endif
     t_pass("gps_48_nmea_coherent_utc_and_rejects");
 
     /* 15. UI button state machine & OLED render smoke */
@@ -990,16 +724,8 @@ int test_main(void) {
     CHECK(intent != 0u, "ui_btn_click");
 
     memset(ui, 0, sizeof(ui));
-#if defined(ARCH_ARM)
-    ui[0] = 1; /* MANUAL lit */
+    ui[24] = 1u; /* McUiState.mode = MANUAL lit */
     CHECK_EQ(mc_ui_render(ui, g_nodeA, 1000u, g_fb), 1u, "ui_render_lit");
-#elif defined(ARCH_RV32)
-    ui[20] = 1;
-    CHECK_EQ(mc_ui_render(ui, g_nodeA, g_fb), 1u, "ui_render_lit");
-#else
-    wr_le32(ui + 20, 1u);
-    CHECK_EQ(mc_ui_render(ui, g_nodeA, 1000u, g_fb), 1u, "ui_render_lit");
-#endif
     CHECK(t_popcount_buf(g_fb, sizeof(g_fb)) > 40u, "ui_render_pixels");
     t_pass("ui_button_and_oled_render");
 
@@ -1059,6 +785,36 @@ int test_main(void) {
         CHECK(g_ota_mock_last_len >= 4u, "lora_ota_data_in_len");
         CHECK_EQ(rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "lora_ota_data_no_reply");
         t_pass("lora_ota_admin_dispatch_and_data_noreply");
+
+        /* The normal encrypted remote CLI, as used by the app. Clear needs
+         * admin; non-admin roles leave the table intact. */
+        const char clear_cmd[] = "42|neighbor.remove";
+        wr_le32(plain, 0x11223345u);
+        plain[4] = (u8)(MC_TXT_TYPE_CLI_COMMAND << 2);
+        memcpy(plain + 5, clear_cmd, sizeof(clear_cmd));
+        g_pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+        g_pkt[PKT_OFF_PAYLOAD + 1] = gst_pub[0];
+        cl = mc_encrypt_then_mac(sec_gst, g_pkt + PKT_OFF_PAYLOAD + 2, plain, 5u + sizeof(clear_cmd));
+        wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(cl + 2u));
+        wr_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT, 1u);
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, NULL), 0u, "neighbors_clear_guest_denied");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT), 1u, "neighbors_clear_guest_preserves");
+        CHECK_EQ(mc_repeater_acl_upsert(gst_pub, PERM_ACL_RO, 100u), 1u, "neighbors_clear_acl_read_only");
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, NULL), 0u, "neighbors_clear_read_only_denied");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT), 1u, "neighbors_clear_read_only_preserves");
+
+        g_pkt[PKT_OFF_PAYLOAD + 1] = adm_pub[0];
+        cl = mc_encrypt_then_mac(sec_adm, g_pkt + PKT_OFF_PAYLOAD + 2, plain, 5u + sizeof(clear_cmd));
+        wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(cl + 2u));
+        memset(g_pkt2, 0, sizeof(g_pkt2));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, NULL), 1u, "neighbors_clear_admin_accepted");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT), 0u, "neighbors_clear_admin_emptied");
+        rlen = rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN);
+        CHECK(rlen >= 20u, "neighbors_clear_admin_reply_len");
+        dl = mc_mac_then_decrypt(sec_adm, dec, g_pkt2 + PKT_OFF_PAYLOAD + 2, (u32)(rlen - 2u));
+        CHECK(dl >= 10, "neighbors_clear_admin_decrypted_reply");
+        CHECK_MEM(dec + 5, "42|OK", 5u, "neighbors_clear_admin_ack");
+        t_pass("neighbors_clear_remote_cli_acl");
     }
 
     /* 17. Exhaustive Repeater / Room Server MCRS Flash Persistence Round-Trip */
@@ -1101,11 +857,7 @@ int test_main(void) {
 
         static ALIGN4 u8 scratch4k[4096];
         static ALIGN4 u8 retry_st[8];
-#if defined(ARCH_ARM)
-        const void *fl = &g_flops_all;
-#else
         const void *fl = &g_flops;
-#endif
         sim_fl_reset();
         memset(retry_st, 0, sizeof(retry_st));
         mc_cli_prefs_reset();
@@ -1130,11 +882,7 @@ int test_main(void) {
         memset(g_rptr_ota_policy, 0, sizeof(g_rptr_ota_policy));
         memset(g_rptr_ota_roots, 0, sizeof(g_rptr_ota_roots));
         memset(g_rptr_ota_owners, 0, sizeof(g_rptr_ota_owners));
-#if defined(ARCH_ARM)
         mc_acl_clear();
-#elif defined(ARCH_XTENSA)
-        mc_mcrs_acl_clear();
-#endif
 
         mk_node(g_nodeA, SEED_A, MC_ADV_TYPE_REPEATER);
         g_nodeA[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
@@ -1173,14 +921,12 @@ int test_main(void) {
             n = run_cli(cmd_acl);
             CHECK(n == 2u && memcmp(g_out, "OK", 2) == 0, "rt_setperm_ok");
         }
-#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
         {
-            u8 acl_req[3] = { MCRS_OPCODE, MCRS_SUB_ACL_PAGE, 0u };
-            u32 alen = mc_mcrs_handle_cmd(g_nodeA, acl_req, 3u, g_out, sizeof(g_out));
+            u8 acl_req[3] = { MCEP_OPCODE, MCEP_SUB_ACL_PAGE, 0u };
+            u32 alen = mc_mcep_handle_cmd(g_nodeA, acl_req, 3u, g_out, sizeof(g_out));
             CHECK(alen == 11u && g_out[2] == 1u && g_out[3] == 1u &&
                   g_out[4] == 0xA1u && g_out[9] == 0xF6u && g_out[10] == 3u, "rt_setperm_mcrs_sync");
         }
-#endif
         CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5200u, retry_st, 0), 1u, "rt_flush_acl");
         CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5200u, retry_st, 0), 0u, "rt_acl_cleared");
 
@@ -1337,11 +1083,7 @@ int test_main(void) {
         memset(g_rptr_ota_policy, 0, sizeof(g_rptr_ota_policy));
         memset(g_rptr_ota_roots, 0, sizeof(g_rptr_ota_roots));
         memset(g_rptr_ota_owners, 0, sizeof(g_rptr_ota_owners));
-#if defined(ARCH_ARM)
         mc_acl_clear();
-#elif defined(ARCH_XTENSA)
-        mc_mcrs_acl_clear();
-#endif
 
         /* D. Reload from flash and simulate boot init (preserve bridge_active across powersave_init) */
         CHECK_EQ(mc_repeater_load_mcrs_flash(g_nodeA, fl, 0u, scratch4k), 1u, "rt_reload_id");
@@ -1377,8 +1119,8 @@ int test_main(void) {
         CHECK_EQ(g_nodeA[NODE_OFF_MAX_HOPS], 12u, "rt_flood_max");
         CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_MAX_UNSCOPED], 5u, "rt_flood_unscoped");
         CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_MAX_ADVERT], 3u, "rt_flood_advert");
-        CHECK_EQ(rd_le16(g_nodeA + 1002u), 256u, "rt_seen_size");
-        CHECK_EQ(g_nodeA[1004u], 25u, "rt_flood_ttl");
+        CHECK_EQ(rd_le16(g_nodeA + NODE_OFF_SEEN_SIZE), 256u, "rt_seen_size");
+        CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_TTL], 25u, "rt_flood_ttl");
         CHECK_EQ((i32)rd_le32(g_nodeA + NODE_OFF_LAT), -33868820, "rt_lat");
         CHECK_EQ((i32)rd_le32(g_nodeA + NODE_OFF_LON), 151209295, "rt_lon");
         CHECK_EQ(g_nodeA[NODE_OFF_ADVERT_LOC_POLICY], (u32)ADVERT_LOC_SHARE, "rt_advert_loc");

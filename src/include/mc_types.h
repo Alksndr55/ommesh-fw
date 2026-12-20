@@ -23,8 +23,19 @@ typedef int64_t  i64;
 #define MCFW_VERSION_STR "1"
 #endif
 #define OMMESH_FW_VER     "ommesh-fw " MCFW_VERSION_STR
-#define OMMESH_FW_VER_RS  "ommesh-fw " MCFW_VERSION_STR "-rs"
+#define OMMESH_FW_VER_RS  OMMESH_FW_VER
 #define OMMESH_FW_VER_MQ  "ommesh-fw #" MCFW_VERSION_STR
+
+/* Board capability defaults (injected per-board by tools/toolchain.py; default 1 for QEMU unit suites) */
+#ifndef MC_HAS_WIFI
+#define MC_HAS_WIFI 1
+#endif
+#ifndef MC_HAS_DISPLAY
+#define MC_HAS_DISPLAY 1
+#endif
+#ifndef MC_HAS_SW_BLE
+#define MC_HAS_SW_BLE 1
+#endif
 
 /* Freestanding memory primitives (provided by src/runtime/mem.c or tests/test_runtime.c) */
 void *memcpy(void *dst, const void *src, size_t n);
@@ -90,14 +101,9 @@ static inline void mc_wr_be32(u8 *p, u32 v) {
     p[3] = (u8)(v & 0xFFu);
 }
 
-/* FlashOps return convention (Xtensa uses 1=ok/0=err, ARM/RV32 use 0=ok/nonzero=err) */
-#if defined(ARCH_XTENSA)
-#define MC_FL_OK  1
-#define MC_FL_ERR 0
-#else
+/* Canonical FlashOps return convention across all 3 ISAs (0=ok, non-zero=err) */
 #define MC_FL_OK  0
 #define MC_FL_ERR 1
-#endif
 
 static inline void *mc_weak_ptr(void *p) {
     __asm__("" : "+r"(p));

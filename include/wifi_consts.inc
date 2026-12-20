@@ -176,8 +176,8 @@
 .equ TCP_ROLE_TIMEFETCH,           5
 .equ TCP_ROLE_FWSTREAM,            6
 
-/* --- TcpSock Struct (64 bytes, 4 sockets in NetState) --- */
-.equ TCPSOCK_MAX,                  4
+/* --- TcpSock Struct (64 bytes, 8 sockets in NetState) --- */
+.equ TCPSOCK_MAX,                  8
 .equ TCPSOCK_SIZE,                 64
 .equ TCP_OFF_STATE,                0
 .equ TCP_OFF_ROLE,                 1
@@ -202,7 +202,7 @@
 .equ ARP_ENT_MAC,                  4
 .equ ARP_ENT_VALID,                10
 
-/* --- NetState Struct Offsets (448 bytes) --- */
+/* --- NetState Struct Offsets (704 bytes) --- */
 .equ NET_OFF_MAC,                  0
 .equ NET_OFF_IS_AP,                6
 .equ NET_OFF_DHCP_STATE,           7
@@ -224,7 +224,7 @@
 .equ NET_OFF_SOCK_COUNT,           55
 .equ NET_OFF_ARP_TBL,              56
 .equ NET_OFF_SOCKS,                104
-.equ NET_STATE_SIZE,               448
+.equ NET_STATE_SIZE,               704
 
 /* --- WifiAppState Struct (512 bytes) — All 7 MeshCore Wi-Fi Services --- */
 .equ WAPP_OTA_MAX_BAD,             3

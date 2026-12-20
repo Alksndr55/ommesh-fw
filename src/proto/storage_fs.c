@@ -15,59 +15,12 @@ extern void mc_ed25519_derive_pub(const u8 *prv64, u8 *out_pub32);
 #define SFS_LOG_MAGIC   0x474C434Du /* "MCLG" LE */
 
 /* ============================================================================
- * Per-ISA FlashOps & LogState ABIs
+ * Canonical FlashOps Helpers (0=ok, non-zero=err across all 3 ISAs)
  * ============================================================================ */
 
-#if defined(ARCH_ARM)
-typedef struct {
-    u32 (*read)(void *ctx, u32 addr, u8 *out, u32 len);
-    u32 (*write)(void *ctx, u32 addr, const u8 *data, u32 len);
-    u32 (*erase)(void *ctx, u32 addr, u32 len);
-    void *ctx;
-    u32 base;
-    u32 size;
-} SfsFlashOps;
+typedef FlashOps SfsFlashOps;
 
-typedef struct {
-    u32 head;
-    u32 seq;
-    u32 latest_s;
-    u32 latest_e;
-    u32 commit_s;
-    u32 commit_e;
-    u32 init;
-    u32 _pad;
-} LogStateArm;
-#elif defined(ARCH_RV32)
-typedef struct {
-    u32 (*read)(void *ctx, u32 addr, u8 *out, u32 len);
-    u32 (*write)(void *ctx, u32 addr, const u8 *data, u32 len);
-    u32 (*erase)(void *ctx, u32 addr);
-    void *ctx;
-} SfsFlashOps;
-#else /* ARCH_XTENSA */
-typedef struct {
-    u32 (*read)(void *ctx, u32 addr, u8 *out, u32 len);
-    u32 (*write)(void *ctx, u32 addr, const u8 *data, u32 len);
-    u32 (*erase)(void *ctx, u32 addr, u32 len);
-    void *ctx;
-} SfsFlashOps;
-#endif
-
-#if !defined(ARCH_ARM)
-typedef struct {
-    u32 start_addr;
-    u32 end_addr;
-    u32 head_addr;
-    u32 next_seq;
-    u32 latest_start;
-    u32 latest_end;
-    u32 commit_addr;
-    u32 commit_end;
-} LogStateExt;
-#endif
-
-static inline u32 fl_ok(u32 rc) {
+static inline u32 fl_ok(i32 rc) {
     return rc == MC_FL_OK;
 }
 
@@ -80,11 +33,7 @@ static inline u32 fl_write(const SfsFlashOps *fl, u32 addr, const u8 *data, u32 
 }
 
 static inline u32 fl_erase_sector(const SfsFlashOps *fl, u32 addr) {
-#if defined(ARCH_RV32)
-    return fl_ok(fl->erase(fl->ctx, addr));
-#else
     return fl_ok(fl->erase(fl->ctx, addr, SFS_SECTOR));
-#endif
 }
 
 static inline u32 ceil_sec(u32 addr) {
@@ -347,24 +296,62 @@ static u32 log_core_append(const SfsFlashOps *fl, LogCore *lc, u32 need_scan,
     return log_core_append_stream(fl, lc, need_scan, len, sfs_mem_stream_fn, (void *)(uintptr_t)data);
 }
 
-u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
+u32 mc_storage_log_append_stream(const FlashOps *fl, u32 start, u32 end,
                                  u32 len,
                                  void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
                                  void *sctx) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
     if (!fl || end <= start || (len > 0u && !read_fn)) return 0u;
     LogCore lc = { start, end, 0, 0, 0, 0, 0, 0 };
     return log_core_append_stream(fl, &lc, 1u, len, read_fn, sctx);
 }
 
-i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end, u32 *out_data_addr) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
+/* Power-fail-safe legacy->ring migration (#87): writes a new snapshot strictly
+ * inside [new_start, old_start) with seq > any record in [new_start, end), so
+ * no sector of the still-active legacy [old_start, end) log is ever erased
+ * before the new ring tag is committed and verified. */
+u32 mc_storage_log_migrate_stream(const FlashOps *fl, u32 new_start, u32 old_start, u32 end,
+                                  u32 len,
+                                  void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
+                                  void *sctx) {
     u32 hdr[4];
-    if (!fl || !out_data_addr || end <= start) return -1;
+    if (!fl || new_start >= old_start || old_start > end || (len > 0u && !read_fn)) return 0u;
+    if ((new_start & (SFS_SECTOR - 1u)) != 0u || (old_start & (SFS_SECTOR - 1u)) != 0u) return 0u;
+
+    u32 total = (SFS_HEADER + len + 3u) & ~3u;
+    if (total > ((end - new_start) >> 1)) return 0u;
+    if (ceil_sec(total) > (old_start - new_start)) return 0u;
+
+    LogCore lc = { new_start, end, 0, 0, 0, 0, 0, 0 };
+    if (!log_core_scan(fl, &lc)) return 0u;
+    u32 seq = lc.seq ? lc.seq : 1u;
+
+    u32 addr = new_start;
+    u32 er = addr;
+    while (er < addr + total) {
+        if (!fl_erase_sector(fl, er)) return 0u;
+        er += SFS_SECTOR;
+    }
+
+    hdr[0] = SFS_LOG_MAGIC;
+    hdr[1] = seq;
+    hdr[2] = len;
+    hdr[3] = sfs_stream_crc32(len, read_fn, sctx);
+
+    if (!sfs_write_chunked(fl, addr + 4u, (const u8 *)&hdr[1], 12u) ||
+        !sfs_write_stream(fl, addr + SFS_HEADER, len, read_fn, sctx) ||
+        !sfs_write_chunked(fl, addr, (const u8 *)&hdr[0], 4u)) {
+        return 0u;
+    }
+    return 1u;
+}
+
+i32 mc_storage_log_find_latest(const FlashOps *fl, u32 start, u32 end, u32 *out_data_addr) {
+    u32 hdr[4];
+    if (!fl || !out_data_addr || end <= start) return -2;
     LogCore lc = { start, end, 0, 0, 0, 0, 0, 0 };
-    if (!log_core_scan(fl, &lc)) return -1;
+    if (!log_core_scan(fl, &lc)) return -2;
     if (lc.latest_s == lc.latest_e) return -1;
-    if (!fl_read(fl, lc.latest_s, (u8 *)hdr, SFS_HEADER)) return -1;
+    if (!fl_read(fl, lc.latest_s, (u8 *)hdr, SFS_HEADER)) return -2;
     *out_data_addr = lc.latest_s + SFS_HEADER;
     return (i32)hdr[2];
 }
@@ -380,101 +367,38 @@ static i32 log_core_read_latest(const SfsFlashOps *fl, LogCore *lc, u8 *out, u32
     return (i32)dlen;
 }
 
-#if defined(ARCH_ARM)
-u32 mc_log_append_safe(const void *fl_ptr, void *st_ptr, const u8 *data, u32 len) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
-    LogStateArm *st = (LogStateArm *)st_ptr;
+u32 mc_log_append_safe(const FlashOps *fl, McLogState *st, const u8 *data, u32 len) {
     if (!fl || !st) return 0;
     LogCore lc = {
-        fl->base, fl->base + fl->size, st->head, st->seq,
-        st->latest_s, st->latest_e, st->commit_s, st->commit_e
+        st->start_addr, st->end_addr, st->head_addr, st->next_seq,
+        st->latest_start, st->latest_end, st->commit_addr, st->commit_end
     };
-    u32 ok = log_core_append(fl, &lc, st->init == 0, data, len);
-    st->head = lc.head;
-    st->seq = lc.seq;
-    st->latest_s = lc.latest_s;
-    st->latest_e = lc.latest_e;
-    st->commit_s = lc.commit_s;
-    st->commit_e = lc.commit_e;
-    if (ok || lc.head != 0) st->init = 1;
+    u32 ok = log_core_append(fl, &lc, st->head_addr == 0, data, len);
+    st->head_addr    = lc.head;
+    st->next_seq     = lc.seq;
+    st->latest_start = lc.latest_s;
+    st->latest_end   = lc.latest_e;
+    st->commit_addr  = lc.commit_s;
+    st->commit_end   = lc.commit_e;
     return ok;
 }
 
-i32 mc_log_read_latest(const void *fl_ptr, u8 *out, u32 out_cap) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
-    if (!fl || !out) return -1;
-    LogCore lc = { fl->base, fl->base + fl->size, 0, 0, 0, 0, 0, 0 };
+i32 mc_log_read_latest(const FlashOps *fl, u32 start_addr, u32 end_addr, u8 *out, u32 out_cap) {
+    if (!fl || !out || end_addr <= start_addr) return -1;
+    LogCore lc = { start_addr, end_addr, 0, 0, 0, 0, 0, 0 };
     return log_core_read_latest(fl, &lc, out, out_cap);
 }
 
-i32 mc_log_find_latest_addr(const void *fl_ptr, u32 *out_data_addr) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
+i32 mc_log_find_latest_addr(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 *out_data_addr) {
     u32 hdr[4];
-    if (!fl || !out_data_addr) return -1;
-    LogCore lc = { fl->base, fl->base + fl->size, 0, 0, 0, 0, 0, 0 };
+    if (!fl || !out_data_addr || end_addr <= start_addr) return -1;
+    LogCore lc = { start_addr, end_addr, 0, 0, 0, 0, 0, 0 };
     if (!log_core_scan(fl, &lc)) return -1;
     if (lc.latest_s == lc.latest_e) return -1;
     if (!fl_read(fl, lc.latest_s, (u8 *)hdr, SFS_HEADER)) return -1;
     *out_data_addr = lc.latest_s + SFS_HEADER;
     return (i32)hdr[2];
 }
-#elif defined(ARCH_RV32)
-u32 mc_log_append_safe(void *st_ptr, const void *ops_ptr, const u8 *data, u32 len) {
-    LogStateExt *st = (LogStateExt *)st_ptr;
-    const SfsFlashOps *fl = (const SfsFlashOps *)ops_ptr;
-    if (!st || !fl) return 0;
-    LogCore lc = {
-        st->start_addr, st->end_addr, st->head_addr, st->next_seq,
-        st->latest_start, st->latest_end, st->commit_addr, st->commit_end
-    };
-    u32 ok = log_core_append(fl, &lc, st->head_addr == 0, data, len);
-    st->head_addr = lc.head;
-    st->next_seq = lc.seq;
-    st->latest_start = lc.latest_s;
-    st->latest_end = lc.latest_e;
-    st->commit_addr = lc.commit_s;
-    st->commit_end = lc.commit_e;
-    return ok;
-}
-
-i32 mc_log_read_latest(void *st_ptr, const void *ops_ptr, u8 *out, u32 out_cap) {
-    LogStateExt *st = (LogStateExt *)st_ptr;
-    const SfsFlashOps *fl = (const SfsFlashOps *)ops_ptr;
-    if (!st || !fl || !out) return -1;
-    LogCore lc = { st->start_addr, st->end_addr, 0, 0, 0, 0, 0, 0 };
-    i32 n = log_core_read_latest(fl, &lc, out, out_cap);
-    st->head_addr = lc.head;
-    st->next_seq = lc.seq;
-    st->latest_start = lc.latest_s;
-    st->latest_end = lc.latest_e;
-    return n;
-}
-#else /* ARCH_XTENSA */
-u32 mc_log_append_safe(const void *ops_ptr, void *st_ptr, const u8 *data, u32 len) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)ops_ptr;
-    LogStateExt *st = (LogStateExt *)st_ptr;
-    if (!fl || !st) return 0;
-    LogCore lc = {
-        st->start_addr, st->end_addr, st->head_addr, st->next_seq,
-        st->latest_start, st->latest_end, st->commit_addr, st->commit_end
-    };
-    u32 ok = log_core_append(fl, &lc, st->head_addr == 0, data, len);
-    st->head_addr = lc.head;
-    st->next_seq = lc.seq;
-    st->latest_start = lc.latest_s;
-    st->latest_end = lc.latest_e;
-    st->commit_addr = lc.commit_s;
-    st->commit_end = lc.commit_e;
-    return ok;
-}
-
-i32 mc_log_read_latest(const void *ops_ptr, u32 start_addr, u32 end_addr, u8 *out, u32 out_cap) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)ops_ptr;
-    if (!fl || !out) return -1;
-    LogCore lc = { start_addr, end_addr, 0, 0, 0, 0, 0, 0 };
-    return log_core_read_latest(fl, &lc, out, out_cap);
-}
-#endif
 
 /* ============================================================================
  * 2. Power-Fail-Safe Double-Sector Blob Storage (#59) & Rescue Retire (#61/#62)
@@ -495,9 +419,8 @@ static u32 pair_read_slot(const SfsFlashOps *fl, u32 addr, u32 *out_seq, u32 *ou
     return 2;
 }
 
-u32 mc_storage_save_pair_safe(const void *ops_ptr, u32 addr0, u32 addr1,
+u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 addr0, u32 addr1,
                               const u8 *data, u32 len) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)ops_ptr;
     u32 seq0 = 0, seq1 = 0;
     u32 hdr[4];
 
@@ -537,12 +460,15 @@ u32 mc_storage_save_pair_safe(const void *ops_ptr, u32 addr0, u32 addr1,
     return 1;
 }
 
-i32 mc_storage_load_pair_safe(const void *ops_ptr, u32 addr0, u32 addr1,
+/* Returns: >=0 = loaded payload length,
+ *          -1  = absent / empty / corrupt (no flash I/O error),
+ *          -2  = flash I/O read error,
+ *          -3  = valid payload exceeds out_cap. */
+i32 mc_storage_load_pair_safe(const FlashOps *fl, u32 addr0, u32 addr1,
                               u8 *out, u32 out_cap) {
-    const SfsFlashOps *fl = (const SfsFlashOps *)ops_ptr;
     u32 seq0 = 0, seq1 = 0, len0 = 0, len1 = 0;
 
-    if (!fl || !out) return -1;
+    if (!fl || !out) return -2;
     u32 st0 = pair_read_slot(fl, addr0, &seq0, &len0);
     u32 st1 = pair_read_slot(fl, addr1, &seq1, &len1);
 
@@ -555,11 +481,11 @@ i32 mc_storage_load_pair_safe(const void *ops_ptr, u32 addr0, u32 addr1,
     } else if (st1 == 2) {
         chosen_addr = addr1; chosen_len = len1;
     } else {
-        return -1;
+        return (st0 == 0 || st1 == 0) ? -2 : -1;
     }
 
-    if (chosen_len > out_cap) return -1;
-    if (chosen_len > 0 && !fl_read(fl, chosen_addr + SFS_HEADER, out, chosen_len)) return -1;
+    if (chosen_len > out_cap) return -3;
+    if (chosen_len > 0 && !fl_read(fl, chosen_addr + SFS_HEADER, out, chosen_len)) return -2;
     return (i32)chosen_len;
 }
 
@@ -572,19 +498,13 @@ static u32 rescue_retire_core(const SfsFlashOps *fl, u32 rescue_addr) {
     return memcmp(rb, "MCRS-LNT", 8u) != 0 ? 1u : 0u;
 }
 
-#if defined(ARCH_ARM)
-u32 mc_storage_retire_rescue_safe(const void *fl, u32 rescue_addr) {
-    return rescue_retire_core((const SfsFlashOps *)fl, rescue_addr);
+u32 mc_storage_retire_rescue_safe(const FlashOps *fl, u32 rescue_addr) {
+    return rescue_retire_core(fl, rescue_addr);
 }
-#elif defined(ARCH_RV32)
-u32 mc_storage_rescue_invalidate(const void *ops, u32 rescue_addr) {
-    return rescue_retire_core((const SfsFlashOps *)ops, rescue_addr);
-}
-#else
-u32 mc_storage_rescue_retire(const void *ops, u32 rescue_addr) {
-    return rescue_retire_core((const SfsFlashOps *)ops, rescue_addr);
-}
-#endif
+extern u32 mc_storage_rescue_invalidate(const FlashOps *ops, u32 rescue_addr)
+    __attribute__((alias("mc_storage_retire_rescue_safe")));
+extern u32 mc_storage_rescue_retire(const FlashOps *ops, u32 rescue_addr)
+    __attribute__((alias("mc_storage_retire_rescue_safe")));
 
 /* ============================================================================
  * 3. Read-Only LittleFS v1 Upstream Key Migrator (upstream_lfs.rs)
@@ -636,8 +556,8 @@ static u32 ctz32(u32 x) {
     return c;
 }
 
-i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
-                     u32 name_len, u8 *out, u32 out_cap) {
+static i32 lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
+                     u32 name_len, u8 *out, u32 out_cap, u32 *recognized) {
     LfsDirInfo info;
     u32 ctz_blocks[16];
 
@@ -659,6 +579,7 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     block_count = mc_rd_le32(sb + 16);
     if (block_count < 4u || block_count > mc_udiv32(flash_len, block_size)) return -1;
 
+    if (recognized) *recognized = 1u;
     u32 pair0 = mc_rd_le32(sb + 4);
     u32 pair1 = mc_rd_le32(sb + 8);
 
@@ -685,7 +606,10 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
             off += esize;
         }
         if (found) break;
-        if (!(info.raw_size & 0x80000000u)) return -1;
+        if (!(info.raw_size & 0x80000000u)) {
+            if (recognized && off == limit) *recognized = 0u; /* clean end, name absent */
+            return -1;
+        }
         pair0 = info.tail0;
         pair1 = info.tail1;
     }
@@ -724,6 +648,17 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     }
     return (i32)copied;
 }
+i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
+                     u32 name_len, u8 *out, u32 out_cap) {
+    return lfs_read_file(flash, flash_len, name, name_len, out, out_cap, NULL);
+}
+
+u32 mc_identity_read_lfs(const u8 *flash, u32 len, u8 *out) {
+    u32 recognized = 0u;
+    i32 n = lfs_read_file(flash, len, (const u8 *)"_main.id", 8u, out, 97u, &recognized);
+    if (n < 0) return recognized ? MC_ID_HOLD : MC_ID_EMPTY;
+    return n == 96 ? MC_ID_OK : MC_ID_HOLD;
+}
 
 u32 mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64) {
     u8 key96[96];
@@ -735,6 +670,78 @@ u32 mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *
     if (out_pub32) memcpy(out_pub32, key96, MC_PUB_KEY_SIZE);
     if (out_prv64) memcpy(out_prv64, key96 + 32, MC_PRV_KEY_SIZE);
     return 1;
+}
+
+/* Verify before mutating outputs. The expected order is bound to the named writer,
+ * never guessed from arbitrary flash. Only a derived public value is published. */
+u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out) {
+    const u8 *prv = record + (public_first ? 32u : 0u);
+    const u8 *pub = record + (public_first ? 0u : 64u);
+    u8 derived[32];
+    mc_ed25519_derive_pub(prv, derived);
+    if (memcmp(derived, pub, sizeof(derived)) != 0) return MC_ID_HOLD;
+    if (private_out) memcpy(private_out, prv, 64u);
+    if (public_out) memcpy(public_out, derived, 32u);
+    return MC_ID_OK;
+}
+
+/* Unlike generic preference reads, an unresolved identity is not permission to
+ * write. A prior application's bytes in its historical slot aren't an identity. */
+u32 mc_identity_read_pair(const FlashOps *ops, u32 base, u8 *out, u32 historical) {
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    u32 seq[2] = {0, 0}, valid = 0, recognized = 0, unreadable = 0;
+    if (!fl || !fl->read || !out) return MC_ID_HOLD;
+    for (u32 i = 0; i < 2; i++) {
+        u32 addr = base + i * SFS_SECTOR, magic, n;
+        if (!fl_read(fl, addr, (u8 *)&magic, sizeof(magic))) { unreadable = 1; continue; }
+        if (magic != SFS_BLOB_MAGIC) {
+            if (historical && magic == 0xFFFFFFFFu) {
+                u32 meta[3];
+                if (!fl_read(fl, addr + 4u, (u8 *)meta, sizeof(meta))) return MC_ID_HOLD;
+                if (meta[0] != 0xFFFFFFFFu && meta[1] == 96u) recognized = 1u;
+            }
+            continue;
+        }
+        recognized = 1;
+        u32 state = pair_read_slot(fl, addr, &seq[i], &n);
+        if (state == 0u) unreadable = 1;
+        if (state == 2u) {
+            if (n != 96u) return MC_ID_HOLD;
+            valid |= 1u << i;
+        }
+    }
+    /* Both known on-chip slots must be readable before making a decision. */
+    if (unreadable) return MC_ID_HOLD;
+    if (!valid) {
+        if (recognized) return MC_ID_HOLD;
+        if (!historical) {
+            /* Check the writable home is truly blank, not torn data lacking a
+             * committed header. This scan does not run on normal boots. */
+            u32 buf[16];
+            for (u32 off = 0; off < 2u * SFS_SECTOR; off += sizeof(buf)) {
+                if (!fl_read(fl, base + off, (u8 *)buf, sizeof(buf))) return MC_ID_HOLD;
+                for (u32 k = 0; k < sizeof(buf)/sizeof(buf[0]); k++)
+                    if (buf[k] != ~0u) return MC_ID_HOLD;
+            }
+        }
+        return MC_ID_EMPTY;
+    }
+    if (valid == 3u && (seq[0] == seq[1] || seq[1] - seq[0] == 0x80000000u)) return MC_ID_HOLD;
+    u32 i = (valid == 2u || (valid == 3u && (i32)(seq[1] - seq[0]) > 0)) ? 1u : 0u;
+    return fl_read(fl, base + i * SFS_SECTOR + SFS_HEADER, out, 96u) ? MC_ID_OK : MC_ID_HOLD;
+}
+
+u32 mc_identity_proven_blank(const FlashOps *ops, u32 start, u32 len) {
+    u32 buf[16];
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    while (len != 0u) {
+        u32 n = len < sizeof(buf) ? len : sizeof(buf);
+        if (!fl_read(fl, start, (u8 *)buf, n)) return 0u;
+        for (u32 i = 0u; i < n; i++) if (((const u8 *)buf)[i] != 0xFFu) return 0u;
+        start += n;
+        len -= n;
+    }
+    return 1u;
 }
 
 /* ============================================================================
@@ -760,7 +767,6 @@ static void cr_put_hex8(CrFmt *f, u32 v) {
         cr_putc(f, (u8)k_cr_hex[(v >> sh) & 0xFu]);
     }
 }
-#if defined(ARCH_ARM)
 static void cr_put_hex_min(CrFmt *f, u32 v) {
     if (v == 0) { cr_putc(f, '0'); return; }
     u32 started = 0;
@@ -772,7 +778,6 @@ static void cr_put_hex_min(CrFmt *f, u32 v) {
         }
     }
 }
-#endif
 static void cr_put_u32(CrFmt *f, u32 v) {
     u8 tmp[12];
     u32 n = 0;
@@ -785,23 +790,11 @@ static void cr_put_u32(CrFmt *f, u32 v) {
     while (n > 0) cr_putc(f, tmp[--n]);
 }
 
-#if defined(ARCH_ARM)
-typedef struct {
-    u32 magic;
-    u32 code;
-    u32 pc;
-    u32 lr;
-    u32 cfsr;
-    u32 extra;
-    u32 release;
-    u32 _pad;
-} CrashRecordArm;
+McCrashRecord g_crash_record;
 
-CrashRecordArm g_crash_record;
-
-void mc_crash_record(void *rec_ptr, u32 code, u32 pc, u32 lr,
+void mc_crash_record(McCrashRecord *rec_ptr, u32 code, u32 pc, u32 lr,
                      u32 cfsr, u32 extra, u32 release) {
-    CrashRecordArm *rec = rec_ptr ? (CrashRecordArm *)rec_ptr : &g_crash_record;
+    McCrashRecord *rec = rec_ptr ? rec_ptr : &g_crash_record;
     rec->magic = CRASH_MAGIC;
     rec->code = code;
     rec->pc = pc;
@@ -811,8 +804,8 @@ void mc_crash_record(void *rec_ptr, u32 code, u32 pc, u32 lr,
     rec->release = release;
 }
 
-u32 mc_crash_format(const void *rec_ptr, u8 *out, u32 out_cap) {
-    const CrashRecordArm *rec = rec_ptr ? (const CrashRecordArm *)rec_ptr : &g_crash_record;
+u32 mc_crash_format(const McCrashRecord *rec_ptr, u8 *out, u32 out_cap) {
+    const McCrashRecord *rec = rec_ptr ? rec_ptr : &g_crash_record;
     if (!out || rec->magic != CRASH_MAGIC || rec->code < 1u || rec->code > 8u) return 0;
 
     CrFmt f = { out, 0, out_cap };
@@ -846,113 +839,10 @@ u32 mc_crash_format(const void *rec_ptr, u8 *out, u32 out_cap) {
     if (f.pos < f.cap) out[f.pos] = 0;
     return f.pos;
 }
-#elif defined(ARCH_RV32)
-typedef struct {
-    u32 magic;
-    u8  code;
-    u8  _pad[3];
-    u32 pc;
-    u32 lr;
-    u32 detail;
-    u32 release;
-} CrashLogRv32;
-
-void mc_crash_record(void *log_ptr, u32 code, u32 pc, u32 lr, u32 detail) {
-    CrashLogRv32 *log = (CrashLogRv32 *)log_ptr;
-    if (!log) return;
-    log->magic = CRASH_MAGIC;
-    log->code = (u8)code;
-    log->_pad[0] = log->_pad[1] = log->_pad[2] = 0;
-    log->pc = pc;
-    log->lr = lr;
-    log->detail = detail;
-    log->release = 0;
-}
-
-u32 mc_crash_format(const void *log_ptr, u8 *out, u32 out_cap) {
-    const CrashLogRv32 *log = (const CrashLogRv32 *)log_ptr;
-    if (!log || !out || !out_cap || log->magic != CRASH_MAGIC || log->code < 1u || log->code > 8u)
-        return 0;
-
-    CrFmt f = { out, 0, out_cap };
-    cr_puts(&f, "last reset: E0");
-    cr_putc(&f, (u8)('0' + log->code));
-    if (log->code == 2u) {
-        cr_puts(&f, " oom="); cr_put_u32(&f, log->detail);
-    } else if (log->code == 8u) {
-        cr_puts(&f, " sd=0x"); cr_put_hex8(&f, log->detail);
-    }
-    cr_puts(&f, " pc="); cr_put_hex8(&f, log->pc);
-    cr_puts(&f, " lr="); cr_put_hex8(&f, log->lr);
-    if (log->code == 3u)      { cr_puts(&f, " mm="); cr_put_hex8(&f, log->detail); }
-    else if (log->code == 4u) { cr_puts(&f, " bf="); cr_put_hex8(&f, log->detail); }
-    else if (log->code == 6u) { cr_puts(&f, " cf="); cr_put_hex8(&f, log->detail); }
-    else if (log->code == 7u) { cr_puts(&f, " hf="); cr_put_hex8(&f, log->detail); }
-    if (log->release) { cr_puts(&f, " r"); cr_put_u32(&f, log->release); }
-    return f.pos;
-}
-#else /* ARCH_XTENSA */
-typedef struct {
-    u32 magic;
-    u32 code;
-    u32 pc;
-    u32 lr;
-    u32 extra;
-    u32 release;
-} CrashRecordXt;
-
-void mc_crash_record(void *rec_ptr, u32 code, u32 pc, u32 lr, u32 extra, u32 release) {
-    CrashRecordXt *rec = (CrashRecordXt *)rec_ptr;
-    if (!rec) return;
-    rec->magic = CRASH_MAGIC;
-    rec->code = code;
-    rec->pc = pc;
-    rec->lr = lr;
-    rec->extra = extra;
-    rec->release = release;
-}
-
-u32 mc_crash_format(const void *rec_ptr, u8 *out, u32 out_cap) {
-    const CrashRecordXt *rec = (const CrashRecordXt *)rec_ptr;
-    if (!out) return 0;
-    CrFmt f = { out, 0, out_cap };
-    if (!rec || rec->magic != CRASH_MAGIC || rec->code < 1u || rec->code > 8u) {
-        cr_puts(&f, "last reset: none");
-        if (f.pos < f.cap) out[f.pos] = 0;
-        return f.pos;
-    }
-    cr_puts(&f, "last reset: E0");
-    cr_putc(&f, (u8)('0' + rec->code));
-    if (rec->code == 2u) {
-        cr_puts(&f, " oom="); cr_put_u32(&f, rec->extra);
-    }
-    cr_puts(&f, " pc="); cr_put_hex8(&f, rec->pc);
-    if (rec->code == 8u) {
-        cr_puts(&f, " info="); cr_put_hex8(&f, rec->extra);
-    } else {
-        cr_puts(&f, " lr="); cr_put_hex8(&f, rec->lr);
-        if (rec->code >= 3u && rec->extra != 0) {
-            cr_puts(&f, " ex="); cr_put_hex8(&f, rec->extra);
-        }
-    }
-    if (rec->release) { cr_puts(&f, " r"); cr_put_u32(&f, rec->release); }
-    if (f.pos < f.cap) out[f.pos] = 0;
-    return f.pos;
-}
-#endif
 
 /* ============================================================================
  * 5. Noise Floor Tracker (noise.rs)
  * ============================================================================ */
-
-#if defined(ARCH_ARM)
-typedef struct {
-    i16 floor;
-    u16 samples;
-    i32 sum;
-    u32 state;    /* 0=open, 1=closed, 2=reopen */
-    u32 rejected;
-} NoiseFloorArm;
 
 __attribute__((weak)) extern i16 g_ui_noise_dbm;
 __attribute__((weak)) extern void mc_stats_set_noise_floor(i16 nf_dbm);
@@ -966,8 +856,8 @@ static void nf_publish_ui(i32 floor_dbm) {
     }
 }
 
-u32 mc_noise_floor_update(void *nf_ptr, i16 rssi_dbm) {
-    NoiseFloorArm *nf = (NoiseFloorArm *)nf_ptr;
+u32 mc_noise_floor_update(McNoiseFloor *nf, i16 rssi_dbm) {
+    if (!nf) return 0;
     i32 rssi = (i32)rssi_dbm;
     if (nf->state == 1u && rssi >= (i32)nf->floor + 14) {
         nf->rejected++;
@@ -999,124 +889,3 @@ u32 mc_noise_floor_update(void *nf_ptr, i16 rssi_dbm) {
     nf_publish_ui(avg);
     return 1;
 }
-#elif defined(ARCH_RV32)
-typedef struct {
-    i16 floor;
-    u16 rejects;
-    i32 ewma_x256;
-    u8  initialized;
-    u8  open;
-    u8  _pad[6];
-} NoiseFloorRv32;
-
-__attribute__((weak)) extern i16 g_ui_noise_dbm;
-__attribute__((weak)) extern void mc_stats_set_noise_floor(i16 nf_dbm);
-
-static void nf_publish_ui(i32 floor_dbm) {
-    if (floor_dbm < 0 && floor_dbm >= -140) {
-        i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
-        if (np) *np = (i16)floor_dbm;
-        void (*sfn)(i16) = (void (*)(i16))mc_weak_ptr((void *)mc_stats_set_noise_floor);
-        if (sfn) sfn((i16)floor_dbm);
-    }
-}
-
-i32 mc_noise_floor_update(void *nf_ptr, i32 rssi_sample) {
-    NoiseFloorRv32 *nf = (NoiseFloorRv32 *)nf_ptr;
-    if (!nf) return 0;
-    i32 s = (i32)(i16)rssi_sample;
-    if (s == 0) return (i32)nf->floor;
-    if (s < -120) s = -120;
-
-    if (!nf->initialized) {
-        nf->floor = (i16)s;
-        nf->rejects = 0;
-        nf->ewma_x256 = s << 8;
-        nf->initialized = 1;
-        nf->open = 0;
-        nf_publish_ui(s);
-        return s;
-    }
-    if (nf->open) {
-        nf->floor = (i16)s;
-        nf->rejects = 0;
-        nf->ewma_x256 = s << 8;
-        nf->open = 0;
-        nf_publish_ui(s);
-        return s;
-    }
-    if (s >= (i32)nf->floor + 14) {
-        nf->rejects++;
-        if (nf->rejects >= 64u) {
-            nf->open = 1;
-            nf->rejects = 0;
-        }
-        return (i32)nf->floor;
-    }
-    nf->rejects = 0;
-    nf->ewma_x256 += ((s << 8) - nf->ewma_x256) >> 3;
-    i32 fl = (nf->ewma_x256 + 128) >> 8;
-    if (fl < -120) fl = -120;
-    nf->floor = (i16)fl;
-    nf_publish_ui(fl);
-    return fl;
-}
-#else /* ARCH_XTENSA */
-typedef struct {
-    i32 floor;
-    u32 samples;
-    i32 sum;
-    u32 state; /* bit 0 = closed, bits 16..31 = burst_count */
-} NoiseFloorXt;
-
-__attribute__((weak)) extern i16 g_ui_noise_dbm;
-__attribute__((weak)) extern void mc_stats_set_noise_floor(i16 nf_dbm);
-
-static void nf_publish_ui(i32 floor_dbm) {
-    if (floor_dbm < 0 && floor_dbm >= -140) {
-        i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
-        if (np) *np = (i16)floor_dbm;
-        void (*sfn)(i16) = (void (*)(i16))mc_weak_ptr((void *)mc_stats_set_noise_floor);
-        if (sfn) sfn((i16)floor_dbm);
-    }
-}
-
-u32 mc_noise_floor_update(void *nf_ptr, i32 rssi_dbm) {
-    NoiseFloorXt *nf = (NoiseFloorXt *)nf_ptr;
-    u32 closed = nf->state & 1u;
-    u32 burst = (nf->state >> 16) + 1u;
-
-    if (closed && rssi_dbm >= nf->floor + 14) {
-        if (burst >= 128u) {
-            nf->samples = 0;
-            nf->sum = 0;
-            nf->state = 0;
-        } else {
-            nf->state = (burst << 16) | closed;
-        }
-        return 0;
-    }
-    nf->samples++;
-    nf->sum += rssi_dbm;
-    if (!closed && nf->floor == 0 && rssi_dbm < 0) {
-        nf_publish_ui(rssi_dbm < -120 ? -120 : rssi_dbm);
-    }
-    if (nf->samples < 64u) {
-        nf->state = (burst << 16) | closed;
-        return 0;
-    }
-    i32 sum = nf->sum;
-    nf->samples = 0;
-    nf->sum = 0;
-    if (sum == 0) {
-        nf->state = closed;
-        return 0;
-    }
-    i32 avg = (sum < 0) ? ((sum + 63) >> 6) : (sum >> 6);
-    if (avg < -120) avg = -120;
-    nf->floor = avg;
-    nf->state = 1u;
-    nf_publish_ui(avg);
-    return 1;
-}
-#endif

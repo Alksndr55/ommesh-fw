@@ -6,11 +6,8 @@
  * Windowed ABI, dc232b + ESP32-S3 compatible.
  * ============================================================================ */
 
-#undef BOARD_HELTEC_V4
-#undef BOARD_HELTEC_V3
-#undef BOARD_HELTEC_PAPER
-#undef BOARD_T3S3
 #include "meshcore_consts.inc"
+#include "board_desc_consts.inc"
 
 .equ UART0_BASE,                0x60000000
 .equ UART_FIFO_OFF,             0x00
@@ -24,10 +21,16 @@
 .equ USB_JTAG_EP1_CONF_OFF,     0x04
 .equ USB_JTAG_FRAM_NUM_OFF,     0x24
 
-.equ BCFG_OFF_SERIAL_TYPE,      1
 
     .weak g_ps_state
     .weak g_esp_sim_flash_ptr
+    .weak g_s3_ble_running
+    .weak hal_ble_poll
+    .weak hal_millis
+
+    .bss
+    .align 4
+g_usb_jtag_stalled: .space 4
 
     .text
 
@@ -41,8 +44,8 @@
     .type hal_serial_init, @function
 hal_serial_init:
     entry   sp, 16
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     beqz    a8, .Lsinit_done
 
     /* Lock UART0 core clock to 40 MHz XTAL (SCLK_SEL=3, div=1, TX/RX/SCLK_EN=1)
@@ -79,27 +82,40 @@ hal_serial_init:
  *   a2 = buf, a3 = len
  * ---------------------------------------------------------------------------- */
     .align 4
+    .global hal_serial_try_write
+    .type hal_serial_try_write, @function
+hal_serial_try_write:
     .global hal_serial_write
     .type hal_serial_write, @function
 hal_serial_write:
-    entry   sp, 16
-    beqz    a3, .Lsw_done
+    entry   sp, 32
+    beqz    a3, .Lsw_ok
 
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Lsw_uart0
 
-    /* --- USB_SERIAL_JTAG (0x60038000) --- */
+    /* --- USB_SERIAL_JTAG (0x60038000) with fast stall latch --- */
     movi    a5, USB_JTAG_BASE
+    movi    a6, g_usb_jtag_stalled
 .Lsw_usb_loop:
-    /* Bounded wait for SERIAL_IN_EP_DATA_FREE (bit 1) */
-    movi    a9, 50000
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lsw_usb_ready
+    /* Endpoint full: drop in 0 us if already latched stalled, else bounded <1 ms wait */
+    l32i    a8, a6, 0
+    bnez    a8, .Lsw_fail
+    movi    a9, 4000
 .Lsw_usb_wait:
     l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
-    bbsi    a8, 1, .Lsw_usb_put
+    bbsi    a8, 1, .Lsw_usb_ready
     addi    a9, a9, -1
     bnez    a9, .Lsw_usb_wait
-    j       .Lsw_done               /* host disconnected -> drop without hang */
+    movi    a8, 1
+    s32i    a8, a6, 0               /* latch stalled until EP frees or host sends RX */
+    j       .Lsw_fail
+.Lsw_usb_ready:
+    movi    a8, 0
+    s32i    a8, a6, 0
 .Lsw_usb_put:
     l8ui    a8, a2, 0
     s32i    a8, a5, USB_JTAG_EP1_OFF
@@ -112,24 +128,45 @@ hal_serial_write:
     movi    a8, 1
     s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
     memw
-    retw.n
+    j       .Lsw_ok
 
-    /* --- UART0 (0x60000000) --- */
+    /* --- UART0 (0x60000000): bounded wait + BLE poll while TXFIFO >= 120 --- */
 .Lsw_uart0:
     movi    a5, UART0_BASE
+.Lsw_u0_next:
+    movi    a6, 200000              /* bounded spin per byte so UART0 never hangs */
 .Lsw_u0_loop:
     l32i    a8, a5, UART_STATUS_OFF
     extui   a8, a8, 16, 8           /* TXFIFO_CNT */
     movi    a9, 120
-    bgeu    a8, a9, .Lsw_u0_loop
+    bltu    a8, a9, .Lsw_u0_put
+    addi    a6, a6, -1
+    beqz    a6, .Lsw_fail
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lsw_u0_loop
+    l32i    a8, a8, 0
+    beqz    a8, .Lsw_u0_loop
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lsw_u0_loop
+    movi    a8, hal_millis
+    beqz    a8, .Lsw_u0_loop
+    callx8  a8                      /* a10 = now_ms (a2,a3,a5,a6 preserved) */
+    movi    a8, hal_ble_poll
+    callx8  a8
+    j       .Lsw_u0_loop
+.Lsw_u0_put:
     l8ui    a8, a2, 0
     s32i    a8, a5, UART_FIFO_OFF
     memw
     addi    a2, a2, 1
     addi    a3, a3, -1
-    bnez    a3, .Lsw_u0_loop
+    bnez    a3, .Lsw_u0_next
 
-.Lsw_done:
+.Lsw_ok:
+    movi    a2, 1
+    retw.n
+.Lsw_fail:
+    movi    a2, 0
     retw.n
     .size hal_serial_write, .-hal_serial_write
 
@@ -144,14 +181,17 @@ hal_serial_write:
 hal_serial_read_byte:
     entry   sp, 16
 
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Lsr_uart0
 
     /* --- USB_SERIAL_JTAG (0x60038000) --- */
     movi    a5, USB_JTAG_BASE
     l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
     bbci    a8, 2, .Lsr_empty       /* bit 2 = SERIAL_OUT_EP_DATA_AVAIL */
+    movi    a4, g_usb_jtag_stalled
+    movi    a8, 0
+    s32i    a8, a4, 0               /* host active -> unlatch TX stall */
     l32i    a2, a5, USB_JTAG_EP1_OFF
     extui   a2, a2, 0, 8
     retw.n
@@ -191,8 +231,20 @@ hal_dbg_ch:
  *   On native USB-Serial/JTAG boards (Heltec V4, T3-S3), tracks SOF counter
  *   changes in USB_SERIAL_JTAG_FRAM_NUM (0x60038024) within 3000 ms window.
  * ---------------------------------------------------------------------------- */
+    .section .text.hal_serial_poll, "ax", @progbits
+    .align 4
+    .global hal_serial_poll
+    .type hal_serial_poll, @function
+hal_serial_poll:
+    entry   sp, 16
+    retw.n
+    .size hal_serial_poll, .-hal_serial_poll
+
     .section .text.hal_usb_host_active, "ax", @progbits
     .align 4
+    .global hal_is_ext_powered
+    .type hal_is_ext_powered, @function
+hal_is_ext_powered:
     .global hal_usb_host_active
     .type hal_usb_host_active, @function
 hal_usb_host_active:
@@ -202,8 +254,8 @@ hal_usb_host_active:
     l32i    a4, a4, 0
     bnez    a4, .Luha_no
 1:
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Luha_no
 
     movi    a4, USB_JTAG_BASE

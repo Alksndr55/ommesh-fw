@@ -14,16 +14,36 @@ u8  emu_board_id = EMU_DEFAULT_BOARD;
 u8 g_ui_gps_valid = 0;
 
 #if defined(ARCH_ARM)
-/* board_config[0]=board_id, [26]=I2C SDA (!=0xFF enables bus), [27]=I2C SCL */
-u8 board_config[64] = {
-    EMU_DEFAULT_BOARD, 0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-    0,0,0,0, 0,0,0,0, 0,0, 14, 15
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]      = BOARD_PROMICRO,
+    [BDESC_MCEP_BOARD_ID] = MCEP_BOARD_PROMICRO,
+    [BDESC_DISP_TYPE]     = DISP_TYPE_SSD1306,
+    [BDESC_HW_CAPS + 0]   = (u8)((HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT) & 0xFFu),
+    [BDESC_HW_CAPS + 1]   = (u8)((HW_CAP_DEFAULT_PIN_123456) >> 8),
+    [BDESC_I2C_SDA]       = 14u,
+    [BDESC_I2C_SCL]       = 15u,
 };
 #elif defined(ARCH_XTENSA)
-/* g_board_cfg[0]=board_id, [2]=display_type (1 = I2C0 bus present) */
-u8  g_board_cfg[32] = { EMU_DEFAULT_BOARD, 0, 1 };
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]      = BOARD_HELTEC_V4,
+    [BDESC_MCEP_BOARD_ID] = MCEP_BOARD_HELTEC_V4,
+    [BDESC_DISP_TYPE]     = DISP_TYPE_SSD1306,
+    [BDESC_HW_CAPS + 0]   = (u8)((HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT) & 0xFFu),
+    [BDESC_HW_CAPS + 1]   = (u8)((HW_CAP_OTA_ROLLBACK | HW_CAP_DEFAULT_PIN_123456) >> 8),
+    [BDESC_I2C_SDA]       = 17u,
+    [BDESC_I2C_SCL]       = 18u,
+};
 u32 g_esp_sim_flash_ptr = 0;
 #elif defined(ARCH_RV32)
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]      = BOARD_XIAO_C6,
+    [BDESC_MCEP_BOARD_ID] = MCEP_BOARD_XIAO_C6,
+    [BDESC_DISP_TYPE]     = DISP_TYPE_NONE,
+    [BDESC_HW_CAPS + 0]   = (u8)((HW_CAP_LED | HW_CAP_WIFI) & 0xFFu),
+    [BDESC_HW_CAPS + 1]   = (u8)((HW_CAP_OTA_ROLLBACK | HW_CAP_DEFAULT_PIN_123456) >> 8),
+    [BDESC_I2C_SDA]       = 22u,
+    [BDESC_I2C_SCL]       = 23u,
+};
 u32 g_esp_sim_flash_ptr = 0;
 #endif
 
@@ -55,6 +75,7 @@ void hal_rng_fill(u8 *dst, u32 len) {
 /* ---------- Virtual Timing & ADC HAL ---------- */
 u32 hal_millis(void) { return emu_now_ms; }
 void hal_delay_ms(u32 ms) { emu_now_ms += ms; }
+u32 hal_is_sim(void) { return 0u; }
 u32 hal_read_batt_mv(void) { return emu_batt_mv; }
 i32 hal_read_temp_dC(void) { return emu_temp_dc; }
 void hal_wdt_feed(void) {}
@@ -119,23 +140,12 @@ static u32 emu_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
     return 1u;
 }
 
-#if defined(ARCH_ARM)
-void hal_twim_init(void) {}
-u32  hal_twim_probe(u32 addr) { return emu_i2c_present(addr) ? 0u : 1u; }
-u32  hal_twim_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
-u32  hal_twim_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
-u32  hal_twim_write_read(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
-#elif defined(ARCH_RV32)
-void _rv_i2c_bus_init(void) {}
-u32  _rv_i2c_probe(u32 addr) { return emu_i2c_present(addr) ? 1u : 0u; }
-u32  _rv_i2c_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
-u32  _rv_i2c_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
-u32  _rv_i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
-#elif defined(ARCH_XTENSA)
-u32  _xts_i2c_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
-u32  _xts_i2c_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
-u32  _xts_i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
-#endif
+/* ---------- Unified I2C HAL Mock (all 3 ISAs) ---------- */
+void hal_i2c_init(void) {}
+u32  hal_i2c_probe(u32 addr) { return emu_i2c_present(addr) ? 0u : 1u; }
+u32  hal_i2c_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
+u32  hal_i2c_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
+u32  hal_i2c_write_read(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
 
 /* ---------- Reliable Pipe I/O & Host-Bus Framing ---------- */
 static int read_exact(int fd, u8 *buf, u32 len) {
@@ -250,7 +260,9 @@ void emu_node_init_defaults(u8 *node, const u8 *seed32, const char *name, u8 rol
     node[NODE_OFF_NAME + nlen] = 0;
 
     node[NODE_OFF_ROLE] = role;
-    wr_le16(node + NODE_OFF_FLAGS, (role == MC_ADV_TYPE_REPEATER) ? 1u : 0u);
+    wr_le16(node + NODE_OFF_FLAGS,
+            (u16)(((role == MC_ADV_TYPE_REPEATER) ? 1u : 0u) |
+                  ((u16)MC_DEFAULT_PATH_HASH_MODE << NODE_FLAG_HASH_MODE_SHIFT)));
     node[NODE_OFF_MAX_HOPS] = 16u;
     wr_le16(node + NODE_OFF_BATT_MV, (u16)emu_batt_mv);
     wr_le16(node + NODE_OFF_TEMP_DC, (u16)(i16)emu_temp_dc);
@@ -278,11 +290,7 @@ void emu_apply_config(u8 *node, u8 role, const u8 *cfg, u32 cfg_len) {
     u8 bid = cfg[0];
     if (bid != 0) {
         emu_board_id = bid;
-#if defined(ARCH_ARM)
-        board_config[0] = bid;
-#elif defined(ARCH_XTENSA)
-        g_board_cfg[0] = bid;
-#endif
+        g_board_desc[BDESC_BOARD_ID] = bid;
     }
     u16 bmv = rd_le16(cfg + 1);
     if (bmv != 0) emu_batt_mv = bmv;
@@ -331,10 +339,6 @@ static u32 emu_ota_act(void *c, u32 sz, u32 allow_no_rb) {
     (void)c; (void)sz; (void)allow_no_rb;
     return OTA_ERR_OK;
 }
-#if defined(ARCH_ARM)
-static u32 emu_ota_fmt(void *c) { (void)c; return 0x0009u; }
-#endif
-
 typedef struct {
     u32 (*cap)(void *);
     u32 (*erase)(void *, u32, u32);
@@ -343,25 +347,15 @@ typedef struct {
     u32 (*activate)(void *, u32, u32);
     u32 (*rcap)(void *);
     u32 (*rread)(void *, u32, u8 *, u32);
-#if defined(ARCH_ARM)
-    u32 (*get_format)(void *);
-    u32 nrf_load_addr;
-    u32 nrf_chip_id;
-#else
     u32 format_type;
     u32 chip_id;
     u32 load_addr;
     const char *fw_ver;
-#endif
 } EmuOtaVt;
 
 static const EmuOtaVt g_emu_ota_vt = {
     emu_ota_cap, emu_ota_erase, emu_ota_write, emu_ota_read, emu_ota_act, 0, 0,
-#if defined(ARCH_ARM)
-    emu_ota_fmt, 0, 0
-#else
     0u, 0x0009u, 0u, 0
-#endif
 };
 
 void emu_ota_init(void *ota_sess) {

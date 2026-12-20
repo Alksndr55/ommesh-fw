@@ -1,9 +1,10 @@
 #include "test_harness.h"
+#include "mc_board.h"
 
 extern u32 hal_millis(void);
 extern void RTC1_IRQHandler(void);
 extern volatile u32 rtc1_test_regs[], rtc1_test_epoch;
-const u8 board_config[40] = {0}; /* referenced by unused hal_clock_init */
+const McBoardDesc g_board_desc = {0}; /* referenced by unused hal_clock_init */
 #define COUNTER rtc1_test_regs[0x504u / 4u]
 #define OVERFLOW rtc1_test_regs[0x104u / 4u]
 #define WRAP_MS 16384000u

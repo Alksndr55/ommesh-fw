@@ -95,71 +95,92 @@ void ui_cv_stroke_round(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 col) {
  * ============================================================================ */
 
 static const char *cv_next_glyph(const char *s, const u8 **out_glyph, u32 *out_adv) {
-    u8 b0 = (u8)*s;
-    if (b0 == 0) {
-        *out_glyph = NULL;
-        *out_adv = 0;
-        return s;
-    }
-    s++;
+    while (1) {
+        u8 b0 = (u8)*s;
+        if (b0 == 0) {
+            *out_glyph = NULL;
+            *out_adv = 0;
+            return s;
+        }
+        s++;
 
-    if (b0 == 0xD0u) {
-        u8 b1 = (u8)*s;
-        if (b1 == 0) goto unk;
-        s++;
-        if (b1 == 0x81u) { *out_glyph = k_ui_font_cyr_5x7 + 32u * 5u; *out_adv = 6u; return s; }
-        if (b1 >= 0x90u && b1 <= 0xAFu) {
-            *out_glyph = k_ui_font_cyr_5x7 + (u32)(b1 - 0x90u) * 5u; *out_adv = 6u; return s;
+        if (b0 == 0xD0u) {
+            u8 b1 = (u8)*s;
+            if (b1 == 0) goto unk;
+            s++;
+            if (b1 == 0x81u) { *out_glyph = k_ui_font_cyr_5x7 + 32u * 5u; *out_adv = 6u; return s; }
+            if (b1 >= 0x90u && b1 <= 0xAFu) {
+                *out_glyph = k_ui_font_cyr_5x7 + (u32)(b1 - 0x90u) * 5u; *out_adv = 6u; return s;
+            }
+            if (b1 >= 0xB0u && b1 <= 0xBFu) {
+                *out_glyph = k_ui_font_cyr_lo_5x7 + (u32)(b1 - 0xB0u) * 5u; *out_adv = 6u; return s;
+            }
+            goto unk;
         }
-        if (b1 >= 0xB0u && b1 <= 0xBFu) {
-            *out_glyph = k_ui_font_cyr_lo_5x7 + (u32)(b1 - 0xB0u) * 5u; *out_adv = 6u; return s;
+        if (b0 == 0xD1u) {
+            u8 b1 = (u8)*s;
+            if (b1 == 0) goto unk;
+            s++;
+            if (b1 == 0x91u) { *out_glyph = k_ui_font_cyr_lo_5x7 + 32u * 5u; *out_adv = 6u; return s; }
+            if (b1 >= 0x80u && b1 <= 0x8Fu) {
+                *out_glyph = k_ui_font_cyr_lo_5x7 + (u32)(b1 - 0x80u + 16u) * 5u; *out_adv = 6u; return s;
+            }
+            goto unk;
         }
-        goto unk;
-    }
-    if (b0 == 0xD1u) {
-        u8 b1 = (u8)*s;
-        if (b1 == 0) goto unk;
-        s++;
-        if (b1 == 0x91u) { *out_glyph = k_ui_font_cyr_lo_5x7 + 32u * 5u; *out_adv = 6u; return s; }
-        if (b1 >= 0x80u && b1 <= 0x8Fu) {
-            *out_glyph = k_ui_font_cyr_lo_5x7 + (u32)(b1 - 0x80u + 16u) * 5u; *out_adv = 6u; return s;
+        if (b0 == 0xC2u) {
+            u8 b1 = (u8)*s;
+            if (b1 == 0) goto unk;
+            s++;
+            if (b1 == 0xB7u) { *out_glyph = k_ui_glyph_middot_5x7; *out_adv = 4u; return s; }
+            goto unk;
         }
-        goto unk;
-    }
-    if (b0 == 0xC2u) {
-        u8 b1 = (u8)*s;
-        if (b1 == 0) goto unk;
-        s++;
-        if (b1 == 0xB7u) { *out_glyph = k_ui_glyph_middot_5x7; *out_adv = 4u; return s; }
-        goto unk;
-    }
-    if (b0 == 0xE2u) {
-        for (u32 i = 0; i < 2 && (((u8)*s) & 0xC0u) == 0x80u; i++) s++;
-        *out_glyph = k_ui_glyph_middot_5x7;
-        *out_adv = 4u;
-        return s;
-    }
-    if (b0 >= 0xF0u && b0 <= 0xF7u) {
-        for (u32 i = 0; i < 3 && (((u8)*s) & 0xC0u) == 0x80u; i++) s++;
-        *out_glyph = k_ui_glyph_flame_5x7;
+        if (b0 == 0xE2u) {
+            u8 b1 = (u8)s[0];
+            u8 b2 = b1 ? (u8)s[1] : 0u;
+            for (u32 i = 0; i < 2 && (((u8)*s) & 0xC0u) == 0x80u; i++) s++;
+            /* Skip invisible zero-width joiners/spaces (U+200B..U+200D) */
+            if (b1 == 0x80u && b2 >= 0x8Bu && b2 <= 0x8Du) continue;
+            /* Horizontal ellipsis U+2026 */
+            if (b1 == 0x80u && b2 == 0xA6u) {
+                *out_glyph = k_ui_glyph_ellipsis_5x7;
+                *out_adv = 6u;
+                return s;
+            }
+            *out_glyph = k_ui_glyph_middot_5x7;
+            *out_adv = 4u;
+            return s;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF7u) {
+            u8 b1 = (u8)s[0];
+            u8 b2 = b1 ? (u8)s[1] : 0u;
+            u8 b3 = (b1 && b2) ? (u8)s[2] : 0u;
+            for (u32 i = 0; i < 3 && (((u8)*s) & 0xC0u) == 0x80u; i++) s++;
+            /* Skip emoji skin-tone modifiers (U+1F3FB..U+1F3FF) */
+            if (b0 == 0xF0u && b1 == 0x9Fu && b2 == 0x8Fu && b3 >= 0xBBu && b3 <= 0xBFu) continue;
+            *out_glyph = k_ui_glyph_flame_5x7;
+            *out_adv = 6u;
+            return s;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            u8 b1 = (u8)s[0];
+            u8 b2 = b1 ? (u8)s[1] : 0u;
+            for (u32 i = 0; i < 2 && (((u8)*s) & 0xC0u) == 0x80u; i++) s++;
+            /* Skip Unicode variation selectors U+FE0E / U+FE0F */
+            if (b0 == 0xEFu && b1 == 0xB8u && (b2 == 0x8Eu || b2 == 0x8Fu)) continue;
+            goto unk;
+        }
+        if (b0 >= 0x20u && b0 <= 0x7Eu) {
+            u32 adv = (b0 == ' ' || b0 == '.' || b0 == ':' || b0 == '!' || b0 == ',') ? 4u : 6u;
+            *out_glyph = k_ui_font_ascii_5x7 + (u32)(b0 - 0x20u) * 5u;
+            *out_adv = adv;
+            return s;
+        }
+
+    unk:
+        *out_glyph = k_ui_font_ascii_5x7 + 31u * 5u; /* '?' */
         *out_adv = 6u;
         return s;
     }
-    if (b0 >= 0xE0u && b0 <= 0xEFu) {
-        for (u32 i = 0; i < 2 && (((u8)*s) & 0xC0u) == 0x80u; i++) s++;
-        goto unk;
-    }
-    if (b0 >= 0x20u && b0 <= 0x7Eu) {
-        u32 adv = (b0 == ' ' || b0 == '.' || b0 == ':' || b0 == '!' || b0 == ',') ? 4u : 6u;
-        *out_glyph = k_ui_font_ascii_5x7 + (u32)(b0 - 0x20u) * 5u;
-        *out_adv = adv;
-        return s;
-    }
-
-unk:
-    *out_glyph = k_ui_font_ascii_5x7 + 31u * 5u; /* '?' */
-    *out_adv = 6u;
-    return s;
 }
 
 u32 ui_cv_utf8_width(const char *s, u32 scale) {
@@ -267,13 +288,16 @@ void ui_cv_kv_row(CvCtx *ctx, i32 x0, i32 x1, i32 y, const char *lbl, const char
     ctx->xmax = saved;
 }
 
-u32 ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w,
-                       u32 line_step, u32 max_lines, const char *text) {
-    char line_buf[100];
+static u32 cv_wrap_core(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 sc,
+                        u32 line_step, u32 max_lines, const char *text,
+                        u32 add_ellipsis, u32 *out_overflow, const char **out_next) {
+    char line_buf[128];
     u32 line_idx = 0;
-    if (!text) return 0;
+    if (out_overflow) *out_overflow = 0u;
+    if (out_next) *out_next = NULL;
+    if (!text) return 0u;
+    if (sc == 0u) sc = 1u;
 
-    u32 sc = ctx->scale ? ctx->scale : 1u;
     while (line_idx < max_lines) {
         while (*text == ' ' || *text == '\r') text++;
         if (*text == '\0') break;
@@ -307,6 +331,11 @@ u32 ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w,
             const u8 *g = NULL;
             u32 adv = 0;
             const char *np = cv_next_glyph(scan, &g, &adv);
+            if (!g) {
+                end_p = scan;
+                next_start = scan;
+                break;
+            }
             i32 right_edge = cur_w + (i32)((adv - 1u) * sc);
             if (right_edge > max_w) {
                 if (line_idx + 1u < max_lines && last_sp != NULL) {
@@ -323,23 +352,75 @@ u32 ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w,
             scan = np;
         }
 
-        u32 len = (u32)(end_p - text);
-        if (len > 96u) len = 96u;
-        memcpy(line_buf, text, len);
-        line_buf[len] = '\0';
+        const char *rem = next_start;
+        while (*rem == ' ' || *rem == '\r' || *rem == '\n') rem++;
+        u32 has_more = (*rem != '\0') ? 1u : 0u;
 
-        u16 saved = ctx->xmax;
-        i32 lim = x + max_w;
-        if (lim > (i32)ctx->w) lim = (i32)ctx->w;
-        ctx->xmax = (u16)lim;
-        ui_cv_text_fg(ctx, x, y, line_buf);
-        ctx->xmax = saved;
+        if (ctx) {
+            u32 len = (u32)(end_p - text);
+            if (len > 120u) len = 120u;
+            memcpy(line_buf, text, len);
+            line_buf[len] = '\0';
+
+            if (add_ellipsis && line_idx + 1u == max_lines && has_more) {
+                u32 ell_w = ui_cv_utf8_width("...", sc);
+                while (len > 0u) {
+                    u32 w = ui_cv_utf8_width(line_buf, sc);
+                    if (w + ell_w + sc <= (u32)max_w) break;
+                    len--;
+                    while (len > 0u && (((u8)line_buf[len]) & 0xC0u) == 0x80u) len--;
+                    line_buf[len] = '\0';
+                }
+                while (len > 0u && line_buf[len - 1u] == ' ') line_buf[--len] = '\0';
+                line_buf[len++] = '.';
+                line_buf[len++] = '.';
+                line_buf[len++] = '.';
+                line_buf[len] = '\0';
+            }
+
+            u16 saved = ctx->xmax;
+            i32 lim = x + max_w;
+            if (lim > (i32)ctx->w) lim = (i32)ctx->w;
+            ctx->xmax = (u16)lim;
+            ui_cv_text_fg(ctx, x, y, line_buf);
+            ctx->xmax = saved;
+        }
 
         y += (i32)line_step;
         text = next_start;
         line_idx++;
     }
+
+    while (*text == ' ' || *text == '\r' || *text == '\n') text++;
+    if (*text != '\0') {
+        if (out_overflow) *out_overflow = 1u;
+        if (out_next) *out_next = text;
+    }
     return line_idx;
+}
+
+u32 ui_cv_draw_wrapped_page(CvCtx *ctx, i32 x, i32 y, i32 max_w,
+                            u32 line_step, u32 max_lines, const char *text,
+                            u32 add_ellipsis, const char **out_next) {
+    u32 sc = (ctx && ctx->scale) ? (u32)ctx->scale : 1u;
+    return cv_wrap_core(ctx, x, y, max_w, sc, line_step, max_lines, text, add_ellipsis, NULL, out_next);
+}
+
+u32 ui_cv_draw_wrapped_ex(CvCtx *ctx, i32 x, i32 y, i32 max_w,
+                          u32 line_step, u32 max_lines, const char *text,
+                          u32 add_ellipsis) {
+    return ui_cv_draw_wrapped_page(ctx, x, y, max_w, line_step, max_lines, text, add_ellipsis, NULL);
+}
+
+u32 ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w,
+                       u32 line_step, u32 max_lines, const char *text) {
+    return ui_cv_draw_wrapped_ex(ctx, x, y, max_w, line_step, max_lines, text, 0u);
+}
+
+u32 ui_cv_fits_wrapped(const char *text, i32 max_w, u32 scale, u32 max_lines) {
+    u32 ovf = 0u;
+    cv_wrap_core(NULL, 0, 0, max_w, scale, 0u, max_lines, text, 0u, &ovf, NULL);
+    return ovf ? 0u : 1u;
 }
 
 /* ============================================================================
@@ -544,26 +625,82 @@ static char *ui_fmt_permille_pct(char *p, u32 val) {
     return p;
 }
 
-char *ui_fmt_msg_ts(char *p, const NodeState *node, u32 msg_ts) {
-    if (msg_ts == 0 || node->rtc_sec == 0 || node->rtc_sec < msg_ts) {
+static char *ui_fmt_day_mon(char *p, u32 unix_day) {
+    /* Howard Hinnant civil-from-days using 32-bit unsigned mc_udiv32 only */
+    u32 z   = unix_day + 719468u;
+    u32 era = mc_udiv32(z, 146097u);
+    u32 doe = z - era * 146097u;
+    u32 yoe = mc_udiv32(doe - mc_udiv32(doe, 1460u) + mc_udiv32(doe, 36524u)
+                        - mc_udiv32(doe, 146096u), 365u);
+    u32 doy = doe - (365u * yoe + (yoe >> 2) - mc_udiv32(yoe, 100u));
+    u32 mp  = mc_udiv32(5u * doy + 2u, 153u);
+    u32 day = doy - mc_udiv32(153u * mp + 2u, 5u) + 1u;
+    u32 mon = (mp < 10u) ? (mp + 3u) : (mp - 9u);
+    p = ui_fmt_2d(p, day);
+    *p++ = '.';
+    return ui_fmt_2d(p, mon);
+}
+
+char *ui_fmt_msg_ts_ex(char *p, const NodeState *node, u32 msg_ts, u32 compact) {
+    if (msg_ts >= 1735689600u) { /* >= 2025-01-01 UTC: real Unix clock -> HH:MM or DD.MM HH:MM */
+        const i32 *tzp = (const i32 *)mc_weak_ptr((void *)&g_comp_tz_sec);
+        i32 tz = tzp ? *tzp : 0;
+        u32 loc_msg = (tz >= 0) ? (msg_ts + (u32)tz) : (msg_ts - (u32)(-tz));
+        u32 tod = 0u;
+        u32 msg_day = mc_udivmod32(loc_msg, 86400u, &tod);
+        u32 same_day = 1u;
+        if (node && node->rtc_sec >= 1735689600u) {
+            u32 loc_now = (tz >= 0) ? (node->rtc_sec + (u32)tz) : (node->rtc_sec - (u32)(-tz));
+            u32 now_day = mc_udiv32(loc_now, 86400u);
+            same_day = (msg_day == now_day) ? 1u : 0u;
+        }
+        if (!same_day) {
+            p = ui_fmt_day_mon(p, msg_day);
+            if (compact) return p;
+            *p++ = ' ';
+        }
+        u32 rem = 0u;
+        u32 hh = mc_udivmod32(tod, 3600u, &rem);
+        u32 mm = mc_udiv32(rem, 60u);
+        p = ui_fmt_2d(p, hh);
+        *p++ = ':';
+        return ui_fmt_2d(p, mm);
+    }
+    if (msg_ts == 0u || !node || node->rtc_sec == 0u || node->rtc_sec < msg_ts) {
+        *p = '\0';
+        return p;
+    }
+    /* If clock was synced after an unsynced message arrived, do not subtract
+     * mismatched epochs (which would turn a fresh message into a multi-year age). */
+    if (node->rtc_sec >= 1735689600u) {
         *p = '\0';
         return p;
     }
     u32 diff = node->rtc_sec - msg_ts;
+    if (diff >= 86400u * 365u) {
+        *p = '\0';
+        return p;
+    }
     if (diff < 60u) return ui_fmt_cstr(p, "<1\xD0\xBC"); /* <1м */
+    if (compact) *p++ = '-';
     if (diff < 3600u) {
         p = ui_fmt_u32(p, mc_udiv32(diff, 60u));
-        return ui_fmt_cstr(p, "\xD0\xBC");
+        return ui_fmt_cstr(p, compact ? "\xD0\xBC" : "\xD0\xBC \xD0\xBD\xD0\xB0\xD0\xB7\xD0\xB0\xD0\xB4");
     }
     if (diff < 86400u) {
         p = ui_fmt_u32(p, mc_udiv32(diff, 3600u));
-        return ui_fmt_cstr(p, "\xD1\x87");
+        return ui_fmt_cstr(p, compact ? "\xD1\x87" : "\xD1\x87 \xD0\xBD\xD0\xB0\xD0\xB7\xD0\xB0\xD0\xB4");
     }
     p = ui_fmt_u32(p, mc_udiv32(diff, 86400u));
-    return ui_fmt_cstr(p, "\xD0\xB4");
+    return ui_fmt_cstr(p, compact ? "\xD0\xB4" : "\xD0\xB4 \xD0\xBD\xD0\xB0\xD0\xB7\xD0\xB0\xD0\xB4");
+}
+
+char *ui_fmt_msg_ts(char *p, const NodeState *node, u32 msg_ts) {
+    return ui_fmt_msg_ts_ex(p, node, msg_ts, 0u);
 }
 
 u32 ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 *out_ts) {
+#if !defined(ROLE_REPEATER)
     u32 *cnt_p = (u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
     u8  *ring  = (u8 *)mc_weak_ptr((void *)g_ui_msg_ring);
     if (cnt_p && ring) {
@@ -589,12 +726,17 @@ u32 ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 *o
     *out_from = lfrm ? (const char *)lfrm : "";
     *out_ts = lts ? *lts : 0u;
     return 1;
+#else
+    (void)age_idx; (void)out_from; (void)out_text; (void)out_ts;
+    return 0;
+#endif
 }
 
 void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, u32 wide) {
     const u8 *nbr = (const u8 *)&node->neighbors[idx];
     const char *name = NULL;
 
+#if !defined(ROLE_REPEATER)
     u32 *ccnt_p = (u32 *)mc_weak_ptr((void *)&g_comp_contact_cnt);
     u8  *carr   = (u8 *)mc_weak_ptr((void *)g_comp_contacts);
     if (ccnt_p && carr) {
@@ -608,6 +750,7 @@ void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, 
             }
         }
     }
+#endif
     if (!name && nbr[40] != 0) name = (const char *)(nbr + 40);
 
     if (name) {
@@ -686,19 +829,23 @@ u32 ui_gps_info(const NodeState *node, char *status_buf) {
         ui_fmt_cstr(status_buf, "GPS \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB"); /* GPS выкл */
         return 2;
     }
-    if ((node->lat_udeg | node->lon_udeg | (i32)valid) == 0) {
-        ui_fmt_cstr(status_buf, "\xD0\x9F\xD0\xBE\xD0\xB8\xD1\x81\xD0\xBA..."); /* Поиск... */
-        return 0;
+    if (valid == 1u) {
+        const u8 *sp = (const u8 *)mc_weak_ptr((void *)&g_ui_gps_sats);
+        u32 sats = sp ? (u32)(*sp) : 0u;
+        if (sats != 0) {
+            char *p = ui_fmt_u32(status_buf, sats);
+            ui_fmt_cstr(p, " \xD1\x81\xD0\xBF\xD1\x83\xD1\x82\xD0\xBD. \xC2\xB7 3D"); /*  спутн. · 3D */
+        } else {
+            ui_fmt_cstr(status_buf, "\xD0\xA4\xD0\xB8\xD0\xBA\xD1\x81 3D"); /* Фикс 3D */
+        }
+        return 1;
     }
-    const u8 *sp = (const u8 *)mc_weak_ptr((void *)&g_ui_gps_sats);
-    u32 sats = sp ? (u32)(*sp) : 0u;
-    if (sats != 0) {
-        char *p = ui_fmt_u32(status_buf, sats);
-        ui_fmt_cstr(p, " \xD1\x81\xD0\xBF\xD1\x83\xD1\x82\xD0\xBD. \xC2\xB7 3D"); /*  спутн. · 3D */
-    } else {
-        ui_fmt_cstr(status_buf, "\xD0\xA4\xD0\xB8\xD0\xBA\xD1\x81 3D"); /* Фикс 3D */
+    if ((node->lat_udeg | node->lon_udeg) != 0) {
+        ui_fmt_cstr(status_buf, "\xD0\x9F\xD0\xBE\xD0\xB8\xD1\x81\xD0\xBA (\xD0\xBF\xD0\xBE\xD1\x81\xD0\xBB.)"); /* Поиск (посл.) */
+        return 3;
     }
-    return 1;
+    ui_fmt_cstr(status_buf, "\xD0\x9F\xD0\xBE\xD0\xB8\xD1\x81\xD0\xBA..."); /* Поиск... */
+    return 0;
 }
 
 const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char **ver_out) {
@@ -726,7 +873,27 @@ const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char
     }
 }
 
+u32 mc_ui_ota_page_action(void) {
+#if !defined(ROLE_REPEATER)
+    const u32 *os_p = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
+    u8 os = os_p ? (u8)(*os_p) : (u8)OTA_UI_IDLE;
+    if (os == (u8)OTA_UI_READY) return UI_OTA_ACT_INSTALL;
+    const u32 *tp = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
+    if (os != (u8)OTA_UI_IDLE || (tp && *tp != 0u)) return UI_OTA_ACT_DISABLED;
+
+    u32 (*ready_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_fwpull_is_ready);
+    if (ready_fn && ready_fn() != 0u) return UI_OTA_ACT_INSTALL;
+
+    const u8 *cp = (const u8 *)mc_weak_ptr((void *)&g_ui_ota_chk);
+    if (cp && *cp == (u8)OTA_CHK_CHECKING) return UI_OTA_ACT_DISABLED;
+    return UI_OTA_ACT_CHECK;
+#else
+    return UI_OTA_ACT_DISABLED;
+#endif
+}
+
 u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **out_right) {
+#if !defined(ROLE_REPEATER)
     const u8 *cp = (const u8 *)mc_weak_ptr((void *)&g_ui_ota_chk);
     u8 chk = cp ? *cp : 0u;
     const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
@@ -734,12 +901,12 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
     const u8 *vp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_ver);
     const char *ver = (vp && vp[0]) ? (const char *)vp : NULL;
 
-    u32 (*ready_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_fwpull_is_ready);
-    if (ready_fn && ready_fn() != 0u) {
+    u32 act = mc_ui_ota_page_action();
+    if (act == UI_OTA_ACT_INSTALL) {
         *out_top = "\xD0\x93\xD0\xBE\xD1\x82\xD0\xBE\xD0\xB2\xD0\xBE OTA"; /* Готово OTA */
         *out_left = "\xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F"; /* Новая */
         *out_right = ver ? ver : "OTA";
-        return 2;
+        return UI_OTA_ACT_INSTALL;
     }
 
     switch (chk) {
@@ -794,11 +961,19 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
             *out_right = NULL;
             return 1;
     }
+#else
+    *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9";
+    *out_left = NULL;
+    *out_right = NULL;
+    return 1;
+#endif
 }
 
 const char *ui_adv_comp_sub(void) {
+#if !defined(ROLE_REPEATER)
     const u8 *fp = (const u8 *)mc_weak_ptr((void *)&g_ui_adv_feedback);
     if (fp && *fp != 0) return "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xBE!"; /* Отправлено! */
+#endif
     return "0 \xD1\x85\xD0\xBE\xD0\xBF\xD0\xBE\xD0\xB2"; /* 0 хопов */
 }
 
@@ -826,12 +1001,18 @@ const char *ui_resolve_title(const NodeState *node, u32 is_comp, u32 page_idx) {
     if (page_idx == UI_PAGE_BLE_PIN)    return "Bluetooth \xC2\xB7 PIN";
     if (page_idx == UI_PAGE_OTA_STATUS) return "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
     if (page_idx == 0 && node->node_name[0] != '\0') return (const char *)node->node_name;
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         return (page_idx < UI_COMP_PAGES) ? k_ui_comp_titles[page_idx]
                                           : "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
     }
+#endif
+#if !defined(ROLE_COMPANION)
     return (page_idx < UI_RPTR_PAGES) ? k_ui_rptr_titles[page_idx]
                                       : "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
+#else
+    return "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
+#endif
 }
 
 void ui_fmt_home_clock(char *dst, const NodeState *node) {
@@ -842,8 +1023,12 @@ void ui_fmt_home_clock(char *dst, const NodeState *node) {
 
     u32 tod = 0;
     mc_udivmod32(rtc, 86400u, &tod);
+#if !defined(ROLE_REPEATER)
     const i32 *tzp = (const i32 *)mc_weak_ptr((void *)&g_comp_tz_sec);
     i32 t = (i32)tod + (tzp ? *tzp : 0);
+#else
+    i32 t = (i32)tod;
+#endif
     if (t < 0) t += 86400;
     if (t >= 86400) t -= 86400;
 

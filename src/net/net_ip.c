@@ -151,17 +151,26 @@ u32 mc_net_build_dhcp(NetState *net, u32 msg_type, u8 *eth_out) {
     memset(dhcp, 0, sizeof(dhcp));
     dhcp[0] = 1u; dhcp[1] = 1u; dhcp[2] = 6u;
     mc_wr_le32(dhcp + 4u, net->dhcp_xid);
-    dhcp[10] = 0x80u;
+    u32 is_renew = (msg_type == (u32)DHCP_MSG_REQUEST &&
+                    net->dhcp_state == (u8)DHCP_ST_BOUND && net->ip != 0u) ? 1u : 0u;
+    if (is_renew) {
+        mc_wr_le32(dhcp + 12u, net->ip); /* ciaddr */
+        dhcp[10] = (net->dhcp_renewing == 1u && net->dhcp_srv != 0u) ? 0x00u : 0x80u;
+    } else {
+        dhcp[10] = 0x80u;
+    }
     memcpy(dhcp + 28u, net->mac, 6u);
     memcpy(dhcp + 236u, k_dhcp_magic, 4u);
     dhcp[240] = 53u; dhcp[241] = 1u; dhcp[242] = (u8)msg_type;
     u8 *p = dhcp + 243u;
-    if (msg_type == (u32)DHCP_MSG_REQUEST) {
+    if (msg_type == (u32)DHCP_MSG_REQUEST && !is_renew) {
         p[0] = 50u; p[1] = 4u; mc_wr_le32(p + 2u, net->dhcp_offer); p += 6u;
         p[0] = 54u; p[1] = 4u; mc_wr_le32(p + 2u, net->dhcp_srv);   p += 6u;
     }
-    p[0] = 55u; p[1] = 3u; p[2] = 1u; p[3] = 3u; p[4] = 6u; p[5] = 255u;
-    return mc_net_build_udp(net, k_eth_bcast, 0xFFFFFFFFu,
+    p[0] = 55u; p[1] = 4u; p[2] = 1u; p[3] = 3u; p[4] = 6u; p[5] = 51u; p[6] = 255u;
+    const u8 *dmac = (is_renew && net->dhcp_renewing == 1u && net->dhcp_srv != 0u) ? 0 : k_eth_bcast;
+    u32       dip  = (is_renew && net->dhcp_renewing == 1u && net->dhcp_srv != 0u) ? net->dhcp_srv : 0xFFFFFFFFu;
+    return mc_net_build_udp(net, dmac, dip,
                             (u32)UDP_PORT_DHCP_CLI, (u32)UDP_PORT_DHCP_SRV,
                             dhcp, sizeof(dhcp), eth_out);
 }
@@ -222,7 +231,8 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
     u16 etype = mc_rd_be16(eth + 12u);
     if (etype == (u16)ETHERTYPE_ARP) {
         if (len < (u32)(ETH_HDR_LEN + ARP_PKT_LEN)) return 0;
-        mc_net_arp_update(net, mc_rd_le32(eth + 28u), eth + 22u);
+        u32 arp_sip = mc_rd_le32(eth + 28u);
+        if (arp_sip != 0u) mc_net_arp_update(net, arp_sip, eth + 22u);
         if (mc_rd_be16(eth + 20u) != (u16)ARP_OP_REQUEST) return 0;
         if (net->ip == 0u || mc_rd_le32(eth + 38u) != net->ip) return 0;
 
@@ -243,9 +253,14 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
 
     u32 src_ip = mc_rd_le32(eth + 26u);
     u32 dst_ip = mc_rd_le32(eth + 30u);
-    if (src_ip != 0u &&
-        (src_ip == net->gw || src_ip == net->dns || (net->ip != 0u && dst_ip == net->ip))) {
-        mc_net_arp_update(net, src_ip, eth + 6u);
+    if (src_ip != 0u) {
+        /* Only learn ARP for gateway or same-subnet LAN peers (never pollute table with remote Internet IPs) */
+        u32 on_subnet = (net->mask == 0u || net->ip == 0u ||
+                         (src_ip & net->mask) == (net->ip & net->mask)) ? 1u : 0u;
+        if (src_ip == net->gw ||
+            (on_subnet && (src_ip == net->dns || (net->ip != 0u && dst_ip == net->ip)))) {
+            mc_net_arp_update(net, src_ip, eth + 6u);
+        }
     }
 
     u8 proto = eth[23];
@@ -271,7 +286,9 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
 
         if (dport == (u16)UDP_PORT_DHCP_CLI) {
             if (len < 42u + 244u || mc_rd_le32(eth + 46u) != net->dhcp_xid) return 0;
-            u8 msg_type = 0u;
+            u8  msg_type = 0u;
+            u32 opt_mask = 0u, opt_gw = 0u, opt_dns = 0u, opt_srv = 0u, opt_lease = 0u;
+            u8  has_mask = 0u, has_gw = 0u, has_dns = 0u, has_srv = 0u, has_lease = 0u;
             const u8 *p = eth + 282u, *end = eth + len;
             while (p < end) {
                 u8 opt = *p;
@@ -281,21 +298,51 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
                 u8 olen = p[1];
                 if (p + 2u + olen > end) break;
                 if (opt == 53u && olen >= 1u)      msg_type = p[2];
-                else if (opt == 1u && olen >= 4u)  net->mask     = mc_rd_le32(p + 2u);
-                else if (opt == 3u && olen >= 4u)  net->gw       = mc_rd_le32(p + 2u);
-                else if (opt == 6u && olen >= 4u)  net->dns      = mc_rd_le32(p + 2u);
-                else if (opt == 54u && olen >= 4u) net->dhcp_srv = mc_rd_le32(p + 2u);
+                else if (opt == 1u  && olen >= 4u) { opt_mask  = mc_rd_le32(p + 2u); has_mask  = 1u; }
+                else if (opt == 3u  && olen >= 4u) { opt_gw    = mc_rd_le32(p + 2u); has_gw    = 1u; }
+                else if (opt == 6u  && olen >= 4u) { opt_dns   = mc_rd_le32(p + 2u); has_dns   = 1u; }
+                else if (opt == 51u && olen >= 4u) { opt_lease = mc_rd_be32(p + 2u); has_lease = 1u; }
+                else if (opt == 54u && olen >= 4u) { opt_srv   = mc_rd_le32(p + 2u); has_srv   = 1u; }
                 p += 2u + olen;
             }
             if (msg_type == (u8)DHCP_MSG_OFFER) {
+                if (net->dhcp_state != (u8)DHCP_ST_DISCOVER) return 0;
+                if (has_mask) net->mask     = opt_mask;
+                if (has_gw)   net->gw       = opt_gw;
+                if (has_dns)  net->dns      = opt_dns;
+                if (has_srv)  net->dhcp_srv = opt_srv;
                 net->dhcp_offer = mc_rd_le32(eth + 58u);
                 net->dhcp_state = (u8)DHCP_ST_REQUEST;
                 *tx_len_out = mc_net_build_dhcp(net, (u32)DHCP_MSG_REQUEST, tx_out);
                 return 3;
             }
             if (msg_type == (u8)DHCP_MSG_ACK) {
-                net->ip         = mc_rd_le32(eth + 58u);
-                net->dhcp_state = (u8)DHCP_ST_BOUND;
+                if (net->dhcp_state != (u8)DHCP_ST_REQUEST &&
+                    !(net->dhcp_state == (u8)DHCP_ST_BOUND && net->dhcp_renewing != 0u)) {
+                    return 0;
+                }
+                if (has_mask)  net->mask           = opt_mask;
+                if (has_gw)    net->gw             = opt_gw;
+                if (has_dns)   net->dns            = opt_dns;
+                if (has_srv)   net->dhcp_srv       = opt_srv;
+                if (has_lease) net->dhcp_lease_sec = opt_lease;
+                net->ip            = mc_rd_le32(eth + 58u);
+                net->dhcp_state    = (u8)DHCP_ST_BOUND;
+                net->dhcp_bound_ms = now_ms ? now_ms : 1u;
+                net->dhcp_renewing = 0u;
+                return 3;
+            }
+            if (msg_type == 6u /* DHCP_MSG_NAK */) {
+                if (net->dhcp_state != (u8)DHCP_ST_REQUEST &&
+                    !(net->dhcp_state == (u8)DHCP_ST_BOUND && net->dhcp_renewing != 0u)) {
+                    return 0;
+                }
+                net->ip             = 0u;
+                net->dhcp_state     = (u8)DHCP_ST_DISCOVER;
+                net->dhcp_renewing  = 0u;
+                net->dhcp_lease_sec = 0u;
+                net->dhcp_bound_ms  = 0u;
+                net->dhcp_xid++;
                 return 3;
             }
             return 0;
@@ -346,8 +393,13 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
         }
 
         if (sport == (u16)UDP_PORT_DNS) {
-            if (len < 42u + 28u || mc_rd_be16(eth + 42u) != net->dns_xid) return 0;
-            if (mc_rd_be16(eth + 48u) == 0u) return 0;
+            if (len < 42u + 12u || mc_rd_be16(eth + 42u) != net->dns_xid) return 0;
+            if ((eth[45] & 0x0Fu) != 0u) {
+                /* DNS error RCODE (NXDOMAIN/SERVFAIL/REFUSED) -> fast-fail */
+                net->dns_status = 3u;
+                return 3;
+            }
+            if (len < 42u + 28u || mc_rd_be16(eth + 48u) == 0u) return 0;
             const u8 *p = eth + 54u, *end = eth + len;
             while (p < end && *p != 0u) {
                 if ((*p & 0xC0u) == 0xC0u) { p += 2u; goto dns_q_done; }

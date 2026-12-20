@@ -46,7 +46,14 @@
     .equ RTC1_IRQ_BIT,          (1 << 17)
     .equ FPU_IRQ_BIT,           (1 << 6)  /* nRF52840 IRQ 38 = FPU (38 - 32 = 6) */
 
-    .equ BCFG_LFCLK_SRC,        38
+    .include "board_desc_consts.inc"
+
+    .weak usbd_rx_head
+    .weak usbd_rx_tail
+    .weak sd_evt_pending
+    .weak hal_radio_irq
+    .weak hal_gpio_read
+    .weak g_board_desc
 
     .bss
     .align 2
@@ -57,7 +64,7 @@ rtc1_ms_epoch:
 
 /* ----------------------------------------------------------------------------
  * void hal_clock_init()
- * Enables DC/DC, starts HFCLK (32 MHz XTAL) and LFCLK (XTAL/RC per board_config),
+ * Enables DC/DC, starts HFCLK (32 MHz XTAL) and LFCLK (XTAL/RC per g_board_desc),
  * and starts RTC1 at 1024 Hz (prescaler = 31) with overflow IRQ enabled.
  * ---------------------------------------------------------------------------- */
     .global hal_clock_init
@@ -90,8 +97,8 @@ hal_clock_init:
     /* Stop LFCLK before modifying LFCLKSRC (nRF52840 PS §5.4.2.3), then start */
     movs    r0, #1
     str     r0, [r4, #CLK_TASKS_LFCLKSTOP]
-    ldr     r5, =board_config
-    ldrb    r0, [r5, #BCFG_LFCLK_SRC]
+    ldr     r5, =g_board_desc
+    ldrb    r0, [r5, #BDESC_LFCLK_SRC]
     str     r0, [r4, #CLK_LFCLKSRC]
     movs    r0, #0
     str     r0, [r4, #CLK_EVENTS_LFSTARTED]
@@ -278,6 +285,26 @@ hal_wdt_arm_20s:
     bx      lr
     .size hal_wdt_arm_20s, . - hal_wdt_arm_20s
 
+/* void hal_wdt_disable(void) — no-op on nRF52840 (WDT cannot be stopped once armed) */
+    .section .text.hal_wdt_disable, "ax", %progbits
+    .global hal_wdt_disable
+    .type hal_wdt_disable, %function
+    .thumb_func
+hal_wdt_disable:
+    bx      lr
+    .size hal_wdt_disable, . - hal_wdt_disable
+
+/* u32 hal_woke_from_low_batt(void) — ARM System ON WFE returns directly (always 0) */
+    .section .text.hal_woke_from_low_batt, "ax", %progbits
+    .global hal_woke_from_low_batt
+    .type hal_woke_from_low_batt, %function
+    .thumb_func
+hal_woke_from_low_batt:
+    movs    r0, #0
+    bx      lr
+    .size hal_woke_from_low_batt, . - hal_woke_from_low_batt
+    .text
+
 
 /* ----------------------------------------------------------------------------
  * void hal_sleep_wfe()
@@ -311,6 +338,14 @@ hal_sleep_wfe:
  *   - Re-arms default 10ms RTC1->CC0 on exit so normal hal_sleep_wfe never stalls
  *   - Returns elapsed ms slept
  * ---------------------------------------------------------------------------- */
+    .global hal_idle_sleep_ms
+    .type hal_idle_sleep_ms, %function
+    .thumb_func
+hal_idle_sleep_ms:
+    .global hal_idle_yield_ms
+    .type hal_idle_yield_ms, %function
+    .thumb_func
+hal_idle_yield_ms:
     .global hal_sleep_wfe_ms
     .type hal_sleep_wfe_ms, %function
     .thumb_func
@@ -350,9 +385,47 @@ hal_sleep_wfe_ms:
     sev
     wfe
 
+    /* Race-free check AFTER sev;wfe and BEFORE WFE: if USB RX, SoftDevice BLE,
+     * LoRa DIO1, or BTN arrived since app_main polled them, skip WFE immediately. */
+    ldr     r0, =usbd_rx_head
+    ldr     r1, =usbd_rx_tail
+    cmp     r0, #0
+    beq     1f
+    cmp     r1, #0
+    beq     1f
+    ldr     r0, [r0]
+    ldr     r1, [r1]
+    cmp     r0, r1
+    bne     .Lsms_wake
+1:  ldr     r0, =sd_evt_pending
+    cmp     r0, #0
+    beq     2f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lsms_wake
+2:  ldr     r0, =hal_radio_irq
+    cmp     r0, #0
+    beq     3f
+    bl      hal_radio_irq
+    cmp     r0, #0
+    bne     .Lsms_wake
+3:  ldr     r0, =g_board_desc
+    ldr     r1, =hal_gpio_read
+    cmp     r0, #0
+    beq     4f
+    cmp     r1, #0
+    beq     4f
+    ldrb    r0, [r0, #BDESC_BTN_PIN]
+    cmp     r0, #0xFF
+    beq     4f
+    bl      hal_gpio_read
+    cmp     r0, #0
+    beq     .Lsms_wake
+4:
     /* Enter System ON WFE with Errata 87 FPU pending clear */
     bl      hal_sleep_wfe
 
+.Lsms_wake:
     /* Restore default ~10ms RTC1->CC0 cadence after wake */
     movs    r0, #0
     str     r0, [r6, #RTC_EVENTS_COMPARE0]

@@ -8,18 +8,14 @@
  * Opt-in: until configured, receiving an ordinary DM does nothing. */
 u8 mc_alert_config[MC_ALERT_CFG_LEN] = {0, 0, 0, 255, 255, 255, 255};
 static u8 native_store, committed, pending, tx_led, alert_led;
-#ifdef MC_ALERT_TINY
 u16 mc_alert_repeat_minutes = 15u;
 static u8 repeat_saved, repeat_armed, repeat_playing;
 static u32 repeat_at;
-#endif
 static struct {
     u32 start;
-#ifdef MC_ALERT_TINY
     u32 tiny_at; /* independent timestamp when external LED is still playing */
 #if !MC_ALERT_HW_SEQ
     u8 tiny_phase;
-#endif
 #endif
     u8 led, tone, count, last_edge;
 } seq;
@@ -27,24 +23,21 @@ static struct {
 static int valid(const u8 *p) {
     u16 from = mc_rd_le16(p + 3), to = mc_rd_le16(p + 5);
     if (p[0] > MC_ALERT_MAX_LAYOUT || p[1] > 2u || p[2] > 2u) return 0;
-    if (p[1] && !(MC_ALERT_OUTPUTS & (1u << p[1]))) return 0;
+    if (p[1] && !(mc_alert_outputs() & (1u << p[1]))) return 0;
     return (from == 0xffffu && to == 0xffffu) || (from < 1440u && to < 1440u && from != to);
 }
 
 void mc_alert_store_native(u8 yes) {
     native_store = yes; committed = pending = 0u;
-#ifdef MC_ALERT_TINY
     repeat_saved = repeat_armed = 0u;
     mc_alert_repeat_minutes = 15u;
-#endif
 }
+u32 mc_alert_store_is_pending(void) { return (pending && native_store) ? 1u : 0u; }
 u32 mc_alert_store_take_pending(void) { u8 v = pending; pending = 0u; return v; }
 u32 mc_alert_store_enabled(void) { return native_store; }
 void mc_alert_store_committed(void) {
     committed = native_store; pending = 0u;
-#ifdef MC_ALERT_TINY
     repeat_saved = native_store;
-#endif
 }
 #ifdef MC_ALERT_EXT_LED
 static void load_layout(const char *hex, u8 layout) {
@@ -94,17 +87,13 @@ static void alert_light(u8 on) {
 }
 
 void mc_alert_silence(void) {
-#ifdef MC_ALERT_TINY
     repeat_playing = 0u;
-#endif
     if (seq.count) {
         if (seq.tone) mc_alert_board_tone(0u, 0u);
         alert_light(0u);
         seq.count = 0u;
     }
 }
-
-#ifdef MC_ALERT_TINY
 
 #if !MC_ALERT_HW_SEQ
 /* Software-sequenced Tiny motif (55 ms @ 3000 Hz, 45 ms gap, 75 ms @ 3367 Hz)
@@ -214,15 +203,12 @@ static u32 ext_wait(u32 elapsed) {
 #endif
 #endif /* MC_ALERT_EXT_LED */
 
-#endif
-
 void mc_alert_tick(u32 now) {
     if (!seq.count) return;
 #ifdef MC_ALERT_EXT_LED
     if (ext_led && !mc_alert_board_light_allowed()) alert_light(0u);
 #endif
     u32 elapsed = now - seq.start; /* unsigned: milliseconds wrap */
-#ifdef MC_ALERT_TINY
 #ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) { ext_tick(elapsed); return; }
 #endif
@@ -234,7 +220,6 @@ void mc_alert_tick(u32 now) {
         alert_light((u8)(seq.led && elapsed < 100u));
         return;
     }
-#endif
     if (elapsed >= (2u * seq.count - 1u) * 100u) { mc_alert_silence(); return; }
     u8 edge = (u8)mc_udiv32(elapsed, 100u);
     if (edge == seq.last_edge) return;
@@ -247,7 +232,6 @@ void mc_alert_tick(u32 now) {
 u32 mc_alert_wait(u32 now) {
     if (!seq.count) return 0u;
     u32 elapsed = now - seq.start;
-#ifdef MC_ALERT_TINY
 #ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) return ext_wait(elapsed);
 #endif
@@ -261,12 +245,10 @@ u32 mc_alert_wait(u32 now) {
         return seq.led && elapsed < 100u ? 100u - elapsed : 175u - elapsed;
 #endif
     }
-#endif
     if (elapsed >= (2u * seq.count - 1u) * 100u || mc_udiv32(elapsed, 100u) != seq.last_edge) return 1u;
     return 100u - mc_umod32(elapsed, 100u);
 }
 
-#ifdef MC_ALERT_TINY
 /* The existing ARM post-RX ACK hold is 200ms, longer than the entire motif.
  * Keep that original deadline and only split the pre-existing wait at alert
  * boundaries. No new stall or wake is added to the normal RX/idle path. */
@@ -292,19 +274,15 @@ void mc_alert_rx_dwell(u32 budget_ms, void (*delay_ms)(u32)) {
         now = next;
     }
 }
-#endif
 
 static void start(u32 now, const u8 *p, u8 allow_tone) {
     mc_alert_silence();
     if (!p[0] && (!allow_tone || !p[1])) return;
-#ifdef MC_ALERT_TINY
     /* Decryption, routing or a previous USB call can predate the loop snapshot.
      * Timestamp the actual onset instead of losing later notes to that work. */
     if (p[0] == 2u || (allow_tone && p[1] && p[2] == 0u)) now = mc_alert_board_now();
-#endif
     seq.start = now; seq.led = p[0]; seq.tone = allow_tone ? p[1] : 0u;
     seq.count = (u8)(1u + p[2]); seq.last_edge = 255u;
-#ifdef MC_ALERT_TINY
     seq.tiny_at = now;
 #if !MC_ALERT_HW_SEQ
     seq.tiny_phase = 255u;
@@ -313,7 +291,6 @@ static void start(u32 now, const u8 *p, u8 allow_tone) {
 #endif
 #ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) alert_light(1u);
-#endif
 #endif
     mc_alert_tick(now);
 }
@@ -341,10 +318,8 @@ static void alert_message(const NodeState *node, u8 sound) {
     const u8 *p = mc_alert_config;
     if (!p[0] && !p[1]) return;
     sound = (u8)(sound && sound_allowed(node, p));
-#ifdef MC_ALERT_TINY
     /* A real arriving message has priority over the sound-only reminder. */
     if (repeat_playing) mc_alert_silence();
-#endif
     if (seq.count) {
 #ifdef MC_ALERT_EXT_LED
         /* A long double flash must not create a new 1.5-second mute.
@@ -371,22 +346,21 @@ static void alert_message(const NodeState *node, u8 sound) {
 
 void mc_alert_dm(const NodeState *node) { alert_message(node, 1u); }
 
-#ifdef MC_ALERT_TINY
 static u8 focus_key[32], focus_active;
 static u32 focus_deadline;
 void mc_alert_clear_focus(void) { focus_active = 0u; }
 u32 mc_alert_focus_command(const NodeState *node, const u8 *in, u32 len, u8 *out, u32 cap) {
-    if (cap < 3u) return 0u;
-    if ((len != 3u && len != 35u) || in[2] != 1u) {
+    if (cap < 2u) return 0u;
+    if (len != 2u && len != 34u) {
         out[0] = RESP_CODE_ERR; out[1] = 6u; return 2u;
     }
-    focus_active = (len == 35u);
+    focus_active = (len == 34u);
     if (focus_active) {
-        memcpy(focus_key, in + 3u, sizeof(focus_key));
+        memcpy(focus_key, in + 2u, sizeof(focus_key));
         focus_deadline = node->uptime_ms + 12000u;
     }
-    out[0] = MCRS_OPCODE; out[1] = MCRS_SUB_ALERT_FOCUS; out[2] = 1u;
-    return 3u;
+    out[0] = MCEP_OPCODE; out[1] = MCEP_SUB_ALERT_FOCUS;
+    return 2u;
 }
 
 u32 mc_alert_for_peer(const NodeState *node, const u8 *key) {
@@ -541,14 +515,466 @@ void mc_alert_repeat_tick(const NodeState *node, u32 connected) {
     repeat_at = node->uptime_ms + delay;
 }
 
-u32 mc_alert_repeat_command(const u8 *in, u32 len, u8 *out, u32 cap) {
-    if (cap < 2u) return 0u;
-    if (len < 4u || in[2] != 1u || in[3] > 1u ||
-        len != (in[3] ? 6u : 4u)) goto malformed;
-    if (cap < 7u) return 0u;
-    if (in[3]) {
-        u16 v = mc_rd_le16(in + 4u);
-        if (v > MC_ALERT_REPEAT_MAX_MINUTES) goto malformed;
+/* ============================================================================
+ * Companion CLI interface for sound & light alerts
+ * ============================================================================ */
+
+static const u8 *alert_next_tok(const u8 *s, u32 len, u32 *off, u32 *tlen) {
+    u32 i = *off;
+    while (i < len && s[i] == ' ') i++;
+    u32 start = i;
+    while (i < len && s[i] != ' ') i++;
+    *off = i;
+    *tlen = i - start;
+    return s + start;
+}
+
+static u32 alert_parse_led_tok(const u8 *a, u32 alen, u8 *out, const char **err) {
+    u8 v = 0xFFu;
+    if (mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "0")) v = 0u;
+    else if (mc_str_eq(a, alen, "stock") || mc_str_eq(a, alen, "onboard") ||
+             mc_str_eq(a, alen, "1")) v = 1u;
+    else if (mc_str_eq(a, alen, "ext") || mc_str_eq(a, alen, "external") ||
+             mc_str_eq(a, alen, "2")) v = 2u;
+    if (v == 0xFFu) {
+        *err = MC_ALERT_MAX_LAYOUT >= 2u
+                   ? "Error: must be off, stock, or ext"
+                   : "Error: must be off or stock";
+        return 0u;
+    }
+    if (v > MC_ALERT_MAX_LAYOUT) {
+        *err = "Error: external LED not supported";
+        return 0u;
+    }
+    *out = v;
+    return 1u;
+}
+
+static u32 alert_parse_tone_tok(const u8 *a, u32 alen, u8 *out, const char **err) {
+    u8 v = 0xFFu;
+    if (mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "0")) v = 0u;
+    else if (mc_str_eq(a, alen, "single") || mc_str_eq(a, alen, "1")) v = 1u;
+    else if (mc_str_eq(a, alen, "bridge") || mc_str_eq(a, alen, "2")) v = 2u;
+    if (v == 0xFFu) {
+        *err = "Error: must be off, single, or bridge";
+        return 0u;
+    }
+    if (v != 0u && !(mc_alert_outputs() & (1u << v))) {
+        *err = "Error: buzzer not supported";
+        return 0u;
+    }
+    *out = v;
+    return 1u;
+}
+
+static u32 alert_parse_pat_tok(const u8 *a, u32 alen, u8 *out, const char **err) {
+    u8 v = 0xFFu;
+    if (mc_str_eq(a, alen, "tiny") || mc_str_eq(a, alen, "0")) v = 0u;
+    else if (mc_str_eq(a, alen, "two") || mc_str_eq(a, alen, "1")) v = 1u;
+    else if (mc_str_eq(a, alen, "three") || mc_str_eq(a, alen, "2")) v = 2u;
+    if (v == 0xFFu) {
+        *err = "Error: must be tiny, two, or three";
+        return 0u;
+    }
+    *out = v;
+    return 1u;
+}
+
+static void alert_put_2dig(u8 *out, u32 cap, u32 *pos, u32 v) {
+    u32 tens = 0u;
+    while (v >= 10u) { v -= 10u; tens++; }
+    mc_buf_putc(out, cap, pos, (u8)('0' + tens));
+    mc_buf_putc(out, cap, pos, (u8)('0' + v));
+}
+
+static void alert_put_hhmm(u8 *out, u32 cap, u32 *pos, u16 mins) {
+    u32 mm = 0u;
+    u32 hh = mc_udivmod32((u32)mins, 60u, &mm);
+    alert_put_2dig(out, cap, pos, hh);
+    mc_buf_putc(out, cap, pos, ':');
+    alert_put_2dig(out, cap, pos, mm);
+}
+
+static void alert_put_quiet(u8 *out, u32 cap, u32 *pos) {
+    u16 from = mc_rd_le16(mc_alert_config + 3u);
+    u16 to   = mc_rd_le16(mc_alert_config + 5u);
+    if (from == 0xFFFFu || to == 0xFFFFu) {
+        mc_buf_puts(out, cap, pos, "off");
+        return;
+    }
+    alert_put_hhmm(out, cap, pos, from);
+    mc_buf_putc(out, cap, pos, '-');
+    alert_put_hhmm(out, cap, pos, to);
+}
+
+static const char *alert_led_name(u8 v) {
+    return (v == 2u) ? "ext" : (v == 1u) ? "stock" : "off";
+}
+
+static const char *alert_tone_name(u8 v) {
+    return (v == 2u) ? "bridge" : (v == 1u) ? "single" : "off";
+}
+
+static const char *alert_pat_name(u8 v) {
+    return (v == 2u) ? "three" : (v == 1u) ? "two" : "tiny";
+}
+
+static u32 alert_parse_hhmm(const u8 *s, u32 len, u32 *used, u16 *out_min) {
+    u32 i = 0u, hh = 0u, hdig = 0u;
+    while (i < len && s[i] >= '0' && s[i] <= '9' && hdig < 2u) {
+        hh = hh * 10u + (u32)(s[i] - '0');
+        i++;
+        hdig++;
+    }
+    if (hdig == 0u || i >= len || s[i] != ':' || hh >= 24u) return 0u;
+    i++;
+    if (i + 2u > len) return 0u;
+    if (s[i] < '0' || s[i] > '9' || s[i + 1u] < '0' || s[i + 1u] > '9') return 0u;
+    u32 mm = (u32)(s[i] - '0') * 10u + (u32)(s[i + 1u] - '0');
+    if (mm >= 60u) return 0u;
+    *used = i + 2u;
+    *out_min = (u16)(hh * 60u + mm);
+    return 1u;
+}
+
+static void alert_apply_cfg(const u8 *next) {
+    if (memcmp(mc_alert_config, next, MC_ALERT_CFG_LEN) != 0) {
+        mc_alert_silence();
+        memcpy(mc_alert_config, next, MC_ALERT_CFG_LEN);
+        committed = 0u;
+    }
+    if (!committed) pending = 1u;
+}
+
+u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+    u32 pos = 0u;
+    u32 pfx;
+
+    /* alert help / alert ? */
+    if (mc_str_eq(cmd, len, "alert help") || mc_str_eq(cmd, len, "alert ?")) {
+        mc_buf_puts(resp, cap, &pos,
+                    "> alert [test|stop|off] | set alert.{led,tone,pattern,quiet,reminder}");
+        return pos;
+    }
+
+    /* alert / get alert — compact status summary */
+    if (mc_str_eq(cmd, len, "alert") || mc_str_eq(cmd, len, "get alert")) {
+        u8 outs = mc_alert_outputs();
+#ifdef MC_ALERT_EXT_LED
+        outs |= 8u;
+#endif
+#if MC_ALERT_HAS_PIEZO
+        u32 saved = (native_store && committed && repeat_saved) ? 1u : 0u;
+#else
+        u32 saved = (native_store && committed) ? 1u : 0u;
+#endif
+        mc_buf_puts(resp, cap, &pos, "> led:");
+        mc_buf_puts(resp, cap, &pos, alert_led_name(mc_alert_config[0]));
+        mc_buf_puts(resp, cap, &pos, " tone:");
+        mc_buf_puts(resp, cap, &pos, alert_tone_name(mc_alert_config[1]));
+        mc_buf_puts(resp, cap, &pos, " pat:");
+        mc_buf_puts(resp, cap, &pos, alert_pat_name(mc_alert_config[2]));
+        mc_buf_puts(resp, cap, &pos, " quiet:");
+        alert_put_quiet(resp, cap, &pos);
+        mc_buf_puts(resp, cap, &pos, " rem:");
+#if MC_ALERT_HAS_PIEZO
+        if (mc_alert_repeat_minutes == 0u) {
+            mc_buf_puts(resp, cap, &pos, "off");
+        } else {
+            mc_buf_put_u32(resp, cap, &pos, mc_alert_repeat_minutes);
+            mc_buf_putc(resp, cap, &pos, 'm');
+        }
+#else
+        mc_buf_puts(resp, cap, &pos, "off");
+#endif
+        mc_buf_puts(resp, cap, &pos, " out:0x");
+        mc_buf_put_hex_byte(resp, cap, &pos, outs);
+        mc_buf_puts(resp, cap, &pos, " saved:");
+        mc_buf_putc(resp, cap, &pos, (u8)('0' + saved));
+        return pos;
+    }
+
+    /* alert test [led tone pattern] / alert preview [led tone pattern] */
+    if (mc_str_eq(cmd, len, "alert test") || mc_str_eq(cmd, len, "alert preview")) {
+        if (mc_alert_config[0] == 0u && mc_alert_config[1] == 0u) {
+            mc_buf_puts(resp, cap, &pos,
+                        "Error: alert is off (set alert.led or alert.tone first)");
+            return pos;
+        }
+        start(node ? node->uptime_ms : mc_alert_board_now(), mc_alert_config, 1u);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "alert test ")) != 0u ||
+        (pfx = mc_str_starts(cmd, len, "alert preview ")) != 0u) {
+        u32 off = pfx, tl = 0u;
+        const u8 *tok;
+        const char *err = NULL;
+        u8 tmp[MC_ALERT_CFG_LEN] = {0, 0, 0, 255, 255, 255, 255};
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (!tl || !alert_parse_led_tok(tok, tl, &tmp[0], &err)) {
+            mc_buf_puts(resp, cap, &pos, err ? err : "Error: use alert test <led> <tone> <pattern>");
+            return pos;
+        }
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (!tl || !alert_parse_tone_tok(tok, tl, &tmp[1], &err)) {
+            mc_buf_puts(resp, cap, &pos, err ? err : "Error: use alert test <led> <tone> <pattern>");
+            return pos;
+        }
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (!tl || !alert_parse_pat_tok(tok, tl, &tmp[2], &err)) {
+            mc_buf_puts(resp, cap, &pos, err ? err : "Error: use alert test <led> <tone> <pattern>");
+            return pos;
+        }
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (tl != 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: use alert test <led> <tone> <pattern>");
+            return pos;
+        }
+        if (tmp[0] == 0u && tmp[1] == 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: alert is off");
+            return pos;
+        }
+        start(node ? node->uptime_ms : mc_alert_board_now(), tmp, 1u);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* alert stop */
+    if (mc_str_eq(cmd, len, "alert stop")) {
+        mc_alert_silence();
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* alert off */
+    if (mc_str_eq(cmd, len, "alert off")) {
+        u8 next[MC_ALERT_CFG_LEN];
+        memcpy(next, mc_alert_config, sizeof(next));
+        next[0] = 0u;
+        next[1] = 0u;
+        mc_alert_silence();
+        alert_apply_cfg(next);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* set alert <led> <tone> <pattern> <quiet> [reminder] — atomic apply */
+    if ((pfx = mc_str_starts(cmd, len, "set alert ")) != 0u) {
+        u32 off = pfx, tl = 0u;
+        const u8 *tok;
+        const char *err = NULL;
+        u8 next[MC_ALERT_CFG_LEN];
+        memcpy(next, mc_alert_config, sizeof(next));
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (!tl || !alert_parse_led_tok(tok, tl, &next[0], &err)) {
+            mc_buf_puts(resp, cap, &pos, err ? err : "Error: use set alert <led> <tone> <pattern> <quiet> [rem]");
+            return pos;
+        }
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (!tl || !alert_parse_tone_tok(tok, tl, &next[1], &err)) {
+            mc_buf_puts(resp, cap, &pos, err ? err : "Error: use set alert <led> <tone> <pattern> <quiet> [rem]");
+            return pos;
+        }
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (!tl || !alert_parse_pat_tok(tok, tl, &next[2], &err)) {
+            mc_buf_puts(resp, cap, &pos, err ? err : "Error: use set alert <led> <tone> <pattern> <quiet> [rem]");
+            return pos;
+        }
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (!tl) {
+            mc_buf_puts(resp, cap, &pos, "Error: use set alert <led> <tone> <pattern> <quiet> [rem]");
+            return pos;
+        }
+        u16 from = 0xFFFFu, to = 0xFFFFu;
+        if (!(mc_str_eq(tok, tl, "off") || mc_str_eq(tok, tl, "none") || mc_str_eq(tok, tl, "0"))) {
+            u32 u1 = 0u, u2 = 0u;
+            if (!alert_parse_hhmm(tok, tl, &u1, &from) || u1 >= tl || tok[u1] != '-' ||
+                !alert_parse_hhmm(tok + u1 + 1u, tl - u1 - 1u, &u2, &to) ||
+                u1 + 1u + u2 != tl || from == to) {
+                mc_buf_puts(resp, cap, &pos, "Error: use off or HH:MM-HH:MM");
+                return pos;
+            }
+        }
+        mc_wr_le16(next + 3u, from);
+        mc_wr_le16(next + 5u, to);
+        u32 has_rem = 0u, rem_mins = 0u;
+        tok = alert_next_tok(cmd, len, &off, &tl);
+        if (tl != 0u) {
+#if MC_ALERT_HAS_PIEZO
+            if (!mc_str_eq(tok, tl, "off")) {
+                if (!mc_cli_parse_u32(tok, tl, &rem_mins) || rem_mins > MC_ALERT_REPEAT_MAX_MINUTES) {
+                    mc_buf_puts(resp, cap, &pos, "Error: must be off or 0-1440");
+                    return pos;
+                }
+            }
+            has_rem = 1u;
+#else
+            mc_buf_puts(resp, cap, &pos, "Error: buzzer not supported");
+            return pos;
+#endif
+            tok = alert_next_tok(cmd, len, &off, &tl);
+            if (tl != 0u) {
+                mc_buf_puts(resp, cap, &pos, "Error: too many arguments");
+                return pos;
+            }
+        }
+        alert_apply_cfg(next);
+#if MC_ALERT_HAS_PIEZO
+        if (has_rem) {
+            u16 rv = (u16)rem_mins;
+            if (rv != mc_alert_repeat_minutes) {
+                mc_alert_repeat_minutes = rv;
+                repeat_saved = 0u;
+                repeat_armed = 0u;
+                if (repeat_playing) mc_alert_silence();
+            }
+            if (!repeat_saved && native_store) pending = 1u;
+        }
+#else
+        (void)has_rem; (void)rem_mins;
+#endif
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set alert.led */
+    if (mc_str_eq(cmd, len, "get alert.led")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, alert_led_name(mc_alert_config[0]));
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set alert.led ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        while (alen > 0u && *a == ' ') { a++; alen--; }
+        u8 v = 0u;
+        const char *err = NULL;
+        if (!alert_parse_led_tok(a, alen, &v, &err)) {
+            mc_buf_puts(resp, cap, &pos, err);
+            return pos;
+        }
+        u8 next[MC_ALERT_CFG_LEN];
+        memcpy(next, mc_alert_config, sizeof(next));
+        next[0] = v;
+        alert_apply_cfg(next);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set alert.tone (alias: alert.buzzer) */
+    if (mc_str_eq(cmd, len, "get alert.tone") || mc_str_eq(cmd, len, "get alert.buzzer")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, alert_tone_name(mc_alert_config[1]));
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set alert.tone ")) != 0u ||
+        (pfx = mc_str_starts(cmd, len, "set alert.buzzer ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        while (alen > 0u && *a == ' ') { a++; alen--; }
+        u8 v = 0u;
+        const char *err = NULL;
+        if (!alert_parse_tone_tok(a, alen, &v, &err)) {
+            mc_buf_puts(resp, cap, &pos, err);
+            return pos;
+        }
+        u8 next[MC_ALERT_CFG_LEN];
+        memcpy(next, mc_alert_config, sizeof(next));
+        next[1] = v;
+        alert_apply_cfg(next);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set alert.pattern */
+    if (mc_str_eq(cmd, len, "get alert.pattern")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, alert_pat_name(mc_alert_config[2]));
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set alert.pattern ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        while (alen > 0u && *a == ' ') { a++; alen--; }
+        u8 v = 0u;
+        const char *err = NULL;
+        if (!alert_parse_pat_tok(a, alen, &v, &err)) {
+            mc_buf_puts(resp, cap, &pos, err);
+            return pos;
+        }
+        u8 next[MC_ALERT_CFG_LEN];
+        memcpy(next, mc_alert_config, sizeof(next));
+        next[2] = v;
+        alert_apply_cfg(next);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set alert.quiet */
+    if (mc_str_eq(cmd, len, "get alert.quiet")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        alert_put_quiet(resp, cap, &pos);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set alert.quiet ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        while (alen > 0u && *a == ' ') { a++; alen--; }
+        u16 from = 0xFFFFu, to = 0xFFFFu;
+        if (!(mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "none") ||
+              mc_str_eq(a, alen, "0"))) {
+            u32 u1 = 0u, u2 = 0u;
+            if (!alert_parse_hhmm(a, alen, &u1, &from) || u1 >= alen ||
+                (a[u1] != '-' && a[u1] != ' ')) {
+                mc_buf_puts(resp, cap, &pos, "Error: use off or HH:MM-HH:MM");
+                return pos;
+            }
+            u32 off2 = u1 + 1u;
+            while (off2 < alen && a[off2] == ' ') off2++;
+            if (!alert_parse_hhmm(a + off2, alen - off2, &u2, &to) ||
+                off2 + u2 != alen || from == to) {
+                mc_buf_puts(resp, cap, &pos, "Error: use off or HH:MM-HH:MM");
+                return pos;
+            }
+        }
+        u8 next[MC_ALERT_CFG_LEN];
+        memcpy(next, mc_alert_config, sizeof(next));
+        mc_wr_le16(next + 3u, from);
+        mc_wr_le16(next + 5u, to);
+        alert_apply_cfg(next);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set alert.reminder */
+    if (mc_str_eq(cmd, len, "get alert.reminder")) {
+#if MC_ALERT_HAS_PIEZO
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (mc_alert_repeat_minutes == 0u) {
+            mc_buf_puts(resp, cap, &pos, "off");
+        } else {
+            mc_buf_put_u32(resp, cap, &pos, mc_alert_repeat_minutes);
+            mc_buf_puts(resp, cap, &pos, " min");
+        }
+#else
+        mc_buf_puts(resp, cap, &pos, "> unsupported");
+#endif
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set alert.reminder ")) != 0u) {
+#if MC_ALERT_HAS_PIEZO
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        while (alen > 0u && *a == ' ') { a++; alen--; }
+        u32 mins = 0u;
+        if (!mc_str_eq(a, alen, "off")) {
+            if (!mc_cli_parse_u32(a, alen, &mins) || mins > MC_ALERT_REPEAT_MAX_MINUTES) {
+                mc_buf_puts(resp, cap, &pos, "Error: must be off or 0-1440");
+                return pos;
+            }
+        }
+        u16 v = (u16)mins;
         if (v != mc_alert_repeat_minutes) {
             mc_alert_repeat_minutes = v;
             repeat_saved = 0u;
@@ -556,55 +982,13 @@ u32 mc_alert_repeat_command(const u8 *in, u32 len, u8 *out, u32 cap) {
             if (repeat_playing) mc_alert_silence();
         }
         if (!repeat_saved && native_store) pending = 1u;
-    }
-    out[0] = MCRS_OPCODE; out[1] = MCRS_SUB_ALERT_REMINDER; out[2] = 1u; out[3] = in[3];
-    mc_wr_le16(out + 4u, mc_alert_repeat_minutes);
-    out[6] = repeat_saved && native_store;
-    return 7u;
-malformed:
-    out[0] = RESP_CODE_ERR; out[1] = 6u; return 2u;
-}
+        mc_buf_puts(resp, cap, &pos, "OK");
+#else
+        mc_buf_puts(resp, cap, &pos, "Error: buzzer not supported");
 #endif
+        return pos;
+    }
 
-u32 mc_alert_command(NodeState *node, const u8 *in, u32 len, u8 *out, u32 cap) {
-    /* Called only on an identified supported companion. Validate before any effect. */
-    if (cap < 2u) return 0u;
-    if (len < 4u || in[2] == 0u || in[2] > MC_ALERT_MAX_LAYOUT || in[3] > 3u || cap < 13u ||
-        len != ((in[3] == 1u || in[3] == 2u) ? 11u : 4u) ||
-        (len == 11u && (
-#ifdef MC_ALERT_EXT_LED
-            in[4] > in[2] ||
-#endif
-            !valid(in + 4)))) {
-        out[0] = RESP_CODE_ERR; out[1] = 6u; return 2u;
-    }
-    u8 op = in[3];
-    if (op == 1u) {
-        const u8 *next = in + 4;
-#ifdef MC_ALERT_EXT_LED
-        /* A v1 editor sees external as off. Saving that projection must not
-         * disable it as a side effect of changing tone or quiet hours. */
-        u8 adjusted[MC_ALERT_CFG_LEN];
-        if (in[2] == 1u && mc_alert_config[0] == 2u && next[0] == 0u) {
-            memcpy(adjusted, next, sizeof(adjusted)); adjusted[0] = 2u; next = adjusted;
-        }
-#endif
-        if (memcmp(mc_alert_config, next, MC_ALERT_CFG_LEN)) {
-            mc_alert_silence(); memcpy(mc_alert_config, next, MC_ALERT_CFG_LEN);
-            committed = 0u;
-        }
-        if (!committed) pending = 1u;
-    } else if (op == 2u) {
-        /* Explicit local preview; quiet hours suppress only unsolicited sounds. */
-        start(node->uptime_ms, in + 4, 1u);
-    } else if (op == 3u) mc_alert_silence();
-    out[0] = MCRS_OPCODE; out[1] = MCRS_SUB_ALERTS; out[2] = 1u; out[3] = op;
-    out[4] = MC_ALERT_OUTPUTS; out[5] = committed;
-    memcpy(out + 6, mc_alert_config, MC_ALERT_CFG_LEN);
-#ifdef MC_ALERT_EXT_LED
-    if (in[2] == 2u) { out[2] = 2u; out[4] |= 8u; }
-    else if (out[6] == 2u) out[6] = 0u;
-#endif
-    return 13u;
+    return 0u;
 }
 #endif

@@ -20,11 +20,16 @@
  *   hal_led_set(u32 on)
  * ============================================================================ */
 
+.include "board_desc_consts.inc"
+
 .equ GPIO_BASE,                 0x60091000
 .equ GPIO_OUT_W1TS,             0x08
 .equ GPIO_OUT_W1TC,             0x0C
 .equ GPIO_ENABLE_W1TS,          0x24
+.equ GPIO_ENABLE_W1TC,          0x28
 .equ GPIO_IN,                   0x3C
+.weak g_esp_sim_flash_ptr
+.weak g_board_desc
 .equ GPIO_FUNC_IN_SEL_BASE,     0x154
 .equ GPIO_FUNC_OUT_SEL_BASE,    0x554
 
@@ -46,18 +51,7 @@
 .equ SPI2_SLAVE,                0xE0
 .equ SPI2_CLK_GATE,             0xE8
 
-/* XIAO ESP32-C6 + Core2021-HF pins */
-.equ PIN_BUSY,                  0
-.equ PIN_DIO11,                 1
-.equ PIN_RST,                   2
-.equ PIN_BOOT,                  9
-.equ PIN_LED,                   15
-.equ PIN_MOSI,                  18
-.equ PIN_CLK,                   19
-.equ PIN_MISO,                  20
-.equ PIN_CS,                    21
-
-/* ESP32-C6 GPIO matrix signal indices */
+/* ESP32-C6 GPIO matrix signal indices (pins read from g_board_desc) */
 .equ SIG_FSPICLK,               63
 .equ SIG_FSPIQ,                 64
 .equ SIG_FSPID,                 65
@@ -78,6 +72,11 @@
 .globl hal_gpio_spi2_init
 .type hal_gpio_spi2_init, @function
 hal_gpio_spi2_init:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    sw      s1, 4(sp)
+
     /* 1. Enable SPI2 APB clock & reset pulse via PCR */
     li      t0, PCR_BASE
     li      t1, 0x03                    /* CLK_EN | RST_EN */
@@ -87,48 +86,45 @@ hal_gpio_spi2_init:
     li      t1, (1 << 22)               /* SPI2_CLKM_EN=1, SEL=0 (XTAL 40 MHz) */
     sw      t1, PCR_SPI2_CLKM_CONF(t0)
 
-    /* 2. Configure IO_MUX pads for GPIO function */
-    li      t0, IO_MUX_BASE
-    li      t1, IOMUX_OUT_VAL
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_MOSI * 4)(t0)
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_CLK  * 4)(t0)
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_CS   * 4)(t0)
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_RST  * 4)(t0)
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_LED  * 4)(t0)
+    la      s0, g_board_desc
+    li      s1, 0                       /* accumulated output enable mask */
 
-    li      t1, IOMUX_IN_VAL
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_BUSY * 4)(t0)
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_MISO * 4)(t0)
+    /* 2. Configure radio control, SPI, LED, and BTN pins from g_board_desc */
+    lbu     a0, BDESC_RADIO_NSS(s0);    li a1, 1; call hal_gpio_cfg_out
+    lbu     a0, BDESC_RADIO_RST(s0);    li a1, 1; call hal_gpio_cfg_out
+    lbu     a0, BDESC_RADIO_BUSY(s0);   li a1, 0; call hal_gpio_cfg_in
+    lbu     a0, BDESC_RADIO_MISO(s0);   li a1, 0; call hal_gpio_cfg_in
+    lbu     a0, BDESC_RADIO_DIO_IRQ(s0);li a1, 1; call hal_gpio_cfg_in
+    lbu     a0, BDESC_BTN_PIN(s0);      li a1, 3; call hal_gpio_cfg_in
+    lbu     a0, BDESC_LED_PIN(s0)
+    lw      a1, BDESC_HW_CAPS(s0)
+    srli    a1, a1, 11                  /* bit 11 = HW_CAP_LED_ACT_LOW (idle OFF level) */
+    andi    a1, a1, 1
+    call    hal_gpio_cfg_out
 
-    li      t1, IOMUX_IN_PD_VAL
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_DIO11 * 4)(t0)
+    /* 3. Route SPI2 CLK, MOSI outputs and MISO input via IO_MUX + GPIO matrix */
+    li      t0, IO_MUX_BASE + IO_MUX_GPIO_OFF
+    li      t1, GPIO_BASE + GPIO_FUNC_OUT_SEL_BASE
+    li      t2, IOMUX_OUT_VAL
 
-    li      t1, IOMUX_IN_PU_VAL
-    sw      t1, (IO_MUX_GPIO_OFF + PIN_BOOT * 4)(t0)
+    lbu     t3, BDESC_RADIO_SCK(s0)
+    slli    t4, t3, 2
+    add     t5, t0, t4; sw t2, 0(t5)
+    add     t5, t1, t4; li t6, SIG_FSPICLK; sw t6, 0(t5)
+    li      t5, 1; sll t5, t5, t3; or s1, s1, t5
 
-    /* 3. Set idle output levels HIGH for CS(21), RST(2), LED(15) */
+    lbu     t3, BDESC_RADIO_MOSI(s0)
+    slli    t4, t3, 2
+    add     t5, t0, t4; sw t2, 0(t5)
+    add     t5, t1, t4; li t6, SIG_FSPID; sw t6, 0(t5)
+    li      t5, 1; sll t5, t5, t3; or s1, s1, t5
+
     li      t0, GPIO_BASE
-    li      t1, ((1 << PIN_CS) | (1 << PIN_RST) | (1 << PIN_LED))
-    sw      t1, GPIO_OUT_W1TS(t0)
+    sw      s1, GPIO_ENABLE_W1TS(t0)
 
-    /* Route GPIO matrix outputs */
-    li      t1, SIG_GPIO_OUT
-    sw      t1, (GPIO_FUNC_OUT_SEL_BASE + PIN_CS  * 4)(t0)
-    sw      t1, (GPIO_FUNC_OUT_SEL_BASE + PIN_RST * 4)(t0)
-    sw      t1, (GPIO_FUNC_OUT_SEL_BASE + PIN_LED * 4)(t0)
-
-    li      t1, SIG_FSPICLK
-    sw      t1, (GPIO_FUNC_OUT_SEL_BASE + PIN_CLK * 4)(t0)
-    li      t1, SIG_FSPID
-    sw      t1, (GPIO_FUNC_OUT_SEL_BASE + PIN_MOSI * 4)(t0)
-
-    /* Route FSPIQ input (signal 64) from GPIO20 (MISO) via GPIO matrix */
-    li      t1, ((1 << 7) | PIN_MISO)
-    sw      t1, (GPIO_FUNC_IN_SEL_BASE + SIG_FSPIQ * 4)(t0)
-
-    /* Enable output drivers for CLK, MOSI, CS, RST, LED */
-    li      t1, ((1 << PIN_CLK) | (1 << PIN_MOSI) | (1 << PIN_CS) | (1 << PIN_RST) | (1 << PIN_LED))
-    sw      t1, GPIO_ENABLE_W1TS(t0)
+    lbu     t3, BDESC_RADIO_MISO(s0)
+    ori     t3, t3, (1 << 7)
+    sw      t3, (GPIO_FUNC_IN_SEL_BASE + SIG_FSPIQ * 4)(t0)
 
     /* 4. Configure GPSPI2 master (Mode 0, 8 MHz = 40 MHz / 5, full duplex) */
     li      t0, SPI2_BASE
@@ -151,6 +147,10 @@ hal_gpio_spi2_init:
     and     t2, t2, t1
     bnez    t2, .Lspi_init_upd
 
+    lw      s1, 4(sp)
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
     ret
 .size hal_gpio_spi2_init, .-hal_gpio_spi2_init
 
@@ -166,8 +166,11 @@ hal_gpio_spi2_init:
 hal_spi_xfer:
     beqz    a2, .Lxfer_ret
 
+    la      t0, g_board_desc
+    lbu     t2, BDESC_RADIO_NSS(t0)
+    li      t1, 1
+    sll     t1, t1, t2
     li      t0, GPIO_BASE
-    li      t1, (1 << PIN_CS)
     sw      t1, GPIO_OUT_W1TC(t0)       /* CS LOW */
 
     li      t2, SPI2_BASE
@@ -280,8 +283,11 @@ hal_spi_xfer:
 .globl hal_radio_reset
 .type hal_radio_reset, @function
 hal_radio_reset:
+    la      t2, g_board_desc
+    lbu     t2, BDESC_RADIO_RST(t2)
+    li      t1, 1
+    sll     t1, t1, t2
     li      t0, GPIO_BASE
-    li      t1, (1 << PIN_RST)
     beqz    a0, .Lrst_low
     sw      t1, GPIO_OUT_W1TS(t0)
     ret
@@ -291,38 +297,42 @@ hal_radio_reset:
 .size hal_radio_reset, .-hal_radio_reset
 
 /* ----------------------------------------------------------------------------
- * u32 hal_radio_busy() -> 0=ready, 1=busy (GPIO0)
+ * u32 hal_radio_busy() -> 0=ready, 1=busy
  * ---------------------------------------------------------------------------- */
 .section .text.hal_radio_busy, "ax", @progbits
 .balign 4
 .globl hal_radio_busy
 .type hal_radio_busy, @function
 hal_radio_busy:
+    la      t1, g_board_desc
+    lbu     t1, BDESC_RADIO_BUSY(t1)
     li      t0, GPIO_BASE
     lw      a0, GPIO_IN(t0)
-    srli    a0, a0, PIN_BUSY
+    srl     a0, a0, t1
     andi    a0, a0, 1
     ret
 .size hal_radio_busy, .-hal_radio_busy
 
 /* ----------------------------------------------------------------------------
- * u32 hal_radio_irq() -> 0/1 (DIO11 on GPIO1)
+ * u32 hal_radio_irq() -> 0/1 (DIO IRQ)
  * ---------------------------------------------------------------------------- */
 .section .text.hal_radio_irq, "ax", @progbits
 .balign 4
 .globl hal_radio_irq
 .type hal_radio_irq, @function
 hal_radio_irq:
+    la      t1, g_board_desc
+    lbu     t1, BDESC_RADIO_DIO_IRQ(t1)
     li      t0, GPIO_BASE
     lw      a0, GPIO_IN(t0)
-    srli    a0, a0, PIN_DIO11
+    srl     a0, a0, t1
     andi    a0, a0, 1
     ret
 .size hal_radio_irq, .-hal_radio_irq
 
 /* ----------------------------------------------------------------------------
  * void hal_radio_fem_mode(u32 mode)
- *   No-op on XIAO ESP32-C6 (LR2021 switches its own antenna path).
+ *   No-op on boards without external FEM.
  * ---------------------------------------------------------------------------- */
 .section .text.hal_radio_fem_mode, "ax", @progbits
 .balign 4
@@ -334,19 +344,166 @@ hal_radio_fem_mode:
 
 /* ----------------------------------------------------------------------------
  * void hal_led_set(u32 on)
- *   User LED on GPIO15 (active low).
+ *   Drives g_board_desc[BDESC_LED_PIN] honoring HW_CAP_LED_ACT_LOW (bit 11).
  * ---------------------------------------------------------------------------- */
 .section .text.hal_led_set, "ax", @progbits
 .balign 4
 .globl hal_led_set
 .type hal_led_set, @function
 hal_led_set:
+    la      t2, g_board_desc
+    lbu     t3, BDESC_LED_PIN(t2)
+    li      t4, 31
+    bgeu    t3, t4, .Lled_ret
+    lw      t4, BDESC_HW_CAPS(t2)
+    srli    t4, t4, 11                  /* bit 11 = HW_CAP_LED_ACT_LOW */
+    snez    a0, a0
+    xor     a0, a0, t4
+    andi    a0, a0, 1
     li      t0, GPIO_BASE
-    li      t1, (1 << PIN_LED)
-    beqz    a0, .Lled_off
-    sw      t1, GPIO_OUT_W1TC(t0)
-    ret
-.Lled_off:
+    li      t1, 1
+    sll     t1, t1, t3
+    beqz    a0, .Lled_low
     sw      t1, GPIO_OUT_W1TS(t0)
     ret
+.Lled_low:
+    sw      t1, GPIO_OUT_W1TC(t0)
+.Lled_ret:
+    ret
 .size hal_led_set, .-hal_led_set
+
+/* ----------------------------------------------------------------------------
+ * Generic GPIO, Button & Headless Display HAL (P1 uniform contract)
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_gpio_write, "ax", @progbits
+.balign 4
+.globl hal_gpio_write
+.type hal_gpio_write, @function
+hal_gpio_write:
+    li      t2, 31
+    bgeu    a0, t2, 2f
+    li      t0, GPIO_BASE
+    li      t1, 1
+    sll     t1, t1, a0
+    beqz    a1, 1f
+    sw      t1, GPIO_OUT_W1TS(t0)
+    ret
+1:  sw      t1, GPIO_OUT_W1TC(t0)
+2:  ret
+.size hal_gpio_write, .-hal_gpio_write
+
+.section .text.hal_gpio_read, "ax", @progbits
+.balign 4
+.globl hal_gpio_read
+.type hal_gpio_read, @function
+hal_gpio_read:
+    li      t2, 31
+    bgeu    a0, t2, 1f
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    srl     t1, t1, a0
+    andi    a0, t1, 1
+    ret
+1:  li      a0, 0
+    ret
+.size hal_gpio_read, .-hal_gpio_read
+
+.section .text.hal_gpio_cfg_out, "ax", @progbits
+.balign 4
+.globl hal_gpio_cfg_out
+.type hal_gpio_cfg_out, @function
+hal_gpio_cfg_out:
+    li      t2, 31
+    bgeu    a0, t2, 2f
+    li      t0, GPIO_BASE
+    li      t1, 1
+    sll     t1, t1, a0
+    beqz    a1, 1f
+    sw      t1, GPIO_OUT_W1TS(t0)
+    j       3f
+1:  sw      t1, GPIO_OUT_W1TC(t0)
+3:  slli    t3, a0, 2
+    li      t4, IO_MUX_BASE + IO_MUX_GPIO_OFF
+    add     t4, t4, t3
+    li      t2, IOMUX_OUT_VAL
+    sw      t2, 0(t4)
+    li      t4, GPIO_BASE + GPIO_FUNC_OUT_SEL_BASE
+    add     t4, t4, t3
+    li      t2, SIG_GPIO_OUT
+    sw      t2, 0(t4)
+    sw      t1, GPIO_ENABLE_W1TS(t0)
+2:  ret
+.size hal_gpio_cfg_out, .-hal_gpio_cfg_out
+
+.section .text.hal_gpio_cfg_in, "ax", @progbits
+.balign 4
+.globl hal_gpio_cfg_in
+.type hal_gpio_cfg_in, @function
+hal_gpio_cfg_in:
+    li      t2, 31
+    bgeu    a0, t2, 4f
+    li      t2, IOMUX_IN_VAL
+    li      t3, 1
+    beq     a1, t3, 1f
+    li      t3, 3
+    beq     a1, t3, 2f
+    j       3f
+1:  li      t2, IOMUX_IN_PD_VAL
+    j       3f
+2:  li      t2, IOMUX_IN_PU_VAL
+3:  slli    t3, a0, 2
+    li      t4, IO_MUX_BASE + IO_MUX_GPIO_OFF
+    add     t4, t4, t3
+    sw      t2, 0(t4)
+    li      t0, GPIO_BASE
+    li      t1, 1
+    sll     t1, t1, a0
+    sw      t1, GPIO_ENABLE_W1TC(t0)
+4:  ret
+.size hal_gpio_cfg_in, .-hal_gpio_cfg_in
+
+.section .text.hal_btn_read, "ax", @progbits
+.balign 4
+.globl hal_btn_read
+.type hal_btn_read, @function
+hal_btn_read:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, 2f
+1:  la      t1, g_board_desc
+    beqz    t1, 2f
+    lbu     t1, BDESC_BTN_PIN(t1)
+    li      t2, 31
+    bgeu    t1, t2, 2f
+    li      t0, GPIO_BASE
+    lw      a0, GPIO_IN(t0)
+    srl     a0, a0, t1
+    andi    a0, a0, 1
+    xori    a0, a0, 1
+    ret
+2:  li      a0, 0
+    ret
+.size hal_btn_read, .-hal_btn_read
+
+/* Headless display no-op stubs (XIAO ESP32-C6 has no display) */
+.section .text.hal_display_stubs, "ax", @progbits
+.balign 4
+.globl hal_display_init
+.type hal_display_init, @function
+hal_display_init:
+.globl hal_display_blit_1bit
+.type hal_display_blit_1bit, @function
+hal_display_blit_1bit:
+.globl hal_display_off
+.type hal_display_off, @function
+hal_display_off:
+    ret
+
+.balign 4
+.globl hal_display_poll
+.type hal_display_poll, @function
+hal_display_poll:
+    li      a0, 0
+    ret
+.size hal_display_poll, .-hal_display_poll

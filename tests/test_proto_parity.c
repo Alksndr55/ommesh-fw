@@ -63,6 +63,7 @@ extern u32  mc_fwstore_take_pending_fetch(void *out);
 extern u32  mc_fwstore_complete_fetch(const void *job, u32 file_len, u32 now_sec);
 extern void mc_fwpull_init(u32 now_ms, u8 is_repeater);
 extern u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+extern u32  mc_fwpull_ui_ota_press(void *node, void *ota_sess, u32 now_ms);
 extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
@@ -113,7 +114,7 @@ extern void mc_ack_dedup_reset(const void *node);
 extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
 extern void mc_stats_reset(void *node);
 extern u32  g_rptr_txq_len;
-extern void mc_mcrs_queue_reset(void);
+extern void mc_mcep_queue_reset(void);
 extern void mc_ack_table_init(void *tbl);
 extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
 extern u32  mc_packet_parse(const u8 *raw, u32 raw_len, void *pkt);
@@ -188,6 +189,10 @@ static const u8 SCOPE_KEY[16] = {
 };
 static const u8 REACT_PAY[5] = { 0x42, 0xF0, 0x9F, 0x91, 0x8D };
 
+/* Controllable MCU temperature HAL sample (default: no valid MCU sample). */
+static i32 t_sim_temp_dc = MC_TEMP_INVALID;
+i32 hal_read_temp_dC(void) { return t_sim_temp_dc; }
+
 /* Helpers */
 static u32 send_cmd(u8 *node, const u8 *payload, u32 len) {
     t_in[0] = COMP_FRAME_IN;
@@ -233,10 +238,6 @@ static u32 m_ota_erase(void *c, u32 off, u32 len) { memset((u8 *)c + off, 0xFF, 
 static u32 m_ota_write(void *c, u32 off, const u8 *src, u32 len) { memcpy((u8 *)c + off, src, len); return 1; }
 static u32 m_ota_read(void *c, u32 off, u8 *dst, u32 len) { memcpy(dst, (const u8 *)c + off, len); return 1; }
 static u32 m_ota_act(void *c, u32 sz, u32 allow_no_rb) { (void)c; (void)sz; (void)allow_no_rb; return OTA_ERR_OK; }
-#if defined(ARCH_ARM)
-static u32 m_ota_fmt(void *c) { (void)c; return 0x0009u; }
-#endif
-
 typedef struct {
     u32 (*cap)(void *);
     u32 (*erase)(void *, u32, u32);
@@ -245,25 +246,15 @@ typedef struct {
     u32 (*activate)(void *, u32, u32);
     u32 (*rcap)(void *);
     u32 (*rread)(void *, u32, u8 *, u32);
-#if defined(ARCH_ARM)
-    u32 (*get_format)(void *);
-    u32 nrf_load_addr;
-    u32 nrf_chip_id;
-#else
     u32 format_type;
     u32 chip_id;
     u32 load_addr;
     const char *fw_ver;
-#endif
 } OtaVt;
 
 static const OtaVt g_ota_vt = {
     m_ota_cap, m_ota_erase, m_ota_write, m_ota_read, m_ota_act, 0, 0,
-#if defined(ARCH_ARM)
-    m_ota_fmt, 0, 0
-#else
     0u, 0x0009u, 0u, 0
-#endif
 };
 
 /* ============================================================================
@@ -450,37 +441,37 @@ static void test_2_direct_reactions_and_ui_ring(void) {
 static void test_3_mcrs_peer_data(void) {
     ALIGN4 u8 cmd[80];
 
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_INFO;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_INFO;
     CHECK(send_cmd(t_node_a, cmd, 2) >= 19, "t3_info_len");
-    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_info_op");
-    CHECK_EQ(t_out[4], MCRS_SUB_INFO, "t3_info_sub");
-    CHECK_EQ(t_out[5], MCRS_VERSION, "t3_info_ver");
+    CHECK_EQ(t_out[3], MCEP_OPCODE, "t3_info_op");
+    CHECK_EQ(t_out[4], MCEP_SUB_INFO, "t3_info_sub");
+    CHECK_EQ(t_out[5], MCEP_VERSION, "t3_info_ver");
 
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 2;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 2;
     wr_le32(cmd + 3, 0x12345678u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0xEF; cmd[14] = 0xBE;
     memcpy(cmd + 15, "PING", 4);
     CHECK_EQ(send_cmd(t_node_a, cmd, 19), 14u, "t3_send_len");
-    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_send_op");
-    CHECK_EQ(t_out[4], MCRS_SUB_SEND_PEER_DATA, "t3_send_sub");
+    CHECK_EQ(t_out[3], MCEP_OPCODE, "t3_send_op");
+    CHECK_EQ(t_out[4], MCEP_SUB_SEND_PEER_DATA, "t3_send_sub");
     u32 exp_ack = rd_le32(t_out + 6);
 
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 5u, "t3_rx_len");
-    CHECK_EQ(t_push[3], MCRS_PUSH_OPCODE, "t3_rx_push_op");
-    CHECK_EQ(t_push[4], MCRS_SUB_PEER_DATA_WAITING, "t3_rx_push_sub");
+    CHECK_EQ(t_push[3], MCEP_PUSH_OPCODE, "t3_rx_push_op");
+    CHECK_EQ(t_push[4], MCEP_SUB_PEER_DATA_WAITING, "t3_rx_push_sub");
     CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t3_auto_ack");
     CHECK_EQ(g_ui_msg_count, 2u, "t3_no_ui");
 
     cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_b, cmd, 1);
     CHECK_EQ(t_out[3], RESP_CODE_NO_MORE_MSGS, "t3_msgq_isolated");
 
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SYNC_PEER_DATA;
     CHECK_EQ(send_cmd(t_node_b, cmd, 2), 24u, "t3_sync_len");
-    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_sync_op");
-    CHECK_EQ(t_out[4], MCRS_SUB_SYNC_PEER_DATA, "t3_sync_sub");
+    CHECK_EQ(t_out[3], MCEP_OPCODE, "t3_sync_op");
+    CHECK_EQ(t_out[4], MCEP_SUB_SYNC_PEER_DATA, "t3_sync_sub");
     CHECK_EQ(t_out[17], 0xEF, "t3_app0"); CHECK_EQ(t_out[18], 0xBE, "t3_app1");
     CHECK_EQ(t_out[19], 4, "t3_dlen");
     CHECK_MEM(t_out + 20, "PING", 4, "t3_body");
@@ -680,6 +671,7 @@ static void test_5_repeater_air_and_pushes(void) {
     t_node_a[NODE_OFF_TEMP_VALID] = 1;
     t_node_a[NODE_OFF_TEMP_DC + 0] = (u8)(365u & 0xFFu);
     t_node_a[NODE_OFF_TEMP_DC + 1] = (u8)((365u >> 8) & 0xFFu);
+    t_sim_temp_dc = 365; /* self telemetry samples the fresh HAL temperature */
     cmd[0] = CMD_SEND_TELEMETRY_REQ; cmd[1] = 0; cmd[2] = 0; cmd[3] = 0;
     CHECK_EQ(send_cmd(t_node_a, cmd, 4), 19u, "t5_telem_self_temp_len");
     CHECK_EQ(t_out[15], 1u, "t5_telem_self_temp_ch");
@@ -701,6 +693,31 @@ static void test_5_repeater_air_and_pushes(void) {
     CHECK_EQ(t_push[18], 0x83u, "t5_telem_rem_t_lo");
     t_node_a[NODE_OFF_TEMP_VALID] = 0;
     t_node_r[NODE_OFF_TEMP_VALID] = 0;
+
+    /* 3c. Fresh HAL samples: good -> explicit INVALID -> good (no stale cache) */
+    cmd[0] = CMD_SEND_TELEMETRY_REQ; cmd[1] = 0; cmd[2] = 0; cmd[3] = 0;
+    t_sim_temp_dc = 265; /* 26.5 C */
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 19u, "t5_telem_temp_good_len");
+    CHECK_EQ(t_out[15], 1u, "t5_telem_temp_good_ch");
+    CHECK_EQ(t_out[16], (u8)LPP_TEMPERATURE, "t5_telem_temp_good_type");
+    CHECK_EQ(t_out[17], 0x01u, "t5_telem_temp_good_hi");
+    CHECK_EQ(t_out[18], 0x09u, "t5_telem_temp_good_lo");
+    CHECK_EQ(t_node_a[NODE_OFF_TEMP_VALID], 1u, "t5_telem_temp_good_valid");
+
+    t_sim_temp_dc = MC_TEMP_INVALID;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 15u, "t5_telem_temp_invalid_len");
+    CHECK_EQ(t_node_a[NODE_OFF_TEMP_VALID], 0u, "t5_telem_temp_invalid_cleared");
+    CHECK_EQ(rd_le16(t_node_a + NODE_OFF_TEMP_DC), 265u, "t5_telem_temp_invalid_last_good");
+
+    t_sim_temp_dc = 281; /* 28.1 C */
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 19u, "t5_telem_temp_recovered_len");
+    CHECK_EQ(t_out[15], 1u, "t5_telem_temp_recovered_ch");
+    CHECK_EQ(t_out[16], (u8)LPP_TEMPERATURE, "t5_telem_temp_recovered_type");
+    CHECK_EQ(t_out[17], 0x01u, "t5_telem_temp_recovered_hi");
+    CHECK_EQ(t_out[18], 0x19u, "t5_telem_temp_recovered_lo");
+    CHECK_EQ(t_node_a[NODE_OFF_TEMP_VALID], 1u, "t5_telem_temp_recovered_valid");
+    t_sim_temp_dc = MC_TEMP_INVALID;
+    t_node_a[NODE_OFF_TEMP_VALID] = 0;
 
     /* LOGOUT -> HAS_CONNECTION ERR */
     cmd[0] = CMD_LOGOUT; memcpy(cmd + 1, t_node_r + NODE_OFF_PUB_KEY, 32);
@@ -854,11 +871,11 @@ static void test_7_qa_adversarial_parity(void) {
     CHECK(rd_le16(g_comp_tx_pkt + PKT_OFF_TC0) != 0 && rd_le16(g_comp_tx_pkt + PKT_OFF_TC1) == 0, "t7_sc_tc");
 
     add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 0;
     wr_le32(cmd + 3, 0x13572468u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0xEF; cmd[14] = 0xBE; cmd[15] = 'O'; cmd[16] = 'K';
-    send_cmd(t_node_a, cmd, 17); CHECK_EQ(t_out[3], MCRS_OPCODE, "t7_mcrs_sc");
+    send_cmd(t_node_a, cmd, 17); CHECK_EQ(t_out[3], MCEP_OPCODE, "t7_mcrs_sc");
     CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_TXT_MSG << 2) | MC_ROUTE_TRANSPORT_FLOOD, "t7_mcrs_hdr");
     CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 0x40, "t7_mcrs_plen");
     CHECK(rd_le16(g_comp_tx_pkt + PKT_OFF_TC0) != 0 && rd_le16(g_comp_tx_pkt + PKT_OFF_TC1) == 0, "t7_mcrs_tc");
@@ -1005,8 +1022,8 @@ static void test_8_companion_ota_check_engine(void) {
     CHECK(tag != 0u, "t8_tag_nz");
     CHECK_EQ(plain[4], ANON_REQ_TYPE_FW_QUERY, "t8_opcode_1c");
     CHECK_EQ(plain[5], 0u, "t8_reply_plen0");
-    CHECK_EQ(plain[6], MCRS_BOARD_HELTEC_T114, "t8_mcrs_board");
-    CHECK_EQ(plain[7], MCRS_ROLE_COMPANION, "t8_mcrs_role");
+    CHECK_EQ(plain[6], MCEP_BOARD_HELTEC_T114, "t8_mcrs_board");
+    CHECK_EQ(plain[7], MCEP_ROLE_COMPANION, "t8_mcrs_role");
     CHECK_EQ(plain[24], 0x80u, "t8_fresh_stable");
     CHECK_MEM(plain + 25, g_comp_ota_owners, 8, "t8_owner8");
     CHECK_EQ(rd_le32(plain + 33), 163840u, "t8_max_file");
@@ -1130,8 +1147,8 @@ static void test_9_v119_packet1_bugfixes(void) {
     u32 enc_n = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_plain, 5);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t9_status_handled");
-    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT), "t9_status_direct_hdr");
-    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t9_status_direct_plen");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD), "t9_status_flood_fallback_hdr");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t9_status_flood_plen");
     u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     CHECK(rpay > 2, "t9_status_reply_nz");
     i32 dlen = mc_mac_then_decrypt(shared, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
@@ -1268,6 +1285,66 @@ static void test_10_v119_packet2_ro_pass_and_scope0(void) {
     enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t10_ro_cli_denied");
+
+    /* 2b. Upstream blank guest login parity:
+     *   - non-empty guest.password rejects blank password
+     *   - cleared guest.password ("") accepts blank password as PERM_ACL_GUEST (is_admin=0)
+     *   - saved PERM_ACL_ADMIN re-logging in with blank password keeps PERM_ACL_ADMIN (is_admin=1) */
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    /* guest.password is currently "guest1" -> blank login must be rejected */
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1735690300u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 33, plain, 5);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t10_blank_rejected_when_guest_set");
+
+    /* Clear guest.password -> blank login accepted as PERM_ACL_GUEST (shared_login=1, is_admin=0) */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set guest.password", 18, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t10_guest_clear_ok");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t10_blank_guest_ok");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dlen = mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 13, "t10_blank_guest_resp_len");
+    CHECK_EQ(dec[6], 0u, "t10_blank_guest_not_admin");
+    CHECK_EQ(dec[7], PERM_ACL_GUEST, "t10_blank_guest_perm");
+    CHECK_EQ(g_rptr_admin_acl[33], 1u, "t10_blank_guest_shared");
+
+    /* Blank guest CANNOT execute admin CLI over TXT_MSG */
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1735690310u);
+    plain[4] = (MC_TXT_TYPE_CLI_COMMAND << 2);
+    memcpy(plain + 5, "ver", 4);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_b[NODE_OFF_PUB_KEY];
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t10_blank_guest_cli_denied");
+
+    /* Saved PERM_ACL_ADMIN re-logging in with blank password keeps PERM_ACL_ADMIN & is_admin=1 */
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    CHECK_EQ(mc_repeater_acl_upsert_ex(t_node_b + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1735690300u, 0u), 1u, "t10_seed_saved_admin");
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1735690350u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 33, plain, 5);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t10_saved_admin_blank_relogin_ok");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dlen = mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 13, "t10_saved_admin_blank_resp_len");
+    CHECK_EQ(dec[6], 1u, "t10_saved_admin_blank_is_admin");
+    CHECK_EQ(dec[7], PERM_ACL_ADMIN, "t10_saved_admin_blank_perm");
 
     /* 3. Saved ACL protection: shared login cannot evict saved entries; cannot downgrade admin */
     memset(g_rptr_admin_acl, 0, 16 * 40);
@@ -1554,9 +1631,26 @@ static void test_12_v119_packet4_telem_push_and_gps(void) {
     rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
     CHECK_EQ(rd_le16(dec + 4), 600u, "t12_ro_volt_granted_600");
-    plen = mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64);
+
+    /* Insufficient output capacity must not consume baseline, push_count or recipient. */
+    u8 out_sentinel[32];
+    memset(out_sentinel, 0xA5, sizeof(out_sentinel));
+    memcpy(out_pub, out_sentinel, sizeof(out_sentinel));
+
+    /* Header too small (< 8B) */
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 7), 0u, "t12_ro_push_hdr_small");
+    CHECK_MEM(out_pub, out_sentinel, 32, "t12_ro_push_hdr_small_pub");
+
+    /* One byte short of full filtered report (8B hdr + 4B VOLTAGE = 12B; GPS stripped) */
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 11), 0u, "t12_ro_push_short1");
+    CHECK_MEM(out_pub, out_sentinel, 32, "t12_ro_push_short1_pub");
+
+    /* Same sample retries successfully at exact filtered size; shared filter strips GPS */
+    plen = mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 12);
     CHECK_EQ(plen, 12u, "t12_ro_push_gps_stripped"); /* 8B hdr + 4B VOLTAGE only (11B GPS stripped!) */
+    CHECK_MEM(out_pub, t_node_b + NODE_OFF_PUB_KEY, 32, "t12_ro_push_pub");
     CHECK_EQ(rd_le32(push_resp + 0), 0xAABBCCDDu, "t12_ro_push_tag");
+    CHECK_MEM(push_resp + 8, lpp, 4, "t12_ro_push_filtered_lpp");
     mc_telem_sub_reset();
 
     /* 3. Periodic GPS CLI & FSM (#3753, #3823, #3845) */
@@ -1796,7 +1890,7 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     n = run_comp_cli(t_node_a, "get tx", cres, sizeof(cres));
     CHECK_MEM(cres, "> 17", 4, "t13_comp_gtx");
     n = run_comp_cli(t_node_a, "mcrs", cres, sizeof(cres));
-    CHECK_MEM(cres, "> MCRS v3", 9, "t13_comp_mcrs");
+    CHECK_MEM(cres, "> MCEP v4", 9, "t13_comp_mcep");
     n = run_comp_cli(t_node_a, "fw", cres, sizeof(cres));
     CHECK_MEM(cres, "> ommesh-fw 1", 13, "t13_comp_fw");
     n = run_comp_cli(t_node_a, "reboot", cres, sizeof(cres));
@@ -1881,6 +1975,59 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     CHECK_EQ(dec[17], 0xBBu, "t13_req_nbr_snr1");
     CHECK_EQ(dec[26], 0xAAu, "t13_req_nbr_snr2");
 
+    /* 3b2. Issue #67: 50 neighbors read cleanly across 5 pages of 10 via REQ_TYPE_GET_NEIGHBOURS */
+    CHECK_EQ(NEIGHBOR_MAX, 50u, "t13_nbr_max_50");
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX);
+    memset(nb, 0, NEIGHBOR_MAX * NEIGHBOR_STRIDE);
+    for (u32 i = 0u; i < NEIGHBOR_MAX; i++) {
+        u8 *e = nb + i * NEIGHBOR_STRIDE;
+        e[0] = (u8)(0x40u + i);
+        e[1] = (u8)i;
+        wr_le32(e + 32u, 1760000001u + i); /* newest = 49 (age=50), oldest = 0 (age=99) */
+        e[36] = (u8)(i8)((i32)i - 20);
+    }
+    u32 page_seen = 0u;
+    for (u32 pg = 0u; pg < 5u; pg++) {
+        wr_le32(req_pl, 0x22334460u + pg);
+        req_pl[4] = REQ_TYPE_GET_NEIGHBOURS;
+        req_pl[5] = 0;
+        req_pl[6] = 10;                    /* 10 per page -> 5 pages for 50 */
+        wr_le16(req_pl + 7, (u16)(pg * 10u));
+        req_pl[9] = 0;                     /* newest first */
+        req_pl[10] = 4;                    /* 4-byte pubkey prefix */
+        en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_nbr50_page_ok");
+        rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+        dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+        CHECK(dl >= (i32)(8u + 10u * 9u), "t13_nbr50_page_len");
+        CHECK_EQ(rd_le16(dec + 4), 50u, "t13_nbr50_total");
+        CHECK_EQ(rd_le16(dec + 6), 10u, "t13_nbr50_cnt");
+        for (u32 k = 0u; k < 10u; k++) {
+            u32 rank = pg * 10u + k;
+            u32 orig = 49u - rank;
+            const u8 *row = dec + 8u + k * 9u;
+            CHECK_EQ(row[0], (u8)(0x40u + orig), "t13_nbr50_pub0");
+            CHECK_EQ(row[1], (u8)orig, "t13_nbr50_pub1");
+            CHECK_EQ(rd_le32(row + 4u), 1760000100u - (1760000001u + orig), "t13_nbr50_age");
+            CHECK_EQ((i32)(i8)row[8], (i32)orig - 20, "t13_nbr50_snr");
+            page_seen++;
+        }
+    }
+    CHECK_EQ(page_seen, 50u, "t13_nbr50_all_50_read");
+    /* Page past end (offset=50) returns total=50, results=0 */
+    wr_le32(req_pl, 0x2233446Fu);
+    req_pl[4] = REQ_TYPE_GET_NEIGHBOURS;
+    req_pl[5] = 0; req_pl[6] = 10; wr_le16(req_pl + 7, 50u); req_pl[9] = 0; req_pl[10] = 4;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_nbr50_eof_ok");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 8, "t13_nbr50_eof_len");
+    CHECK_EQ(rd_le16(dec + 4), 50u, "t13_nbr50_eof_total");
+    CHECK_EQ(rd_le16(dec + 6), 0u, "t13_nbr50_eof_cnt");
+
     /* 3c. REQ_TYPE_GET_OWNER_INFO (0x07) */
     wr_le32(req_pl, 0x33445566u);
     req_pl[4] = REQ_TYPE_GET_OWNER_INFO;
@@ -1961,23 +2108,39 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     const char *fw = (const char *)(t_out + 3 + 60);
     u32 fwlen = 0;
     while (fwlen < 20u && fw[fwlen] != '\0') fwlen++;
-    CHECK(fwlen >= 3u && fw[fwlen - 3] == '-' && fw[fwlen - 2] == 'r' && fw[fwlen - 1] == 's',
-          "t14_dev_info_rs_suffix");
+    CHECK(fwlen >= 10u && memcmp(fw, "ommesh-fw ", 10u) == 0 &&
+          !(fwlen >= 3u && fw[fwlen - 3] == '-' && fw[fwlen - 2] == 'r' && fw[fwlen - 1] == 's'),
+          "t14_dev_info_fw_ver");
 
-    /* 2. MCRS SUB_INFO exposes MCRS_CAP_POWERSAVING & MCRS_CAP_PEER_DATA */
-    cmd[0] = MCRS_OPCODE;
-    cmd[1] = MCRS_SUB_INFO;
+    /* 2. MCEP v4 SUB_INFO exposes versioned features (powersave:1 & peer_data:1) */
+    cmd[0] = MCEP_OPCODE;
+    cmd[1] = MCEP_SUB_INFO;
     u32 mlen = send_cmd(t_node_a, cmd, 2);
-    CHECK(mlen >= 18u && t_out[3] == MCRS_OPCODE && t_out[4] == MCRS_SUB_INFO, "t14_mcrs_info");
-    CHECK_EQ(t_out[5], MCRS_VERSION, "t14_mcrs_ver");
-    u32 caps = rd_le32(t_out + 3 + 9);
-    CHECK((caps & MCRS_CAP_POWERSAVING) != 0u, "t14_cap_powersaving");
-    CHECK((caps & MCRS_CAP_PEER_DATA) != 0u, "t14_cap_peer_data");
+    CHECK(mlen >= 16u && t_out[3] == MCEP_OPCODE && t_out[4] == MCEP_SUB_INFO, "t14_mcep_info");
+    CHECK_EQ(t_out[5], MCEP_VERSION, "t14_mcep_ver");
+    {
+        u32 vlen = t_out[3u + 9u];
+        u32 foff = 3u + 10u + vlen;
+        CHECK(foff < mlen, "t14_mcep_feat_hdr");
+        u32 fcnt = t_out[foff];
+        CHECK(foff + 1u + fcnt * 2u == mlen, "t14_mcep_feat_len");
+        u8 ps_v = 0u, pd_v = 0u, tq_v = 0u;
+        for (u32 fi = 0u; fi < fcnt; fi++) {
+            u8 fid = t_out[foff + 1u + fi * 2u];
+            u8 fver = t_out[foff + 2u + fi * 2u];
+            if (fid == MCEP_FEAT_POWERSAVE) ps_v = fver;
+            if (fid == MCEP_FEAT_PEER_DATA) pd_v = fver;
+            if (fid == MCEP_FEAT_TX_QUEUE) tq_v = fver;
+        }
+        CHECK_EQ(ps_v, 1u, "t14_feat_powersave");
+        CHECK_EQ(pd_v, 1u, "t14_feat_peer_data");
+        CHECK_EQ(tq_v, 1u, "t14_feat_tx_queue");
+    }
 
     /* 3. Duplicate TXT_TYPE_PEER_DATA suppresses PUSH_MCRS [0xE0,0x03], still sends 6B ACK */
     add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
     add_contact_cmd(t_node_b, t_node_a, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 1;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 1;
     wr_le32(cmd + 3, 1760009999u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0x34; cmd[14] = 0x12;
@@ -1986,14 +2149,14 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 5u, "t14_pd_first_push");
-    CHECK_EQ(t_push[3], MCRS_PUSH_OPCODE, "t14_pd_first_op");
+    CHECK_EQ(t_push[3], MCEP_PUSH_OPCODE, "t14_pd_first_op");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 6u, "t14_pd_ack_6b");
     /* Replay exact same packet -> duplicate: no PUSH_MCRS (returns 0), still emits 6B ACK */
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t14_pd_dup_no_push");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 6u, "t14_pd_dup_still_acks");
     /* Drain the one queued frame */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SYNC_PEER_DATA;
     CHECK(send_cmd(t_node_b, cmd, 2) >= 24u, "t14_pd_drain_1");
     CHECK_EQ(send_cmd(t_node_b, cmd, 2), 5u, "t14_pd_drain_empty");
 
@@ -2005,8 +2168,8 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
 
     /* 4a. Companion LoRa REQ_TYPE_MCRS SUB_INFO */
     wr_le32(req_pl, 0x55667788u);
-    req_pl[4] = MCRS_OPCODE;
-    req_pl[5] = MCRS_SUB_INFO;
+    req_pl[4] = MCEP_OPCODE;
+    req_pl[5] = MCEP_SUB_INFO;
     memset(t_pkt1, 0, sizeof(t_pkt1));
     t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
     t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
@@ -2020,8 +2183,8 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     i32 dl = mc_mac_then_decrypt(sh_ab, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
     CHECK(dl >= 17, "t14_comp_lora_mcrs_dlen");
     CHECK_EQ(rd_le32(dec), 0x55667788u, "t14_comp_lora_mcrs_tag");
-    CHECK_EQ(dec[4], MCRS_SUB_INFO, "t14_comp_lora_mcrs_no_0x70");
-    CHECK_EQ(dec[5], MCRS_VERSION, "t14_comp_lora_mcrs_ver");
+    CHECK_EQ(dec[4], MCEP_SUB_INFO, "t14_comp_lora_mcrs_no_0x70");
+    CHECK_EQ(dec[5], MCEP_VERSION, "t14_comp_lora_mcrs_ver");
 
     /* 4b. Repeater LoRa REQ_TYPE_MCRS SUB_INFO & SUB_ACL_PAGE (admin only, NO 0x70!) */
     g_rptr_admin_cnt = 0;
@@ -2037,11 +2200,11 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     dl = mc_mac_then_decrypt(sh_br, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
     CHECK(dl >= 17, "t14_rptr_sub_info_dlen");
-    CHECK_EQ(dec[4], MCRS_SUB_INFO, "t14_rptr_sub_info_no_0x70");
-    CHECK_EQ(dec[5], MCRS_VERSION, "t14_rptr_sub_info_ver");
+    CHECK_EQ(dec[4], MCEP_SUB_INFO, "t14_rptr_sub_info_no_0x70");
+    CHECK_EQ(dec[5], MCEP_VERSION, "t14_rptr_sub_info_ver");
 
     /* SUB_ACL_PAGE: RO client silently rejected */
-    req_pl[5] = MCRS_SUB_ACL_PAGE;
+    req_pl[5] = MCEP_SUB_ACL_PAGE;
     req_pl[6] = 0u;
     en = mc_encrypt_then_mac(sh_br, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 7u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
@@ -2055,7 +2218,7 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     dl = mc_mac_then_decrypt(sh_ar, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
     CHECK(dl >= 7 + 14, "t14_rptr_acl_page_dlen");
-    CHECK_EQ(dec[4], MCRS_SUB_ACL_PAGE, "t14_rptr_acl_page_no_0x70");
+    CHECK_EQ(dec[4], MCEP_SUB_ACL_PAGE, "t14_rptr_acl_page_no_0x70");
     CHECK_EQ(dec[5], 2u, "t14_rptr_acl_total");
     CHECK_EQ(dec[6], 2u, "t14_rptr_acl_returned");
     CHECK_MEM(dec + 7, t_node_a + NODE_OFF_PUB_KEY, 6, "t14_rptr_acl_row0");
@@ -2143,6 +2306,29 @@ static void test_15_repeater_path_hash_mode(void) {
     CHECK_EQ(mc_advert_build_packet(t_node_r, pkt), 1u, "t15_adv_build_m1");
     CHECK_EQ(pkt[PKT_OFF_PATH_LEN], 0x40u, "t15_adv_plen_2byte");
 
+    /* Verify flood remote-admin reply (LOGIN) also uses repeater's 2-byte hash_mode (0x40) */
+    {
+        ALIGN4 u8 req_pkt[PKT_STRUCT_SIZE];
+        ALIGN4 u8 rep_pkt[PKT_STRUCT_SIZE];
+        ALIGN4 u8 ack_pkt[PKT_STRUCT_SIZE];
+        u8 secret[32], plain[16];
+        memset(req_pkt, 0, sizeof(req_pkt));
+        memset(rep_pkt, 0, sizeof(rep_pkt));
+        memset(ack_pkt, 0, sizeof(ack_pkt));
+        mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, secret);
+        wr_le32(plain, rd_le32(t_node_r + NODE_OFF_RTC_SEC) + 100u);
+        memcpy(plain + 4, t_node_r + NODE_OFF_ADMIN_PASS, 8u);
+        req_pkt[PKT_OFF_HEADER]   = (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD);
+        req_pkt[PKT_OFF_PATH_LEN] = 0x41u; /* 1 hop in 2B mode */
+        req_pkt[PKT_OFF_PAYLOAD]  = t_node_r[NODE_OFF_PUB_KEY];
+        memcpy(req_pkt + PKT_OFF_PAYLOAD + 1u, t_node_a + NODE_OFF_PUB_KEY, 32u);
+        u32 elen = mc_encrypt_then_mac(secret, req_pkt + PKT_OFF_PAYLOAD + 33u, plain, 12u);
+        wr_le16(req_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(elen + 33u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, req_pkt, rep_pkt, ack_pkt), 1u, "t15_login_flood_ok");
+        CHECK_EQ(rep_pkt[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t15_login_reply_flood");
+        CHECK_EQ(rep_pkt[PKT_OFF_PATH_LEN], 0x40u, "t15_login_reply_2byte_hm");
+    }
+
     /* Set 3-byte mode (2) -> advert carries path_len = 0x80 */
     n = mc_repeater_cli(t_node_r, (const u8 *)"set path.hash.mode 2", 20u, t_out, 160u);
     CHECK_MEM(t_out, "OK", 2, "t15_phm_set2_ok");
@@ -2206,13 +2392,8 @@ static ALIGN4 u8 t16_fwcache[8192];
 static ALIGN4 u8 t16_running[128];
 static u32       t16_activated_sz;
 
-#if defined(ARCH_XTENSA)
-#define T16_FL_OK  1
-#define T16_FL_ERR 0
-#else
 #define T16_FL_OK  0
 #define T16_FL_ERR -1
-#endif
 static i32 t16_fl_read(void *ctx, u32 addr, u8 *buf, u32 len) {
     (void)ctx;
     if (addr + len > sizeof(t16_fwcache)) return T16_FL_ERR;
@@ -2245,13 +2426,15 @@ static u32 t16_act(void *ctx, u32 sz, u32 allow_no_rb) {
     t16_activated_sz = sz;
     return OTA_ERR_OK;
 }
+static u32 t16_stage_writes, t16_fail_write;
+static u32 t16_ota_write(void *ctx, u32 off, const u8 *buf, u32 len) {
+    t16_stage_writes++;
+    if (t16_fail_write) return 0u;
+    return m_ota_write(ctx, off, buf, len);
+}
 static const OtaVt t16_ota_vt = {
-    m_ota_cap, m_ota_erase, m_ota_write, m_ota_read, t16_act, t16_rcap, t16_rread,
-#if defined(ARCH_ARM)
-    m_ota_fmt, 0, 0
-#else
+    m_ota_cap, m_ota_erase, t16_ota_write, m_ota_read, t16_act, t16_rcap, t16_rread,
     0u, 0x0009u, 0u, 0
-#endif
 };
 
 static u32 t16_build_mcfd(u8 *out, u8 board, u8 role, u32 ctr,
@@ -2305,15 +2488,28 @@ static u32 t16_build_mcfd(u8 *out, u8 board, u8 role, u32 ctr,
     return pos;
 }
 
+enum { T16_BAD_SIGNATURE, T16_MANUAL, T16_RESUME, T16_AUTO_OFF, T16_MANUAL_OFF, T16_FLASH_FAIL };
+
 static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
                               const u8 *root_fp, const u8 *mcfd, u32 mcfd_len,
-                              u32 expect_ok) {
+                              u32 scenario) {
     memset(t_ota_sess, 0, sizeof(t_ota_sess));
     memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
     t16_activated_sz = 0u;
+    t16_stage_writes = 0u;
+    t16_fail_write = scenario == T16_FLASH_FAIL;
     g_ui_ota_prompt_en = is_rptr ? 0u : 1u; /* Companion has display push-OTA prompt enabled */
     g_ui_ota_decision  = 0u;
 
+    u8 root_cmd[76];
+    static const char hex[] = "0123456789abcdef";
+    memcpy(root_cmd, "set fw.root ", 12u);
+    for (u32 k = 0u; k < 32u; k++) {
+        root_cmd[12u + k * 2u] = hex[root_fp[k] >> 4];
+        root_cmd[13u + k * 2u] = hex[root_fp[k] & 15u];
+    }
+    mc_repeater_cli(client_node, root_cmd, sizeof(root_cmd), t_out, 64u);
+    CHECK(memcmp(t_out, "OK", 2u) == 0, "t16_root_cli");
     mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
     static T16RelPolicy pol;
     pol.roots = root_fp; pol.roots_count = 1u;
@@ -2332,13 +2528,20 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
 
     u32 now_ms = 10000u;
     mc_fwstore_sync(0u, "nw.ommesh.ru", 10u); /* client has no Wi-Fi -> forces LoRa 0x1C/0x1D */
+    wr_le32(client_node + NODE_OFF_UPTIME_MS, now_ms);
     mc_fwpull_init(now_ms, is_rptr);
-    CHECK_EQ(mc_fwpull_trigger(client_node, t_ota_sess, now_ms, 1u), 1u, "t16_trigger");
+    if (scenario <= T16_MANUAL || scenario == T16_FLASH_FAIL || scenario == T16_MANUAL_OFF) {
+        mc_repeater_cli(client_node, (const u8 *)"fw update", 9u, t_out, 64u);
+        CHECK(memcmp(t_out, "OK", 2u) == 0, "t16_update_cli");
+    } else {
+        now_ms += 600000u; /* first scheduled background check */
+    }
 
     /* Simulate LoRa exchange + repeater background HTTP fetch into FlashFwStore */
-    u32 fetched = 0u, lora_pkts = 0u;
-    for (u32 step = 0u; step < 80u; step++) {
-        now_ms += 3000u;
+    u32 fetched = 0u, lora_pkts = 0u, action_sent = 0u, pauses = 0u;
+    u32 paused = 0u;
+    for (u32 step = 0u; step < 180u; step++) {
+        now_ms += (scenario == T16_RESUME && t16_stage_writes && pauses < 2u) ? 30000u : 3000u;
         wr_le32(t_node_r + NODE_OFF_UPTIME_MS, now_ms);
         wr_le32(client_node + NODE_OFF_UPTIME_MS, now_ms);
 
@@ -2355,6 +2558,10 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
         mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
         if (mc_fwpull_poll(client_node, t_ota_sess, now_ms, t_pkt1)) {
             lora_pkts++;
+            if (scenario == T16_RESUME && t16_stage_writes && pauses < 2u) {
+                paused = 0u;
+                continue;
+            }
             /* Serving repeater is online and answers 0x1C/0x1D */
             mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
             if (mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0)) {
@@ -2362,11 +2569,40 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
                 mc_fwpull_rx_response(client_node, t_ota_sess, t_pkt2, now_ms + 250u);
             }
         }
-        if (t16_activated_sz != 0u) break;
+        u8 ss[80];
+        u32 sl = mc_fwpull_format_status(ss, sizeof(ss));
+        if (scenario == T16_RESUME && !paused && sl >= 7u && memcmp(ss, "paused ", 7u) == 0) {
+            paused = 1u;
+            pauses++;
+        }
+        if (!action_sent && ((scenario == T16_RESUME && t16_stage_writes) ||
+             ((scenario == T16_AUTO_OFF || scenario == T16_MANUAL_OFF) &&
+              sl >= 11u && memcmp(ss, "installing ", 11u) == 0))) {
+            const char *cmd = scenario == T16_RESUME ? "fw check" : "set fw.auto off";
+            u32 n = mc_repeater_cli(client_node, (const u8 *)cmd, (u32)strlen(cmd), t_out, 64u);
+            CHECK(n >= 2u && memcmp(t_out, "OK", 2u) == 0, "t16_intervening_cli_ok");
+            action_sent = 1u;
+        }
+        if (t16_activated_sz != 0u || (scenario == T16_FLASH_FAIL && t16_stage_writes)) break;
     }
 
     CHECK(lora_pkts >= 4u, "t16_lora_pkts_exchanged");
-    if (expect_ok) {
+    if (scenario == T16_RESUME || scenario == T16_AUTO_OFF) {
+        CHECK_EQ(action_sent, 1u, "t16_manual_intervention");
+        CHECK_EQ(mc_fwpull_is_ready(), 1u, "t16_stays_ready");
+        CHECK_EQ(t16_activated_sz, 0u, "t16_no_auto_activation");
+        CHECK((rd_le16(client_node + NODE_OFF_FLAGS) & 0x0200u) == 0u, "t16_no_auto_reboot");
+        if (scenario == T16_RESUME) {
+            CHECK_EQ(pauses, 2u, "t16_partial_then_query_timeout");
+            CHECK_EQ(t16_stage_writes, 2u, "t16_resume_does_not_rewrite_first_chunk");
+        }
+    } else if (scenario == T16_FLASH_FAIL) {
+        u8 ss[64];
+        u32 sl = mc_fwpull_format_status(ss, sizeof(ss));
+        CHECK_EQ(t16_stage_writes, 1u, "t16_flash_failure_detected_on_first_chunk");
+        CHECK(sl >= 18u && memcmp(ss, "flash write failed", 18u) == 0, "t16_flash_error_reported");
+        CHECK_EQ(t16_activated_sz, 0u, "t16_flash_error_no_activation");
+    } else if (scenario == T16_MANUAL || scenario == T16_MANUAL_OFF) {
         CHECK_EQ(t16_activated_sz, 128u, "t16_activated_128");
         CHECK((rd_le16(client_node + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t16_reboot_flag");
     } else {
@@ -2412,20 +2648,24 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
     u8 mcfd[600];
     u32 mcfd_len = t16_build_mcfd(mcfd, 10u, 2u, 301u, t16_running, new_img, 128u,
                                   root_prv, root_pub, "1-rs-301");
-    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, 1u);
+    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, T16_MANUAL);
     CHECK_MEM(t_ota_slot, new_img, 128u, "t16_comp_flash_matches_new");
+
+    for (u32 scenario = T16_RESUME; scenario <= T16_FLASH_FAIL; scenario++) {
+        t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, scenario);
+    }
 
     /* Subtest B: Repeater (board=10, role=1) <- Repeater over LoRa 0x1C/0x1D */
     mcfd_len = t16_build_mcfd(mcfd, 10u, 1u, 301u, t16_running, new_img, 128u,
                               root_prv, root_pub, "1-rs-301");
-    t16_run_lora_pull(t_node_b, 1u, 10u, 1u, root_fp, mcfd, mcfd_len, 1u);
+    t16_run_lora_pull(t_node_b, 1u, 10u, 1u, root_fp, mcfd, mcfd_len, T16_MANUAL);
     CHECK_MEM(t_ota_slot, new_img, 128u, "t16_rptr_flash_matches_new");
 
     /* Subtest C: Tampered Ed25519 signature rejected before install */
     mcfd_len = t16_build_mcfd(mcfd, 10u, 2u, 301u, t16_running, new_img, 128u,
                               root_prv, root_pub, "1-rs-301");
     mcfd[120] ^= 0x01u;
-    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, 0u);
+    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, T16_BAD_SIGNATURE);
 
     /* Subtest D: Calm UX invariants:
      *   D1. `fw check` under `fw.auto=install` downloads to READY and NEVER auto-reboots
@@ -2535,6 +2775,65 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
         CHECK_EQ(t16_activated_sz, 128u, "t16d_ui_accept_committed");
         CHECK((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t16d_ui_accept_reboot_set");
+
+        /* D1c (#88 / A1): Companion UI button "Проверить" -> READY (NO auto-install/reboot),
+         * for BOTH fw.auto=off and fw.auto=install; then explicit 2nd press "Установить" -> COMMIT! */
+        for (u32 mode_i = 0u; mode_i < 2u; mode_i++) {
+            memset(t_ota_sess, 0, sizeof(t_ota_sess));
+            memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
+            t16_activated_sz = 0u;
+            g_ui_ota_state = OTA_UI_IDLE;
+            g_ui_ota_decision = OTA_DECISION_NONE;
+            g_ui_ota_done = 0u;
+            g_ui_ota_total = 0u;
+            mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
+            mc_ota_set_policy(t_ota_sess, &pol_d, 10u, 1u, 300u);
+            if (mode_i == 0u) mc_repeater_cli(t_node_b, (const u8 *)"set fw.auto off", 15u, t_out, 128u);
+            else              mc_repeater_cli(t_node_b, (const u8 *)"set fw.auto install", 19u, t_out, 128u);
+            wr_le16(t_node_b + NODE_OFF_FLAGS, (u16)(rd_le16(t_node_b + NODE_OFF_FLAGS) & ~0x0200u));
+            memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+            mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+            mc_fwstore_sync(1u, "nw.ommesh.ru", 10u);
+
+            now_ms = 50000u + mode_i * 20000u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_init(now_ms, 0u);
+            /* 1st press ("Проверить"): check-only, must NEVER auto-commit or reboot */
+            CHECK_EQ(mc_fwpull_ui_ota_press(t_node_b, t_ota_sess, now_ms), 1u, "t88_check_press");
+            u32 f88 = 0u;
+            for (u32 step = 0u; step < 30u; step++) {
+                now_ms += 100u;
+                wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+                mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+                T16FwFetchJob job;
+                if (!f88 && mc_fwstore_take_pending_fetch(&job)) {
+                    memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
+                    mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+                    f88 = 1u;
+                }
+            }
+            CHECK_EQ(mc_fwpull_is_ready(), 1u, "t88_after_check_is_ready");
+            CHECK_EQ(t16_activated_sz, 0u, "t88_after_check_no_commit");
+            CHECK_EQ((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u), 0u, "t88_after_check_no_reboot");
+
+            /* Dismiss prompt -> OTA page now shows "Установить"; 2nd press explicitly commits! */
+            g_ui_ota_decision = OTA_DECISION_REJECT;
+            g_ui_ota_state    = OTA_UI_IDLE;
+            now_ms += 100u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+            CHECK_EQ(mc_fwpull_is_ready(), 1u, "t88_ready_after_dismiss");
+            CHECK_EQ(mc_fwpull_ui_ota_press(t_node_b, t_ota_sess, now_ms), 1u, "t88_install_press");
+            now_ms += 1600u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+            CHECK_EQ(t16_activated_sz, 128u, "t88_install_committed");
+            CHECK((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t88_install_reboot_set");
+        }
+        /* OTA_UI_READY returns 2 (caller triggers ready reboot/apply) */
+        g_ui_ota_state = OTA_UI_READY;
+        CHECK_EQ(mc_fwpull_ui_ota_press(t_node_b, t_ota_sess, now_ms), 2u, "t88_ui_ready_returns_2");
+        g_ui_ota_state = OTA_UI_IDLE;
 
         /* D2: Re-stage and verify `fw install` replies immediately BEFORE commit, then commits after 1.5s */
         memset(t_ota_sess, 0, sizeof(t_ota_sess));
@@ -2765,6 +3064,148 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 mc_repeater_cli(t_node_r, (const u8 *)"set fw.source auto", 18u, t_out, 64u);
             }
 
+            /* Issues #69 & #72 regressions:
+             *   69a: Wi-Fi timeout + silent LoRa peer preserves BOTH Wi-Fi error & `lora no reply`.
+             *   69b: Wi-Fi timeout + LoRa UNAVAILABLE distinguishes unavailable from up-to-date AND
+             *        clears server_down so next automatic poll retries recovered Wi-Fi server!
+             *   69c: Distinct final statuses for UNAVAILABLE, BAD_REQUEST, and NONE.
+             *   72:  LoRa download status shows `downloading <ver> via lora from <peer> <pct>%`
+             *        (and NEVER shows `downloading ... from` during STEP_QUERY), and Wi-Fi staging
+             *        shows `staging <ver> via wifi from <host> <pct>%`. */
+            {
+                /* Leave only 1 neighbor (node_r1) on t_node_a for deterministic fallback tests */
+                t_node_a[NODE_OFF_NEIGHBOR_COUNT] = 1u;
+
+                /* 69a: Wi-Fi timeout + silent LoRa neighbor -> status preserves wifi error AND lora no reply */
+                memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+                mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 1u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69a_trig");
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69a_wifi_q");
+                T16FwFetchJob j69;
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69a_wifi_take");
+                mc_fwstore_record_fail(&j69, t_udivmod(now_ms, 1000u, 0), "timeout");
+                now_ms += 2000u;
+                /* Poll through all LoRa retries with no reply */
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69a_lora_try1");
+                /* #72: during STEP_QUERY, status says `asking lora`, not `downloading ... from` */
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "asking lora ") >= 0, "t72_asking_not_downloading");
+                CHECK(t_strfind((const char *)stbuf, sl, "downloading ") < 0, "t72_no_dl_during_query");
+                u32 q_exhausted = 0u;
+                for (u32 qt = 0u; qt < 12u; qt++) {
+                    now_ms += 60000u;
+                    if (mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1) == 0u) {
+                        q_exhausted = 1u;
+                        break;
+                    }
+                }
+                CHECK_EQ(q_exhausted, 1u, "t69a_lora_exhausted");
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "wifi error: timeout") >= 0, "t69a_keeps_wifi_err");
+                CHECK(t_strfind((const char *)stbuf, sl, "lora no reply") >= 0, "t69a_keeps_lora_no_reply");
+
+                /* 69b: Wi-Fi timeout -> LoRa UNAVAILABLE -> server recovers -> next AUTO poll queries Wi-Fi! */
+                memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+                mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 1u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69b_trig");
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_wifi_q");
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69b_wifi_take");
+                mc_fwstore_record_fail(&j69, t_udivmod(now_ms, 1000u, 0), "timeout");
+                now_ms += 2000u;
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69b_lora_try1");
+                {
+                    u8 sec1[32], rplain[128], ans[8];
+                    mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1);
+                    u16 qplen = rd_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN);
+                    mc_mac_then_decrypt(sec1, rplain, t_pkt1 + PKT_OFF_PAYLOAD + 33u, (u32)(qplen - 33u));
+                    memcpy(ans, rplain, 4u);
+                    ans[4] = 3u; /* FWSHARE_ST_UNAVAILABLE */
+                    memset(t_pkt2, 0, PKT_OFF_PATH);
+                    t_pkt2[PKT_OFF_HEADER] = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+                    t_pkt2[PKT_OFF_PAYLOAD + 0u] = t_node_a[NODE_OFF_PUB_KEY];
+                    t_pkt2[PKT_OFF_PAYLOAD + 1u] = node_r1[NODE_OFF_PUB_KEY];
+                    u32 elen = mc_encrypt_then_mac(sec1, t_pkt2 + PKT_OFF_PAYLOAD + 2u, ans, 5u);
+                    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + elen));
+                    CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 150u), 1u, "t69b_rx_unavail");
+                }
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "wifi error: timeout") >= 0, "t69b_keeps_wifi_err");
+                CHECK(t_strfind((const char *)stbuf, sl, "lora peer unavailable") >= 0, "t69b_shows_unavail");
+                CHECK(t_strfind((const char *)stbuf, sl, "has no updates") < 0, "t69b_not_no_updates");
+
+                /* Advance past 1-hour automatic retry interval (NO manual trigger!): must re-query Wi-Fi! */
+                now_ms += 3605000u;
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_auto_tries_wifi_not_lora");
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69b_auto_requeued_wifi_fetch");
+
+                /* 69c: Pinned LoRa source (no Wi-Fi): BAD_REQUEST vs UNAVAILABLE produce distinct statuses */
+                {
+                    static const char hex[] = "0123456789abcdef";
+                    u8 scmd[24];
+                    memcpy(scmd, "set fw.source ", 14u);
+                    for (u32 k = 0u; k < 4u; k++) {
+                        scmd[14u + k * 2u]      = (u8)hex[node_r1[NODE_OFF_PUB_KEY + k] >> 4];
+                        scmd[14u + k * 2u + 1u] = (u8)hex[node_r1[NODE_OFF_PUB_KEY + k] & 0x0Fu];
+                    }
+                    mc_repeater_cli(t_node_r, scmd, 22u, t_out, 64u);
+                }
+                const u8 st_codes[2] = { 3u /* UNAVAILABLE */, 5u /* BAD_REQUEST */ };
+                const char *st_exp[2] = { "lora peer unavailable", "lora peer rejected" };
+                for (u32 ci = 0u; ci < 2u; ci++) {
+                    mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                    mc_fwpull_init(now_ms, 1u);
+                    CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69c_trig");
+                    CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69c_tx");
+                    u8 sec1[32], rplain[128], ans[8];
+                    mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1);
+                    u16 qplen = rd_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN);
+                    mc_mac_then_decrypt(sec1, rplain, t_pkt1 + PKT_OFF_PAYLOAD + 33u, (u32)(qplen - 33u));
+                    memcpy(ans, rplain, 4u);
+                    ans[4] = st_codes[ci];
+                    memset(t_pkt2, 0, PKT_OFF_PATH);
+                    t_pkt2[PKT_OFF_HEADER] = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+                    t_pkt2[PKT_OFF_PAYLOAD + 0u] = t_node_a[NODE_OFF_PUB_KEY];
+                    t_pkt2[PKT_OFF_PAYLOAD + 1u] = node_r1[NODE_OFF_PUB_KEY];
+                    u32 elen = mc_encrypt_then_mac(sec1, t_pkt2 + PKT_OFF_PAYLOAD + 2u, ans, 5u);
+                    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + elen));
+                    CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 150u), 1u, "t69c_rx");
+                    sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                    CHECK(t_strfind((const char *)stbuf, sl, st_exp[ci]) >= 0,
+                          (ci == 0u) ? "t69c_unavail_distinct" : "t69c_badreq_distinct");
+                    now_ms += 2000u;
+                }
+                mc_repeater_cli(t_node_r, (const u8 *)"set fw.source auto", 18u, t_out, 64u);
+
+                /* 72: LoRa download status includes `downloading D306 via lora from <peer> <pct>%` */
+                memcpy(t_node_a + NODE_OFF_NEIGHBORS, saved_a_nb0, NEIGHBOR_STRIDE); /* restore t_node_r as neighbor 0 */
+                t_node_a[NODE_OFF_NEIGHBOR_COUNT] = 1u;
+                memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+                mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+                mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 0u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t72_lora_trig");
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t72_lora_q1");
+                /* Pre-populate t_node_r's cache via one FETCHING cycle -> READY */
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t72_rptr_fetching");
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t72_rptr_take");
+                memcpy(t16_fwcache + j69.flash_addr, mcfd, mcfd_len);
+                mc_fwstore_complete_fetch(&j69, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+                /* Now t_node_r responds READY immediately to the query -> companion enters STEP_GET */
+                CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t72_rptr_ready");
+                mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 200u), 1u, "t72_rx_ready");
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "downloading D306 via lora from ") >= 0,
+                      "t72_lora_dl_shows_from_peer");
+                CHECK(t_strfind((const char *)stbuf, sl, "%") >= 0, "t72_lora_dl_shows_pct");
+            }
+
             /* Restore t_node_a neighbors */
             t_node_a[NODE_OFF_NEIGHBOR_COUNT] = saved_a_nb;
             memcpy(t_node_a + NODE_OFF_NEIGHBORS, saved_a_nb0, NEIGHBOR_STRIDE);
@@ -2898,7 +3339,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     g_ui_msg_count = 0u;
     g_comp_fg_en = 0u;
     memset(g_comp_fg_state, 0, 912u);
-    mc_mcrs_queue_reset();
+    mc_mcep_queue_reset();
     mc_comp_txq_init(g_comp_txq);
     mc_ack_table_init(0);
 
@@ -2939,6 +3380,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     u32 en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
     memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t18_drop_plain_no_push_route");
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t18_drop_plain_no_push");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t18_drop_plain_no_ack");
     CHECK_EQ(g_ui_msg_count, ui_before, "t18_drop_plain_no_ui");
@@ -2952,6 +3394,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 14u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
     memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t18_drop_signed_no_push_route");
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t18_drop_signed_no_push");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t18_drop_signed_no_ack");
     CHECK_EQ(g_ui_msg_count, ui_before, "t18_drop_signed_no_ui");
@@ -2961,9 +3404,14 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK(send_cmd(t_node_b, cmd, 1) > 4u, "t18_pop_one");
     CHECK_EQ(g_msgq_count, 31u, "t18_q31");
     memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t18_accept_after_room_route");
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_accept_after_room");
     CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_accept_ack");
     CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t18_accept_ui");
+
+    /* An accepted message must stay in the mesh dedup table. */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_DROP, "t18_retry_delivered_once");
+    CHECK_EQ(g_msgq_count, 32u, "t18_retry_q32");
 
     /* --- 18b (PR #63/#65): Channel-first eviction preserves DMs; full channel queue still admits peer data --- */
     g_msgq_head = 0u;
@@ -2998,7 +3446,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_evict_chan_ack");
 
     /* Peer data is admitted into isolated PDQ even while msgq is 100% full */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 0;
     wr_le32(cmd + 3, 1770000500u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0x00; cmd[14] = 0x01;
@@ -3021,7 +3469,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK_MEM(t_out + slen - 3u, "c01", 3u, "t18_c00_evicted");
 
     /* --- 18c (PR #64): Read-only lookup does NOT insert; commit happens only after admission --- */
-    mc_mcrs_queue_reset();
+    mc_mcep_queue_reset();
     memset(g_comp_fg_state, 0, 912u);
     CHECK_EQ(mc_flood_guard_peer_is_seen(g_comp_fg_state, t_node_a + NODE_OFF_PUB_KEY,
                                          1770000500u, 0x0100u, (const u8 *)"ISO", 3u), 0u, "t18_fg_readonly_1");
@@ -3033,7 +3481,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK_EQ(mc_flood_guard_peer_is_seen(g_comp_fg_state, t_node_a + NODE_OFF_PUB_KEY,
                                          1770000500u, 0x0100u, (const u8 *)"ISO", 3u), 1u, "t18_fg_marked");
     /* Deliver to app, then retry arrives -> ACKed, NOT re-queued */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SYNC_PEER_DATA;
     CHECK(send_cmd(t_node_b, cmd, 2) > 5u, "t18_fg_delivered");
     memset(t_pkt2, 0, sizeof(t_pkt2));
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt3, t_push, t_pkt2), 0u, "t18_fg_dup_no_push");
@@ -3053,7 +3501,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     }
 
     /* Full TX queue rejects MCRS SUB_SEND_PEER_DATA with ERR_CODE_TABLE_FULL */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 0;
     wr_le32(cmd + 3, 1770000900u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0x00; cmd[14] = 0x01;
@@ -3144,13 +3592,12 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
-    u32  (*radio_lbt_busy)(void);
 } T19TxOps;
 
 static u8 t19_rptr_txq[2600] __attribute__((aligned(4)));
 
 static void test_19_upstream_dm_ack_parity(void) {
-    static const T19TxOps ops = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL, NULL };
+    static const T19TxOps ops = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL };
 
     init_node(t_node_a, SEED_A, "Alice19", MC_ADV_TYPE_CHAT);
     init_node(t_node_b, SEED_B, "Bob19", MC_ADV_TYPE_CHAT);
@@ -3522,7 +3969,7 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK(memcmp(cli_out, "> 2, resends 2/3 (66%)", 22u) == 0, "t20_e_ratio");
 
     /* --- 20f: Non-invasive LBT gate, per-hop {120,240,360}ms recheck, 4s drop (never forced) --- */
-    CHECK_EQ(mc_repeater_cli(t_node_b, (const u8 *)"set cad on", 10u, t_out, 64u), 2u, "t20_f_cad_opt_in");
+    mc_repeater_cli(t_node_b, (const u8 *)"set cad on", 10u, cli_out, sizeof(cli_out));
     mc_txq_init(t19_rptr_txq);
     mc_txq_set_resend_busy_cb(t19_rptr_txq, t20_resend_busy_cb);
     t19_tx_cnt = 0u;
@@ -3559,6 +4006,7 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK_EQ(t20_cad_calls, 1u, "t20_f_no_final_cad");
     CHECK_EQ(g_rptr_txq_len, 0u, "t20_f_dropped");
     CHECK_EQ(t19_tx_cnt, 1u, "t20_f_never_forced");
+    mc_repeater_cli(t_node_b, (const u8 *)"set cad off", 11u, cli_out, sizeof(cli_out));
 
     /* Primary send (sending_attempts==0) preempts an already-due resend (sending_attempts>0) */
     mc_txq_init(t19_rptr_txq);
@@ -3716,23 +4164,43 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     u32 enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 10u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
 
+    u32 ui_before = g_ui_msg_count;
+    u32 q_before = g_msgq_count;
     CHECK(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2) > 0u, "t20_k_rx_att0");
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_DIRECT, "t20_k_att0_direct_ack");
     CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 2u, "t20_k_att0_path2");
+    CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t20_k_att0_ui");
+    CHECK_EQ(g_msgq_count, q_before + 1u, "t20_k_att0_q");
 
-    /* Retry attempt = 1 -> Bob replies with FLOOD ACK */
+    /* Retry attempt = 1 -> Bob replies with FLOOD ACK, coalescing UI/push/notify */
     dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 1u);
     enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 10u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
-    CHECK(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2) > 0u, "t20_k_rx_att1");
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t20_k_rx_att1_coalesced");
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t20_k_att1_flood_ack");
     CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t20_k_att1_flood_plen0");
+    CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t20_k_att1_no_dup_ui");
+    CHECK_EQ(g_msgq_count, q_before + 1u, "t20_k_att1_no_dup_q");
 
-    /* Repeater admin PR #3260: direct CLI TXT_MSG attempt=0 -> DIRECT ACK; attempt=1 -> FLOOD ACK */
+    /* Repeater admin PR #3260: direct CLI TXT_MSG attempt=0 -> DIRECT ACK (via learned out_path);
+     * attempt=1 -> FLOOD ACK (survives broken reverse path). */
     init_node(t_node_b, SEED_B, "Rptr20", MC_ADV_TYPE_REPEATER);
     wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770020200u);
     g_rptr_admin_cnt = 0u;
     mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770020100u);
+    /* Deliver MC_PT_PATH setting Alice's 1-hop return path [0x5A] on Rptr20 */
+    {
+        u8 pbuf[8];
+        pbuf[0] = 1u; pbuf[1] = 0x5Au; pbuf[2] = 0xFFu;
+        wr_le32(pbuf + 3u, 0x12345678u);
+        memset(t_pkt2, 0, sizeof(t_pkt2));
+        t_pkt2[PKT_OFF_HEADER]      = (u8)((MC_PT_PATH << 2) | MC_ROUTE_DIRECT);
+        t_pkt2[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
+        t_pkt2[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        u32 pen = mc_encrypt_then_mac(secret_ab, t_pkt2 + PKT_OFF_PAYLOAD + 2u, pbuf, 7u);
+        wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(pen + 2u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt2, t_pkt3, 0), 1u, "t20_k_rptr_path_set");
+    }
     wr_le32(dm_plain, 1770020210u);
     dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 0u);
     memcpy(dm_plain + 5, "ver", 4);
@@ -3740,6 +4208,8 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "t20_k_rptr_att0");
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_DIRECT, "t20_k_rptr_att0_dir");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 1u, "t20_k_rptr_att0_plen1");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH], 0x5Au, "t20_k_rptr_att0_hop");
 
     wr_le32(dm_plain, 1770020211u);
     dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 1u);
@@ -3827,6 +4297,616 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     t_pass("direct_resend_2670_retry_ack_3260_stickiness_2569");
 }
 
+/* ============================================================================
+ * TEST 21: Normal Companion PLAIN Text Retry Coalescing (QEMU regression)
+ * ============================================================================ */
+static void test_21_plain_retry_coalescing(void) {
+    ALIGN4 u8 cmd[180];
+    const char *txt_long_a = "RetryMe-long-prefix-0123456789-A";
+    const char *txt_long_b = "RetryMe-long-prefix-0123456789-B";
+
+    init_node(t_node_a, SEED_A, "Alice21", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob21",   MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770030000u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770030000u);
+    g_comp_contact_cnt = 0u;
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    mc_ack_table_init(0);
+    mc_comp_txq_init(g_comp_txq);
+    add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+    add_contact_cmd(t_node_b, t_node_a, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+
+    u32 ui_base = g_ui_msg_count;
+
+    /* Fresh attempt 0 via normal CMD_SEND_TXT_MSG traffic -> admitted */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_PLAIN; cmd[2] = 0u;
+    wr_le32(cmd + 3, 1770030010u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "RetryMe", 7);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a0");
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t21_sent_a0");
+    u32 ack0 = rd_le32(t_out + 5);
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_a0");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a0");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a0");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack0, "t21_ack_a0");
+
+    /* Attempt 1 retry -> ACK repeated for attempt 1, no duplicate UI/queue/push */
+    cmd[2] = 1u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a1");
+    u32 ack1 = rd_le32(t_out + 5);
+    CHECK(ack1 != ack0, "t21_ack1_distinct");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    memset(t_push, 0, sizeof(t_push));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t21_rx_a1_coalesced");
+    CHECK_EQ(t_push[3], 0u, "t21_a1_no_push");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a1_unchanged");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a1_unchanged");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t21_ack_a1_repeated");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t21_ack_a1_flood");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack1, "t21_ack_a1_current");
+
+    /* Attempt 2 retry -> also coalesced, repeated ACK matches attempt 2 */
+    cmd[2] = 2u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a2");
+    u32 ack2 = rd_le32(t_out + 5);
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t21_rx_a2_coalesced");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a2_unchanged");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a2_unchanged");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack2, "t21_ack_a2_current");
+
+    /* Extended attempt (>3) is still an explicit nonzero retry */
+    cmd[2] = 4u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_a4");
+    u32 ack4 = rd_le32(t_out + 5);
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t21_rx_a4_coalesced");
+    CHECK_EQ(g_msgq_count, 1u, "t21_q_a4_unchanged");
+    CHECK_EQ(g_ui_msg_count, ui_base + 1u, "t21_ui_a4_unchanged");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t21_ack_a4_flood");
+    CHECK_EQ(rd_le32(t_pkt2 + PKT_OFF_PAYLOAD), ack4, "t21_ack_a4_current");
+
+    /* Fresh attempt 0 with same sender/ts/text must NOT be falsely deduped */
+    cmd[2] = 0u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_fresh0");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_fresh0");
+    CHECK_EQ(g_msgq_count, 2u, "t21_q_fresh0");
+    CHECK_EQ(g_ui_msg_count, ui_base + 2u, "t21_ui_fresh0");
+
+    /* Attempt 1 with same ts but different full text (long shared prefix) -> admitted */
+    cmd[2] = 1u;
+    memcpy(cmd + 13, txt_long_a, 32u);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 45u), 13u, "t21_send_long_a1");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_long_a1");
+    CHECK_EQ(g_msgq_count, 3u, "t21_q_long_a1");
+
+    memcpy(cmd + 13, txt_long_b, 32u);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 45u), 13u, "t21_send_long_b1");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_long_b1");
+    CHECK_EQ(g_msgq_count, 4u, "t21_q_long_b1");
+
+    /* Attempt 1 with same text but new timestamp -> admitted */
+    wr_le32(cmd + 3, 1770030011u);
+    memcpy(cmd + 13, "RetryMe", 7);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 13u, "t21_send_newts_a1");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t21_rx_newts_a1");
+    CHECK_EQ(g_msgq_count, 5u, "t21_q_newts_a1");
+
+    t_pass("normal_companion_plain_text_retry_coalescing");
+}
+
+/* ============================================================================
+ * TEST 22: GPS RMC single-consume dedup (B3: 4999/5000ms, GGA without RMC, catch-up)
+ * ============================================================================ */
+static void test_22_gps_rmc_consume_once(void) {
+    extern u32 mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
+    extern u32 mc_gps_consume_fresh_utc(const void *g, u32 now_ms, u32 *last_rmc_cnt);
+    ALIGN4 u8 gps[36];
+    memset(gps, 0, sizeof(gps));
+    u32 last_cnt = 0u;
+
+    static const u8 rmc1[] = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W*63";
+    static const u8 gga1[] = "$GPGGA,123520,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*4D";
+    static const u8 rmc2[] = "$GPRMC,123521,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W*68";
+
+    CHECK_EQ(mc_gps_parse_nmea(gps, rmc1, sizeof(rmc1) - 1u, 10000u), 1u, "b3_parse_rmc1");
+    /* Valid at +4999 ms, consumed exactly ONCE */
+    u32 u1 = mc_gps_consume_fresh_utc(gps, 14999u, &last_cnt);
+    CHECK(u1 >= 1700000000u, "b3_rmc1_4999_ok");
+    /* Immediate catch-up tick & subsequent ticks must NOT re-consume same RMC */
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 14999u, &last_cnt), 0u, "b3_rmc1_catchup_zero");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 15000u, &last_cnt), 0u, "b3_rmc1_5000_zero");
+    /* GGA without new RMC must NOT trigger UTC consumption */
+    CHECK_EQ(mc_gps_parse_nmea(gps, gga1, sizeof(gga1) - 1u, 16000u), 1u, "b3_parse_gga1");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 16000u, &last_cnt), 0u, "b3_gga_no_utc");
+
+    /* Stale RMC at exact +5000 ms boundary must NOT be consumed even on first attempt */
+    CHECK_EQ(mc_gps_parse_nmea(gps, rmc2, sizeof(rmc2) - 1u, 20000u), 1u, "b3_parse_rmc2");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 25000u, &last_cnt), 0u, "b3_rmc2_stale_5000");
+    /* Fresh check before 5000 ms consumes rmc2 once */
+    u32 u2 = mc_gps_consume_fresh_utc(gps, 24999u, &last_cnt);
+    CHECK_EQ(u2, u1 + 2u, "b3_rmc2_4999_ok");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 24999u, &last_cnt), 0u, "b3_rmc2_second_zero");
+    t_pass("gps_rmc_consume_once_boundaries");
+}
+
+/* ============================================================================
+ * TEST 23: #05 Radio Dirty Pause / Init Verification & E1 Telem Push Poll
+ * ============================================================================ */
+static u32 t23_init_calls, t23_rx_calls, t23_tx_calls;
+static u32 t23_init_rc, t23_rx_rc;
+static u32 t23_mock_init(const void *rcfg) { (void)rcfg; t23_init_calls++; return t23_init_rc; }
+static u32 t23_mock_rx(void) { t23_rx_calls++; return t23_rx_rc; }
+static u32 t23_mock_duty(void *d, u32 now, u32 air, u32 fac) { (void)d; (void)now; (void)air; (void)fac; return 0u; }
+static u32 t23_mock_cad(void) { return 0u; }
+static u32 t23_mock_tx(const u8 *buf, u32 len) { (void)buf; (void)len; t23_tx_calls++; return 0u; }
+static void t23_mock_set_rx(void) {}
+
+static void test_23_radio_apply_and_telem_push(void) {
+    extern u32 mc_radio_apply_pending(void *node, u32 (*init_fn)(const void *), u32 (*rx_fn)(void));
+    extern u32 mc_telem_handle_sub(void *node, const u8 *acl_slot, const u8 *payload, u32 pay_len, u8 *reply_after_ts);
+    extern u32 mc_telem_handle_unsub(void *node, const u8 *acl_slot, u8 *reply_after_ts);
+    extern u32 mc_telem_push_poll(void *node, const u8 *lpp_buf, u32 lpp_len, u32 can_send, void *out_pkt);
+
+    /* --- Part A (#05): RADIO_DIRTY pauses both Companion & Repeater TXQ until init+rx succeed --- */
+    u8 seed_a[32], seed_r[32];
+    memset(seed_a, 0xA1, 32u);
+    memset(seed_r, 0xB2, 32u);
+    init_node(t_node_a, seed_a, "CompA", MC_ADV_TYPE_CHAT);
+    init_node(t_node_r, seed_r, "RptrB", MC_ADV_TYPE_REPEATER);
+    struct {
+        u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
+        u32  (*radio_cad)(void);
+        u32  (*radio_tx)(const u8 *buf, u32 len);
+        void (*radio_set_rx)(void);
+        void (*led_set)(u32 on);
+        void (*log_write)(const u8 *buf, u32 len);
+    } tx_ops = { t23_mock_duty, t23_mock_cad, t23_mock_tx, t23_mock_set_rx, 0, 0 };
+    u8 duty[16];
+    memset(duty, 0, sizeof(duty));
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 12u);
+
+    /* Companion TXQ paused while NODE_FLAG_RADIO_DIRTY is set */
+    mc_comp_txq_init(g_comp_txq);
+    CHECK_EQ(mc_comp_txq_push(g_comp_txq, t_pkt1), 1u, "t23_comp_push");
+    wr_le16(t_node_a + NODE_OFF_FLAGS, rd_le16(t_node_a + NODE_OFF_FLAGS) | NODE_FLAG_RADIO_DIRTY);
+    t23_tx_calls = 0u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1000u, duty, &tx_ops, 0), 0u, "t23_comp_paused_dirty");
+    CHECK_EQ(t23_tx_calls, 0u, "t23_comp_0tx_dirty");
+
+    /* Failing radio init keeps RADIO_DIRTY set and skips rx_fn */
+    t23_init_calls = 0u; t23_rx_calls = 0u; t23_init_rc = 1u; t23_rx_rc = 0u;
+    CHECK_EQ(mc_radio_apply_pending(t_node_a, t23_mock_init, t23_mock_rx), 0u, "t23_init_fail_ret0");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) != 0u, "t23_init_fail_stays_dirty");
+    CHECK_EQ(t23_rx_calls, 0u, "t23_init_fail_no_rx");
+
+    /* Succeeding init + failing set_rx STILL keeps RADIO_DIRTY set */
+    t23_init_rc = 0u; t23_rx_rc = 1u;
+    CHECK_EQ(mc_radio_apply_pending(t_node_a, t23_mock_init, t23_mock_rx), 0u, "t23_rx_fail_ret0");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) != 0u, "t23_rx_fail_stays_dirty");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1100u, duty, &tx_ops, 0), 0u, "t23_still_paused");
+
+    /* Both init and set_rx succeed -> RADIO_DIRTY cleared -> Companion TXQ resumes */
+    t23_init_rc = 0u; t23_rx_rc = 0u;
+    CHECK_EQ(mc_radio_apply_pending(t_node_a, t23_mock_init, t23_mock_rx), 1u, "t23_apply_ok");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) == 0u, "t23_dirty_cleared");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1200u, duty, &tx_ops, 0), 1u, "t23_comp_resumed");
+    CHECK_EQ(t23_tx_calls, 1u, "t23_comp_1tx");
+
+    /* Repeater TXQ also paused while RADIO_DIRTY is set, then resumes after apply */
+    static ALIGN4 u8 r_txq[16384];
+    mc_txq_init(r_txq);
+    u8 h8[8] = {1,2,3,4,5,6,7,8};
+    CHECK_EQ(mc_txq_enqueue(r_txq, t_node_r, t_pkt1, h8, 1000u, 0u, 0u, 0), 1u, "t23_rptr_enq");
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) | NODE_FLAG_RADIO_DIRTY);
+    t23_tx_calls = 0u;
+    CHECK_EQ(mc_txq_poll(r_txq, t_node_r, 2000u, duty, &tx_ops), 0u, "t23_rptr_paused_dirty");
+    CHECK_EQ(t23_tx_calls, 0u, "t23_rptr_0tx_dirty");
+    CHECK_EQ(mc_radio_apply_pending(t_node_r, t23_mock_init, t23_mock_rx), 1u, "t23_rptr_apply_ok");
+    CHECK_EQ(mc_txq_poll(r_txq, t_node_r, 2100u, duty, &tx_ops), 1u, "t23_rptr_resumed");
+    CHECK_EQ(t23_tx_calls, 1u, "t23_rptr_1tx");
+
+    /* --- Part B (E1): Repeater mc_telem_push_poll preserves state when TXQ busy & emits encrypted push --- */
+    mc_telem_sub_reset();
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770010000u);
+    u8 acl_slot[34];
+    memset(acl_slot, 0, sizeof(acl_slot));
+    memcpy(acl_slot, t_node_a + NODE_OFF_PUB_KEY, 32u);
+    acl_slot[32] = PERM_ACL_RO;
+    acl_slot[33] = 0u;
+
+    /* Subscribe to ch1 temperature delta >= 1.0C (raw 10 = 0x000A) */
+    u8 sub_pl[12];
+    wr_le32(sub_pl + 0u, 0x11223344u); /* push_tag */
+    wr_le16(sub_pl + 4u, 600u);        /* timeout 600s */
+    sub_pl[6] = 0u;
+    sub_pl[7] = 4u;                    /* min_deltas_len = 4 */
+    sub_pl[8] = 1u; sub_pl[9] = 0x67u; sub_pl[10] = 0x00u; sub_pl[11] = 0x0Au;
+    u8 sub_rep[12];
+    CHECK_EQ(mc_telem_handle_sub(t_node_r, acl_slot, sub_pl, sizeof(sub_pl), sub_rep), 4u, "t23_telem_sub");
+    CHECK_EQ(rd_le16(sub_rep), 600u, "t23_telem_sub_timeout");
+
+    /* LPP sample: ch1 temp = 22.0C (220 = 0x00DC) */
+    const u8 lpp1[4] = { 1u, 0x67u, 0x00u, 0xDCu };
+    const u8 lpp2[4] = { 1u, 0x67u, 0x00u, 0xF0u }; /* 24.0C (+2.0C >= 1.0C) */
+    const u8 lpp3[4] = { 1u, 0x67u, 0x01u, 0x90u }; /* 40.0C */
+
+    /* TXQ full (can_send=0): MUST return 0 and NOT mutate prev_telem */
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp1, sizeof(lpp1), 0u, t_pkt2), 0u, "t23_telem_busy_ret0");
+
+    /* TXQ frees (can_send=1) with SAME lpp1: MUST still emit push & decrypt cleanly */
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp1, sizeof(lpp1), 1u, t_pkt2), 1u, "t23_telem_ready_emits");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD), "t23_telem_pkt_hdr");
+    u8 sec_ar[32], dec[160];
+    mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sec_ar);
+    u32 plen = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    CHECK(plen > 14u, "t23_telem_plen");
+    i32 dlen = mc_mac_then_decrypt(sec_ar, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2u, plen - 2u);
+    CHECK(dlen >= 12 && dlen <= 16, "t23_telem_dlen");
+    CHECK_EQ(rd_le32(dec), 0x11223344u, "t23_telem_push_tag");
+    CHECK_MEM(dec + 8u, lpp1, sizeof(lpp1), "t23_telem_lpp1");
+
+    /* Same LPP again -> below threshold -> no push */
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp1, sizeof(lpp1), 1u, t_pkt2), 0u, "t23_telem_steady_0");
+    /* Delta >= 1.0C -> emits second push */
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp2, sizeof(lpp2), 1u, t_pkt2), 1u, "t23_telem_delta_emits");
+    /* Unsubscribe -> no push even on +16C jump */
+    CHECK_EQ(mc_telem_handle_unsub(t_node_r, acl_slot, sub_rep), 10u, "t23_telem_unsub");
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp3, sizeof(lpp3), 1u, t_pkt2), 0u, "t23_telem_after_unsub_0");
+
+    t_pass("radio_apply_dirty_pause_and_telem_push_poll");
+}
+
+/* ============================================================================
+ * TEST 24: Repeater Multi-Hop DIRECT CLI/REQ Reply Routing & MC_PT_PATH Cache
+ * Regression: routed DIRECT packets arrive at the destination repeater with
+ * hash_count == 0 (after intermediate hops pop their hashes). The repeater
+ * must NEVER assume hash_count == 0 means 0-hop direct; it must route via the
+ * client's cached out_path (learned from MC_PT_PATH) or fall back to FLOOD.
+ * ============================================================================ */
+static void test_24_repeater_direct_out_path_routing(void) {
+    init_node(t_node_a, SEED_A, "Alice24", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Relay24", MC_ADV_TYPE_REPEATER);
+    init_node(t_node_r, SEED_R, "Rptr24",  MC_ADV_TYPE_REPEATER);
+    wr_le16(t_node_b + NODE_OFF_FLAGS, 1u);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770050000u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770050000u);
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770050000u);
+    strcpy((char *)(t_node_r + NODE_OFF_ADMIN_PASS), "rptrpass");
+    memset(g_rptr_admin_acl, 0, 16u * 40u);
+    g_rptr_admin_cnt = 0u;
+    g_comp_contact_cnt = 0u;
+
+    /* Add Rptr24 as a contact on Alice24 (out_path_len = OUT_PATH_UNKNOWN) */
+    ALIGN4 u8 cmd[160];
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+    cmd[33] = MC_ADV_TYPE_REPEATER;
+    cmd[35] = OUT_PATH_UNKNOWN;
+    strcpy((char *)(cmd + 100u), "Rptr24");
+    send_cmd(t_node_a, cmd, 132u);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "t24_add_contact");
+
+    u8 sec_ar[32], plain[64], dec[160];
+    u8 relay_h0 = t_node_b[NODE_OFF_PUB_KEY];
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sec_ar), 1u, "t24_ecdh");
+
+    /* 1. Seed ACL without out_path; send 1-hop DIRECT CLI (arrives at Rptr with hash_count=0).
+     * Without cached out_path, Rptr MUST fall back to MC_ROUTE_FLOOD (NOT 0-hop DIRECT!). */
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770049900u), 1u, "t24_acl_seed");
+    wr_le32(plain, 1770050010u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 0u; /* stripped by intermediate Relay24 */
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_cli_no_path_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD), "t24_cli_no_path_flood");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t24_cli_no_path_plen0");
+
+    /* 2. Full 1-hop FLOOD login -> MC_PT_PATH return -> Alice sends reciprocal DIRECT MC_PT_PATH -> Rptr caches out_path */
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770050015u);
+    cmd[0] = CMD_SEND_LOGIN;
+    memcpy(cmd + 1u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+    memcpy(cmd + 33u, "rptrpass", 8u);
+    send_cmd(t_node_a, cmd, 41u);
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t24_login_sent");
+    /* Relay24 forwards Alice's FLOOD login to Rptr24 (appends relay_h0) */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, g_comp_tx_pkt), ROUTE_FORWARD_FLOOD, "t24_relay_fwd_login");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 1u, "t24_login_1hop");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH], relay_h0, "t24_login_hop_relay");
+    /* Rptr24 handles FLOOD login -> replies with FLOOD MC_PT_PATH + embedded RESPONSE */
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t24_rptr_login_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_PATH << 2) | MC_ROUTE_FLOOD), "t24_rptr_login_path_ret");
+    /* Relay24 forwards Rptr24's FLOOD MC_PT_PATH back to Alice (appends relay_h0) */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt2), ROUTE_FORWARD_FLOOD, "t24_relay_fwd_path_ret");
+    /* Alice receives MC_PT_PATH -> PUSH_CODE_LOGIN_SUCCESS + reciprocal DIRECT MC_PT_PATH in t_pkt3 */
+    memset(t_pkt3, 0, sizeof(t_pkt3));
+    CHECK(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3) >= 5u, "t24_alice_rx_login_path");
+    CHECK_EQ(t_push[3], PUSH_CODE_LOGIN_SUCCESS, "t24_alice_login_push");
+    CHECK_EQ(t_pkt3[PKT_OFF_HEADER], (u8)((MC_PT_PATH << 2) | MC_ROUTE_DIRECT), "t24_recip_path_direct");
+    CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], 1u, "t24_recip_path_1hop");
+    CHECK_EQ(t_pkt3[PKT_OFF_PATH], relay_h0, "t24_recip_path_via_relay");
+    /* Relay24 forwards Alice's reciprocal DIRECT MC_PT_PATH to Rptr24 (strips relay_h0 -> path_len=0) */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt3), ROUTE_FORWARD_DIRECT, "t24_relay_fwd_recip_path");
+    CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], 0u, "t24_recip_path_arrives_0");
+    /* Rptr24 consumes MC_PT_PATH, caches out_path = [relay_h0], and emits NO reply */
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt3, t_pkt2, 0), 1u, "t24_rptr_rx_path");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t24_rptr_path_no_reply");
+
+    /* 3. Now send 1-hop DIRECT CLI ("ver") via Alice -> Relay24 -> Rptr24 -> Relay24 -> Alice! */
+    wr_le32(plain, 1770050020u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 1u;
+    t_pkt1[PKT_OFF_PATH]        = relay_h0;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_FORWARD_DIRECT, "t24_relay_fwd_cli_req");
+    CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], 0u, "t24_cli_req_arrives_0");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_rptr_cli_ok");
+    /* Rptr24 MUST reply DIRECT with 1-hop path [relay_h0] so Relay24 forwards it! */
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT), "t24_rptr_cli_direct");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 1u, "t24_rptr_cli_plen1");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH], relay_h0, "t24_rptr_cli_hop_relay");
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt2), ROUTE_FORWARD_DIRECT, "t24_relay_fwd_cli_rep");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t24_cli_rep_arrives_alice");
+    u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    i32 dlen = mc_mac_then_decrypt(sec_ar, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2u, rpay - 2u);
+    CHECK(dlen >= 14, "t24_cli_rep_dec_len");
+    CHECK_MEM(dec + 5u, "ommesh-fw", 9u, "t24_cli_rep_ver");
+
+    /* 4. DIRECT REQ (GET_STATUS) also uses cached 1-hop out_path [relay_h0] */
+    wr_le32(plain, 1770050030u);
+    plain[4] = REQ_TYPE_GET_STATUS;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_REQ << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 0u;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 5u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_rptr_req_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT), "t24_rptr_req_direct");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 1u, "t24_rptr_req_plen1");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH], relay_h0, "t24_rptr_req_hop_relay");
+
+    /* 5. FLOOD CLI when out_path is cached still replies via FLOOD (survives stale route) */
+    wr_le32(plain, 1770050040u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 1u;
+    t_pkt1[PKT_OFF_PATH]        = 0x99u;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_flood_cli_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD), "t24_flood_cli_reply_flood");
+
+    /* 6. 2-byte hash mode (0x42 = 2 hops x 2B) via MC_PT_PATH preserved verbatim in DIRECT reply */
+    {
+        u8 pbuf[12];
+        pbuf[0] = 0x42u;
+        pbuf[1] = 0x11u; pbuf[2] = 0x22u; pbuf[3] = 0x33u; pbuf[4] = 0x44u;
+        pbuf[5] = 0xFFu;
+        wr_le32(pbuf + 6u, 0xCAFEBABEu);
+        memset(t_pkt3, 0, sizeof(t_pkt3));
+        t_pkt3[PKT_OFF_HEADER]      = (u8)((MC_PT_PATH << 2) | MC_ROUTE_DIRECT);
+        t_pkt3[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+        t_pkt3[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        en = mc_encrypt_then_mac(sec_ar, t_pkt3 + PKT_OFF_PAYLOAD + 2u, pbuf, 10u);
+        wr_le16(t_pkt3 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt3, t_pkt2, 0), 1u, "t24_2b_path_ok");
+
+        wr_le32(plain, 1770050050u);
+        plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+        memcpy(plain + 5u, "ver", 4u);
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+        t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+        t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_2b_cli_ok");
+        CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT), "t24_2b_cli_direct");
+        CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0x42u, "t24_2b_cli_plen");
+        CHECK_MEM(t_pkt2 + PKT_OFF_PATH, pbuf + 1u, 4u, "t24_2b_cli_hops");
+    }
+
+    /* 7. New FLOOD login invalidates cached out_path -> subsequent DIRECT CLI falls back to FLOOD */
+    wr_le32(plain, 1770050060u);
+    memcpy(plain + 4u, "rptrpass", 9u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_ANON_REQ << 2) | MC_ROUTE_FLOOD);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 1u;
+    t_pkt1[PKT_OFF_PATH]        = 0x88u;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1u, t_node_a + NODE_OFF_PUB_KEY, 32u);
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 33u, plain, 13u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 33u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_flood_relogin_ok");
+
+    wr_le32(plain, 1770050070u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_cli_after_relogin_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD), "t24_cli_after_relogin_flood");
+
+    t_pass("repeater_direct_out_path_routing");
+}
+
+/* ============================================================================
+ * TEST 25: Multi-hop (2- and 3-hop) CLI Return Path & Flood Cap Boundaries
+ * Exercises app-facing SEND_TXT_MSG, stored outbound route, asymmetric return
+ * paths, 2B/3B hop hashes, and configured flood.max / flood.max.unscoped caps
+ * (from PR #89 by AVA55/Edward, adapted to node_flood_path_len hash mode).
+ * ============================================================================ */
+static void test_25_multihop_cli_with_caps(void) {
+    static ALIGN4 u8 relays[3][NODE_STRUCT_SIZE];
+    const u32 caps_case_count = 7u;
+    for (u32 hops = 2u; hops <= 3u; ++hops) {
+        u32 width = hops; /* Exercise two- and three-byte hashes. */
+        const u8 width_bits = (u8)((width - 1u) << 6);
+        for (u32 c = 0u; c < caps_case_count; ++c) {
+            /* Learned return, flood cap at limit, cap one below path length,
+             * unscoped cap at limit, unscoped blocked, 32/16 limits,
+             * and an alternate return link that skips one relay. */
+            u32 known = (c == 0u || c == 6u);
+            u32 back_hops = (c == 6u) ? hops - 1u : hops;
+            u32 blocked = (c == 2u || c == 4u);
+            u32 serial = 10u * hops + c;
+            init_node(t_node_a, SEED_A, "CliSender", MC_ADV_TYPE_CHAT);
+            init_node(t_node_b, SEED_B, "CliTarget", MC_ADV_TYPE_REPEATER);
+            wr_le16(t_node_b + NODE_OFF_FLAGS,
+                    (u16)((rd_le16(t_node_b + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_HASH_MODE_MASK) |
+                          ((u16)(width - 1u) << NODE_FLAG_HASH_MODE_SHIFT)));
+            wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770060100u + serial);
+            wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770060200u + serial);
+            u8 forward[9], reverse[9], back_idx[3];
+            for (u32 i = 0u; i < hops; ++i) {
+                u8 seed[32];
+                memcpy(seed, SEED_R, sizeof(seed));
+                seed[0] ^= (u8)i;
+                init_node(relays[i], seed, "CliRelay", MC_ADV_TYPE_REPEATER);
+                u16 flags = 1u | NODE_FLAG_FLOOD_MAX_SET;
+                relays[i][NODE_OFF_MAX_HOPS] = (u8)((c <= 2u) ? hops - (c == 2u) : (c == 5u ? 32u : 63u));
+                if (known || c >= 3u) {
+                    flags |= NODE_FLAG_FLOOD_UNSCOPED_SET;
+                    relays[i][NODE_OFF_FLOOD_MAX_UNSCOPED] = (u8)((c == 3u) ? hops : (c == 5u ? 16u : 0u));
+                }
+                wr_le16(relays[i] + NODE_OFF_FLAGS, flags);
+                memcpy(forward + i * width, relays[i] + NODE_OFF_PUB_KEY, width);
+            }
+            for (u32 i = 0u; i < back_hops; ++i) {
+                back_idx[i] = (u8)(hops - 1u - i - ((c == 6u && i != 0u) ? 1u : 0u));
+                memcpy(reverse + i * width, relays[back_idx[i]] + NODE_OFF_PUB_KEY, width);
+            }
+            g_comp_contact_cnt = g_msgq_count = g_msgq_head = g_rptr_admin_cnt = 0u;
+            mc_mcep_queue_reset();
+            CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770060000u),
+                     1u, "multi_cli_admin");
+            u8 cmd[148] = { CMD_DEVICE_QUERY, 14u };
+            send_cmd(t_node_a, cmd, 2u);
+            memset(cmd, 0, sizeof(cmd));
+            cmd[0] = CMD_ADD_UPDATE_CONTACT;
+            memcpy(cmd + 1u, t_node_b + NODE_OFF_PUB_KEY, 32u);
+            cmd[33] = MC_ADV_TYPE_REPEATER;
+            cmd[35] = (u8)(width_bits | hops);
+            memcpy(cmd + 36u, forward, hops * width);
+            CHECK_EQ(send_cmd(t_node_a, cmd, sizeof(cmd)), 4u, "multi_cli_contact_path_set");
+
+            if (known) {
+                u8 secret[32], plain[15] = {0};
+                CHECK(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_b + NODE_OFF_PUB_KEY, secret),
+                      "multi_cli_pair_secret");
+                memset(t_pkt1, 0, sizeof(t_pkt1));
+                t_pkt1[PKT_OFF_HEADER] = (MC_PT_PATH << 2) | MC_ROUTE_DIRECT;
+                t_pkt1[PKT_OFF_PATH_LEN] = (u8)(width_bits | hops);
+                memcpy(t_pkt1 + PKT_OFF_PATH, forward, hops * width);
+                t_pkt1[PKT_OFF_PAYLOAD] = t_node_b[NODE_OFF_PUB_KEY];
+                t_pkt1[PKT_OFF_PAYLOAD + 1u] = t_node_a[NODE_OFF_PUB_KEY];
+                plain[0] = (u8)(width_bits | back_hops);
+                memcpy(plain + 1u, reverse, back_hops * width);
+                plain[1u + back_hops * width] = 0xFFu;
+                wr_le32(plain + 2u + back_hops * width, serial);
+                u32 n = mc_encrypt_then_mac(secret, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 6u + back_hops * width);
+                wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(n + 2u));
+                for (u32 i = 0u; i < hops; ++i)
+                    CHECK_EQ(mc_mesh_route_rx(relays[i], t_pkt1), ROUTE_FORWARD_DIRECT, "multi_cli_path_forward");
+                CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "multi_cli_path_target");
+                CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "multi_cli_reverse_learned");
+            }
+
+            memset(cmd, 0, sizeof(cmd));
+            cmd[0] = CMD_SEND_TXT_MSG;
+            cmd[1] = MC_TXT_TYPE_CLI_COMMAND;
+            memcpy(cmd + 7u, t_node_b + NODE_OFF_PUB_KEY, 6u);
+            memcpy(cmd + 13u, "ver", 3u);
+            CHECK_EQ(send_cmd(t_node_a, cmd, 16u), 13u, "multi_cli_companion_sends");
+            memcpy(t_pkt1, g_comp_tx_pkt, sizeof(t_pkt1));
+            CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], width_bits | hops, "multi_cli_forward_unchanged");
+            CHECK_MEM(t_pkt1 + PKT_OFF_PATH, forward, hops * width, "multi_cli_uses_saved_route");
+            for (u32 i = 0u; i < hops; ++i) {
+                CHECK_EQ(mc_mesh_route_rx(relays[i], t_pkt1), ROUTE_FORWARD_DIRECT, "multi_cli_ver_forward");
+                CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], width_bits | (hops - i - 1u), "multi_cli_pop_one");
+            }
+            CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "multi_cli_ver_local");
+            CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "multi_cli_ver_exec");
+            CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "multi_cli_no_plain_ack");
+            CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], width_bits | (known ? back_hops : 0u), "multi_cli_reply_path");
+            if (known) CHECK_MEM(t_pkt3 + PKT_OFF_PATH, reverse, back_hops * width, "multi_cli_reverse_order");
+
+            u32 forwarded = 0u;
+            for (u32 i = 0u; i < back_hops; ++i) {
+                u32 act = mc_mesh_route_rx(relays[back_idx[i]], t_pkt3);
+                if ((c == 2u && i == hops - 1u) || c == 4u) {
+                    CHECK_EQ(act, ROUTE_LOCAL, "multi_cli_respects_flood_cap");
+                    break;
+                }
+                CHECK_EQ(act, known ? ROUTE_FORWARD_DIRECT : ROUTE_FORWARD_FLOOD, "multi_cli_ver_reply_forward");
+                ++forwarded;
+            }
+            CHECK_EQ(forwarded, c == 2u ? hops - 1u : (c == 4u ? 0u : back_hops), "multi_cli_forward_count");
+            cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+            if (!blocked) {
+                CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt3, t_push, t_pkt2), 4u, "multi_cli_reply_received");
+                CHECK(send_cmd(t_node_a, cmd, 1u) > 27u, "multi_cli_reply_available_to_app");
+                CHECK_EQ(t_out[14], MC_TXT_TYPE_CLI_DATA, "multi_cli_reply_type");
+                CHECK_MEM(t_out + 19u, "ommesh-fw", 9u, "multi_cli_reply_ver");
+            } else {
+                CHECK_EQ(send_cmd(t_node_a, cmd, 1u), 4u, "multi_cli_no_delivery_beyond_cap");
+                CHECK_EQ(t_out[3], RESP_CODE_NO_MORE_MSGS, "multi_cli_no_response_when_blocked");
+            }
+
+            cmd[0] = CMD_GET_CONTACT_BY_KEY;
+            memcpy(cmd + 1u, t_node_b + NODE_OFF_PUB_KEY, 32u);
+            CHECK(send_cmd(t_node_a, cmd, 33u) >= 103u, "multi_cli_read_back_route");
+            CHECK_EQ(t_out[38], width_bits | hops, "multi_cli_outbound_still_saved");
+            CHECK_MEM(t_out + 39u, forward, hops * width, "multi_cli_outbound_not_overwritten");
+        }
+        t_pass(hops == 2u ? "cli_two_hops_with_configured_flood_caps"
+                         : "cli_three_hops_with_configured_flood_caps");
+    }
+}
+
+void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -3849,6 +4929,12 @@ int test_main(void) {
     test_18_companion_admission_and_backpressure();
     test_19_upstream_dm_ack_parity();
     test_20_direct_resend_and_ack_reliability();
+    test_21_plain_retry_coalescing();
+    test_22_gps_rmc_consume_once();
+    test_23_radio_apply_and_telem_push();
+    test_24_repeater_direct_out_path_routing();
+    test_25_multihop_cli_with_caps();
+    test_rs291_prefs();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

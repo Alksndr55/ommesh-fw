@@ -4,13 +4,14 @@
  * Exposes live display diagnostics across all 3 ISAs (ARM, RV32, Xtensa) and
  * all transports (USB, BLE, Wi-Fi TCP :5000, LoRa remote admin):
  *   - CLI: `screen` / `ui` / `screen next|prev|page N|wake|clear`
- *   - Binary MCRS v3 `0x70 0x05` (`MCRS_SUB_SCREEN`):
+ *   - Binary MCEP v4 `0x70 0x05` (`MCEP_SUB_SCREEN`):
  *       * `[0x70, 0x05]` or `[0x70, 0x05, 0x00]`         -> Screen metadata + state
  *       * `[0x70, 0x05, 0x01, mode, y0, rows, off(2), n]` -> Rendered framebuffer band slice
  *       * `[0x70, 0x05, 0x03, act, arg]`                  -> Remote UI control + updated meta
  * ============================================================================ */
 
 #include "mc_ui.h"
+#include "mc_board.h"
 
 static void put_s(u8 *out, u32 cap, u32 *pos, const char *s) {
     if (!s) return;
@@ -61,20 +62,23 @@ static const char *ota_state_name(u32 st) {
 }
 
 static u8 resolve_native_surface(const NodeState *node) {
+    const McBoardDesc *bd = mc_board_desc();
     u8 bid = node ? node->board_id : 0u;
-#if defined(ARCH_ARM)
+    if (bd && (bid == 0u || bid == bd->board_id)) {
+        switch (bd->disp_type) {
+            case DISP_TYPE_ST7735:      return 1u; /* 160x80 RGB565 */
+            case DISP_TYPE_ST7789:      return 2u; /* 240x135 RGB565 */
+            case DISP_TYPE_SSD1681:     return 3u; /* 200x200 1-bit EPD */
+            case DISP_TYPE_SSD1680:
+            case DISP_TYPE_SSD1682_FC1: return 4u; /* 250x122 1-bit EPD */
+            default:                    return 0u; /* 128x64 1-bit OLED */
+        }
+    }
     if (bid == BOARD_T096) return 1u;                              /* 160x80 RGB565 */
     if (bid == BOARD_T114) return 2u;                              /* 240x135 RGB565 */
-    if (bid == BOARD_MESHPOCKET) return 4u;                        /* 250x122 1-bit EPD */
     if (bid == BOARD_TECHO) return 3u;                             /* 200x200 1-bit EPD */
+    if (bid == BOARD_MESHPOCKET || bid == BOARD_HELTEC_PAPER) return 4u; /* 250x122 1-bit EPD */
     return 0u;                                                     /* 128x64 1-bit OLED */
-#elif defined(ARCH_XTENSA)
-    if (bid == BOARD_HELTEC_PAPER) return 4u;                      /* 250x122 1-bit EPD */
-    return 0u;                                                     /* 128x64 1-bit OLED */
-#else
-    (void)bid;
-    return 0u;
-#endif
 }
 
 static void surface_geom(u8 mode, u16 *w, u16 *h, u16 *stride) {
@@ -197,8 +201,8 @@ static u32 write_screen_meta(const NodeState *node, u8 *out, u32 out_cap) {
     u16 nw = 128u, nh = 64u, nstr = 128u;
     surface_geom(nmode, &nw, &nh, &nstr);
 
-    out[0] = (u8)MCRS_OPCODE;
-    out[1] = (u8)MCRS_SUB_SCREEN;
+    out[0] = (u8)MCEP_OPCODE;
+    out[1] = (u8)MCEP_SUB_SCREEN;
     out[2] = 0x00u; /* META */
     out[3] = snap.screen_on;
     out[4] = snap.ui_mode;
@@ -252,7 +256,7 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
     if (kind == 1u && in_len >= 9u) {
         u8 mode = in[3];
         if (mode == 0xFFu) mode = resolve_native_surface(node);
-        if (mode > 4u) mode = 0u;
+        if (mode > 4u) return 0u;
 
         u16 sw = 128u, sh = 64u, stride = 128u;
         surface_geom(mode, &sw, &sh, &stride);
@@ -281,14 +285,15 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
         }
 
         u32 ok = mc_ui_remote_render_band(node, mode, y0, rows, band);
+        if (ok == 0u) return 0u;
         u32 chunk = 0u;
-        if (ok != 0u && byte_off < total_bytes) {
+        if (byte_off < total_bytes) {
             chunk = total_bytes - byte_off;
             if (chunk > max_len) chunk = max_len;
         }
 
-        out[0] = (u8)MCRS_OPCODE;
-        out[1] = (u8)MCRS_SUB_SCREEN;
+        out[0] = (u8)MCEP_OPCODE;
+        out[1] = (u8)MCEP_SUB_SCREEN;
         out[2] = 0x01u;
         out[3] = mode;
         out[4] = (u8)y0;

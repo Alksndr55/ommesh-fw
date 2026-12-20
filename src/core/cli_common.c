@@ -4,20 +4,30 @@
  * Zero libc/libgcc/FPU; Xtensa dc232b safe (uses mc_udiv32/mc_udivmod32 only).
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 extern u8   g_ui_gps_valid __attribute__((weak));
+extern u8   g_ui_gps_sats __attribute__((weak));
+extern u32  g_gps_rx_bytes __attribute__((weak));
+extern u32  g_gps_nmea_cnt __attribute__((weak));
 extern u32  g_fem_lna_en   __attribute__((weak));
 extern u32  g_fem_kind     __attribute__((weak));
 extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
 
 static bool board_has_fem_rxgain(const NodeState *node) {
     if (!node) return false;
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd && (node->board_id == 0u || node->board_id == bd->board_id)) {
+        if ((bd->hw_caps & HW_CAP_FEM_LNA) == 0u) return false;
+        u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
+        /* On Xtensa V4 hardware, g_fem_kind is 0 for GC1109 (V4.0/V4.2, no LNA bypass)
+         * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (ARM T096 or
+         * non-HAL unit tests), treat FEM_LNA board as supporting FEM RX gain. */
+        return fk ? (*fk != 0u) : true;
+    }
     if (node->board_id == BOARD_T096) return true;
     if (node->board_id == BOARD_HELTEC_V4) {
         u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
-        /* On Xtensa V4 hardware, g_fem_kind is 0 for GC1109 (V4.0/V4.2, no LNA bypass)
-         * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (non-HAL unit tests),
-         * treat BOARD_HELTEC_V4 as supporting FEM RX gain. */
         return fk ? (*fk != 0u) : true;
     }
     return false;
@@ -34,9 +44,9 @@ void mc_cli_prefs_reset(void) {
 void mc_cli_prefs_ensure_init(void) {
     if (g_cli_prefs.inited) return;
     g_cli_prefs.inited                = 1u;
-    g_cli_prefs.cad_enabled           = 0u;   /* upstream/Rust default: software LBT, hardware CAD opt-in */
+    g_cli_prefs.cad_enabled           = 0u;
     g_cli_prefs.rx_boosted_gain       = 1u;
-    g_cli_prefs.fem_rxgain            = 1u;
+    g_cli_prefs.fem_rxgain            = 0u;
     g_cli_prefs.tx_delay_x1000        = 500u;
     g_cli_prefs.direct_tx_delay_x1000 = 300u;
     g_cli_prefs.max_resend_attempts   = 2u;
@@ -54,9 +64,13 @@ void mc_cli_prefs_ensure_init(void) {
     g_cli_prefs.mqtt_status_cfg       = 1u;
     g_cli_prefs.mqtt_packets          = 1u;
     g_cli_prefs.mqtt_tx               = 1u;
+    g_cli_prefs.screen_timeout_s      = UI_SCREEN_TIMEOUT_DEFAULT_S;
+    g_cli_prefs.screen_home           = 0u;
+#if !defined(ROLE_COMPANION) && MC_HAS_WIFI
     if (g_rptr_mqtt_iata[0] == 0u) {
         memcpy(g_rptr_mqtt_iata, "UNSET", 6u);
     }
+#endif
 }
 
 bool mc_cli_is_valid_name(const u8 *s, u32 len) {
@@ -69,6 +83,55 @@ bool mc_cli_is_valid_name(const u8 *s, u32 len) {
         }
     }
     return true;
+}
+
+const char *mc_cli_screen_home_name(u8 page, u32 is_comp) {
+    if (is_comp) {
+        switch (page) {
+            case 0u: return "home";
+            case 1u: return "msgs";
+            case 2u: return "nodes";
+            case 3u: return "radio";
+            case 4u: return "gps";
+            case 5u: return "ota";
+            case 6u: return "advert";
+            default: return "home";
+        }
+    }
+    switch (page) {
+        case 0u: return "home";
+        case 1u: return "nodes";
+        case 2u: return "stats";
+        case 3u: return "radio";
+        case 4u: return "power";
+        default: return "home";
+    }
+}
+
+bool mc_cli_parse_screen_home(const u8 *s, u32 len, u32 is_comp, u8 *out_page) {
+    if (!s || len == 0u || !out_page) return false;
+    u32 max_p = is_comp ? 6u : 4u;
+    u32 v = 0u;
+    if (mc_cli_parse_u32(s, len, &v)) {
+        if (v > max_p) return false;
+        *out_page = (u8)v;
+        return true;
+    }
+    if (mc_str_eq(s, len, "home")) { *out_page = 0u; return true; }
+    if (is_comp) {
+        if (mc_str_eq(s, len, "msgs") || mc_str_eq(s, len, "messages")) { *out_page = 1u; return true; }
+        if (mc_str_eq(s, len, "nodes"))  { *out_page = 2u; return true; }
+        if (mc_str_eq(s, len, "radio"))  { *out_page = 3u; return true; }
+        if (mc_str_eq(s, len, "gps"))    { *out_page = 4u; return true; }
+        if (mc_str_eq(s, len, "ota"))    { *out_page = 5u; return true; }
+        if (mc_str_eq(s, len, "advert")) { *out_page = 6u; return true; }
+    } else {
+        if (mc_str_eq(s, len, "nodes"))  { *out_page = 1u; return true; }
+        if (mc_str_eq(s, len, "stats"))  { *out_page = 2u; return true; }
+        if (mc_str_eq(s, len, "radio"))  { *out_page = 3u; return true; }
+        if (mc_str_eq(s, len, "power") || mc_str_eq(s, len, "sys")) { *out_page = 4u; return true; }
+    }
+    return false;
 }
 
 static void put_2dig(u8 *out, u32 cap, u32 *pos, u32 v) {
@@ -398,6 +461,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* tempradio <freq>,<bw>,<sf>,<cr>,<mins> (Repeater only) */
     if (!is_comp && (pfx = mc_str_starts(cmd, len, "tempradio ")) != 0u) {
         const u8 *f[5];
@@ -429,6 +493,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, " mins");
         return pos;
     }
+#endif
 
     /* get/set freq (set freq is serial-only on repeater) */
     if (mc_str_eq(cmd, len, "get freq")) {
@@ -436,6 +501,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         put_freq_mhz(resp, cap, &pos, node->radio.freq_hz);
         return pos;
     }
+#if !defined(ROLE_COMPANION)
     if (!is_comp && (pfx = mc_str_starts(cmd, len, "set freq ")) != 0u) {
         if (!serial) {
             mc_buf_puts(resp, cap, &pos, "unknown config: freq");
@@ -448,11 +514,15 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         node->radio.freq_hz = f;
-        if (cp->temp_radio_state == 2u) cp->saved_radio.freq_hz = f;
+        if (cp->temp_radio_saved != 0u) cp->saved_radio.freq_hz = f;
         node->flags        |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK - reboot to apply");
         return pos;
     }
+#else
+    (void)serial;
+    (void)is_comp;
+#endif
 
     /* get/set tx */
     if (mc_str_eq(cmd, len, "get tx") || mc_str_starts(cmd, len, "get tx ") != 0u) {
@@ -467,7 +537,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         node->radio.tx_power = (i8)tx;
-        if (cp->temp_radio_state == 2u) cp->saved_radio.tx_power = (i8)tx;
+        if (cp->temp_radio_saved != 0u) cp->saved_radio.tx_power = (i8)tx;
         node->flags         |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
@@ -559,7 +629,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         cp->rx_boosted_gain = on;
         if (on) node->radio.flags |= 0x01u;
         else    node->radio.flags &= (u8)~0x01u;
-        if (cp->temp_radio_state == 2u) {
+        if (cp->temp_radio_saved != 0u) {
             if (on) cp->saved_radio.flags |= 0x01u;
             else    cp->saved_radio.flags &= (u8)~0x01u;
         }
@@ -722,7 +792,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
     /* get/set advert.interval (0 or 60..240 minutes, stored as mins/2) */
     if (mc_str_eq(cmd, len, "get advert.interval")) {
         mc_buf_puts(resp, cap, &pos, "> ");
-        mc_buf_put_u32(resp, cap, &pos, (u32)cp->advert_interval_2m * 2u);
+        mc_buf_put_u32(resp, cap, &pos, (u32)(is_comp ? cp->comp_local_2m : cp->advert_interval_2m) * 2u);
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set advert.interval ")) != 0u) {
@@ -732,7 +802,12 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: interval range is 60-240 minutes");
             return pos;
         }
-        cp->advert_interval_2m = (u8)(mins >> 1);
+        u8 v = (u8)(mins >> 1);
+        if (!is_comp) cp->advert_interval_2m = v;
+        else if (cp->comp_local_2m != v) {
+            cp->comp_local_2m = v;
+            cp->comp_advert_rearm |= MC_COMP_ADV_LOCAL;
+        }
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -740,7 +815,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
     /* get/set flood.advert.interval (0 or 3..168 hours) */
     if (mc_str_eq(cmd, len, "get flood.advert.interval")) {
         mc_buf_puts(resp, cap, &pos, "> ");
-        mc_buf_put_u32(resp, cap, &pos, cp->flood_advert_interval);
+        mc_buf_put_u32(resp, cap, &pos, is_comp ? cp->comp_flood_h : cp->flood_advert_interval);
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set flood.advert.interval ")) != 0u) {
@@ -750,11 +825,16 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: interval range is 3-168 hours");
             return pos;
         }
-        cp->flood_advert_interval = (u8)hrs;
+        if (!is_comp) cp->flood_advert_interval = (u8)hrs;
+        else if (cp->comp_flood_h != hrs) {
+            cp->comp_flood_h = (u8)hrs;
+            cp->comp_advert_rearm |= MC_COMP_ADV_FLOOD;
+        }
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* get/set dyncr (Repeater) */
     if (!is_comp && mc_str_eq(cmd, len, "get dyncr")) {
         mc_buf_puts(resp, cap, &pos, cp->dyncr ? "> on" : "> off");
@@ -765,6 +845,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->dyncr ? "OK - dynamic coding rate on" : "OK - dynamic coding rate off");
         return pos;
     }
+#endif
 
     /* get/set batt.cutoff (off / 0, or 2.7-3.4V / 2700-3400mV; cannot exceed current battery) */
     if (mc_str_eq(cmd, len, "get batt.cutoff")) {
@@ -864,11 +945,13 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* get extra.sf */
     if (!is_comp && mc_str_eq(cmd, len, "get extra.sf")) {
         mc_buf_puts(resp, cap, &pos, "No extra SF configured");
         return pos;
     }
+#endif
 
     return 0u;
 }
@@ -908,7 +991,7 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
     /* gps setloc */
     if (mc_str_eq(cmd, len, "gps setloc")) {
         u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
-        if (gv && *gv) {
+        if (gv && *gv == 1u) {
             mc_buf_puts(resp, cap, &pos, "ok");
         } else {
             mc_buf_puts(resp, cap, &pos, "no fix");
@@ -919,14 +1002,27 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
     /* gps diag */
     if (mc_str_eq(cmd, len, "gps diag")) {
         u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+        u8 *gs = (u8 *)mc_weak_ptr(&g_ui_gps_sats);
+        u32 *rxp = (u32 *)mc_weak_ptr(&g_gps_rx_bytes);
+        u32 *nmp = (u32 *)mc_weak_ptr(&g_gps_nmea_cnt);
+        u32 has_fix = (gv && *gv == 1u) ? 1u : 0u;
+        u32 sats = (gs && (has_fix || (rxp && *rxp != 0u))) ? (u32)(*gs) : 0u;
         mc_buf_puts(resp, cap, &pos, "req:");
         mc_buf_putc(resp, cap, &pos, g_gps_cli_cfg.enabled ? '1' : '0');
         mc_buf_puts(resp, cap, &pos, " fix:");
-        mc_buf_putc(resp, cap, &pos, (gv && *gv) ? '1' : '0');
-        mc_buf_puts(resp, cap, &pos, " sats:0");
+        mc_buf_putc(resp, cap, &pos, has_fix ? '1' : '0');
+        mc_buf_puts(resp, cap, &pos, " sats:");
+        mc_buf_put_u32(resp, cap, &pos, sats);
+        if (rxp && *rxp != 0u) {
+            mc_buf_puts(resp, cap, &pos, " rx:");
+            mc_buf_put_u32(resp, cap, &pos, *rxp);
+            mc_buf_puts(resp, cap, &pos, " nmea:");
+            mc_buf_put_u32(resp, cap, &pos, nmp ? *nmp : 0u);
+        }
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* gps interval [1..24] (meshcore-rs periodic GPS) */
     if (!is_comp && mc_str_eq(cmd, len, "gps interval")) {
         mc_buf_puts(resp, cap, &pos, "> ");
@@ -946,6 +1042,10 @@ u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, " h");
         return pos;
     }
+#else
+    (void)cp;
+    (void)is_comp;
+#endif
 
     return 0u;
 }

@@ -64,9 +64,7 @@ u32 mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air,
         if (h->bonds[i].valid) cnt++;
     }
     h->bond_count = (u8)cnt;
-#if defined(ARCH_ARM)
     h->smp_last_bond_idx = (u8)slot;
-#endif
     return slot;
 }
 
@@ -85,28 +83,9 @@ static i32 ble_match_rpa_impl(const BleHost *h, const u8 *addr6_air) {
     return -1;
 }
 
-#if defined(ARCH_RV32)
-i32 mc_ble_match_rpa(const BleHost *h, u8 peer_type, const u8 *addr6_air) {
-    for (u32 i = 0; i < (u32)BLE_MAX_BONDS; i++) {
-        const BleBond *b = &h->bonds[i];
-        if (!b->valid) continue;
-        if (b->addr_type == peer_type && ble_ct_memeq(b->addr, addr6_air, 6u)) return (i32)i;
-    }
-    if (peer_type == 1u) {
-        for (u32 i = 0; i < (u32)BLE_MAX_BONDS; i++) {
-            const BleBond *b = &h->bonds[i];
-            if (b->valid && !is_all_zero16(b->irk) && mc_ble_rpa_resolves(b->irk, addr6_air)) {
-                return (i32)i;
-            }
-        }
-    }
-    return -1;
-}
-#else
 i32 mc_ble_match_rpa(const BleHost *h, const u8 *addr6_air) {
     return ble_match_rpa_impl(h, addr6_air);
 }
-#endif
 
 i32 mc_ble_find_bond(const BleHost *h, u8 addr_type, const u8 *addr6_air) {
     for (u32 i = 0; i < (u32)BLE_MAX_BONDS; i++) {
@@ -148,11 +127,7 @@ static u32 smp_fail_rsp(BleHost *h, u8 reason, u8 *rsp, u32 rsp_cap) {
 }
 
 static inline u8 *smp_pub_x_ptr(BleHost *h) {
-#if defined(ARCH_XTENSA)
-    return h->smp_pub_x;
-#else
     return h->smp_pub;
-#endif
 }
 
 static inline u32 smp_wants_bond(const BleHost *h) {
@@ -209,23 +184,14 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         h->smp_rsp[2] = 0x0Du; /* Bonding | MITM | SC */
         h->smp_rsp[3] = 16u;
         h->smp_rsp[4] = req[5] & 0x02u;
-#if defined(ARCH_XTENSA)
-        /* ESP32-S3 advertises a fixed Public BD_ADDR and does not distribute a
-         * responder IRK/Identity Address after encryption (prevents 30s SMP
-         * Key Distribution timeout waiting for responder keys). */
-        h->smp_rsp[5] = 0u;
-#else
-        h->smp_rsp[5] = req[6] & 0x02u;
-#endif
+        /* A responder using a fixed Public BD_ADDR (local_addr_type == 0) does not
+         * distribute a responder IRK/Identity Address after encryption. */
+        h->smp_rsp[5] = (h->local_addr_type == 0u) ? 0u : (u8)(req[6] & 0x02u);
         memset(h->smp_peer_irk, 0, 16u);
-#if defined(ARCH_ARM)
-        h->smp_bonded_flag   = auth & 1u;
+        h->smp_flags = (u8)((auth & 1u) | ((req[5] & 2u) ? 2u : 0u) | ((h->smp_rsp[5] & 2u) ? 4u : 0u));
         h->smp_peer_id_kind  = h->peer_addr_type;
         memcpy(h->smp_peer_id_addr, h->peer_addr, 6u);
         h->smp_last_bond_idx = 0xFFu;
-#elif defined(ARCH_RV32)
-        h->smp_flags = (u8)((auth & 1u) | ((req[5] & 2u) ? 2u : 0u) | ((req[6] & 2u) ? 4u : 0u));
-#endif
         h->smp_stage = (u8)SMP_STAGE_PUBKEY;
         if (rsp_cap < 7u) return 0u;
         rsp[0] = (u8)SMP_OP_PAIRING_RSP;
@@ -251,12 +217,8 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
             smp_record_fail(h, now_ms);
             return smp_fail_rsp(h, SMP_ERR_DHKEY_CHECK_FAIL, rsp, rsp_cap);
         }
-#if defined(ARCH_XTENSA)
-        memcpy(h->smp_pub_x, pub_be, 32u);
-#else
         memcpy(h->smp_priv, priv, 32u);
         memcpy(h->smp_pub,  pub_be, 64u);
-#endif
         memcpy(h->smp_peer_x, peer_pub_be, 32u);
         h->smp_stage = (u8)SMP_STAGE_CONFIRM;
         h->smp_round = 0u;
@@ -319,9 +281,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
 
         mc_ble_f5(h->smp_dhkey, h->smp_peer_nonce, h->smp_nonce, a1, a2, mackey, ltk_be);
         ble_flip_copy(h->smp_ltk, ltk_be, 16u);
-#if !defined(ARCH_XTENSA)
         memcpy(h->smp_mackey, mackey, 16u);
-#endif
         memset(r16, 0, 12u);
         mc_wr_be32(r16 + 12u, h->passkey);
 
@@ -372,10 +332,8 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
             return smp_fail_rsp(h, (u8)SMP_ERR_UNSPECIFIED, rsp, rsp_cap);
         }
         if (req[1] > 1u) return smp_fail_rsp(h, (u8)SMP_ERR_INVALID_PARAMS, rsp, rsp_cap);
-#if defined(ARCH_ARM)
         h->smp_peer_id_kind = req[1];
         memcpy(h->smp_peer_id_addr, req + 2u, 6u);
-#endif
         if (smp_wants_bond(h)) {
             (void)mc_ble_add_bond(h, req[1], req + 2u, h->smp_ltk, h->smp_peer_irk);
         }

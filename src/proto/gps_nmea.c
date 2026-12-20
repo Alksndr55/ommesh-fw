@@ -4,38 +4,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 
-#if defined(ARCH_XTENSA)
-typedef struct {
-    u32 valid;
-    i32 lat_udeg;
-    i32 lon_udeg;
-    i32 alt_mm;
-    u32 sats;
-    u32 utc_sec;
-    u32 has_utc;
-    u32 rmc_at_ms;
-    u32 fix_at_ms;
-    u32 last_rmc;
-    u32 _pad;
-} GpsState;
-_Static_assert(sizeof(GpsState) == 44, "GpsState Xtensa size");
-#else
-typedef struct {
-    i32 lat_udeg;
-    i32 lon_udeg;
-    i32 alt_mm;
-    u32 utc_sec;
-    u32 rmc_at_ms;
-    u32 fix_at_ms;
-    u8  valid;
-    u8  sats;
-    u8  has_utc;
-    u8  last_rmc;
-    u32 rmc_cnt;
-    u32 gga_cnt;
-} GpsState;
-_Static_assert(offsetof(GpsState, valid) == 24, "GpsState ARM/RV32 valid");
-#endif
+/* Canonical GpsState is defined in mc_core.h (identical across ARM/RV32/Xtensa). */
 
 static i32 gps_2dig(const u8 *p) {
     u32 d0 = (u32)(p[0] - '0');
@@ -154,14 +123,8 @@ u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms) {
 
     if (is_gga) {
         g->fix_at_ms = now_ms;
-#if defined(ARCH_RV32)
-        g->last_rmc = 2u;
-#elif defined(ARCH_ARM)
         g->last_rmc = 0u;
         g->gga_cnt++;
-#else
-        g->last_rmc = 0u;
-#endif
         g->valid = (fl[6] >= 1u && fp[6][0] >= '1' && fp[6][0] <= '5') ? 1u : 0u;
 
         i32 lat = 0, lon = 0;
@@ -190,10 +153,8 @@ u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms) {
 
     /* $xxRMC */
     g->fix_at_ms = now_ms;
-#if !defined(ARCH_XTENSA)
     g->last_rmc = 1u;
     g->rmc_cnt++;
-#endif
     u32 valid = (fl[2] == 1u && fp[2][0] == 'A') ? 1u : 0u;
     g->valid = (u8)valid;
 
@@ -237,15 +198,9 @@ u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms) {
         g->utc_sec   = epoch;
         g->has_utc   = 1u;
         g->rmc_at_ms = now_ms;
-#if defined(ARCH_XTENSA)
-        g->last_rmc  = 1u;
-#endif
     } else {
         g->has_utc = 0u;
         g->utc_sec = 0u;
-#if defined(ARCH_XTENSA)
-        g->last_rmc = 2u;
-#endif
     }
     return 1u;
 }
@@ -267,4 +222,15 @@ u32 mc_gps_get_fresh_utc(const GpsState *g, u32 now_ms) {
     if (!g || !g->has_utc) return 0u;
     if ((now_ms - g->rmc_at_ms) >= GPS_FRESH_MS) return 0u;
     return g->utc_sec;
+}
+
+/* Consume fresh RMC UTC at most once per RMC sample (B3: prevents re-applying the
+ * same second across multiple 1 Hz ticks and artificially extending clock trust). */
+u32 mc_gps_consume_fresh_utc(const GpsState *g, u32 now_ms, u32 *last_rmc_cnt) {
+    if (!g || !last_rmc_cnt) return 0u;
+    if (g->rmc_cnt == *last_rmc_cnt) return 0u;
+    u32 utc = mc_gps_get_fresh_utc(g, now_ms);
+    if (utc == 0u) return 0u;
+    *last_rmc_cnt = g->rmc_cnt;
+    return utc;
 }

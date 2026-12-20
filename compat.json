@@ -9,7 +9,7 @@
       "date": "2026-12-06",
       "protocol": {
         "companion": 14,
-        "mcrs": 3,
+        "mcep": 4,
         "meshcore": {
           "repo": "meshcore-dev/MeshCore",
           "commit": "7df3b9826f5530f0a95f4d7c0d92875ea8b4f664",

@@ -88,7 +88,7 @@ extern void mc_packet_hash(const void *pkt, u8 *hash8);
 extern u32  mc_seen_check_add(void *seen_tbl, const u8 *hash8);
 extern u32  mc_advert_build_packet(void *node, void *out_pkt);
 extern u32  mc_mesh_route_rx(void *node, void *pkt);
-extern u32  mc_mcrs_handle_cmd(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern u32  mc_mcep_handle_cmd(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 

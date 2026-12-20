@@ -5,6 +5,7 @@
 
 #include "mc_ui.h"
 
+#if !defined(ROLE_REPEATER)
 const char * const k_ui_comp_titles[UI_COMP_PAGES] = {
     "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB",                                 /* Узел */
     "\xD0\xA1\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F", /* Сообщения */
@@ -14,7 +15,9 @@ const char * const k_ui_comp_titles[UI_COMP_PAGES] = {
     "OTA",
     "\xD0\x90\xD0\xBD\xD0\xBE\xD0\xBD\xD1\x81"                          /* Анонс */
 };
+#endif
 
+#if !defined(ROLE_COMPANION)
 const char * const k_ui_rptr_titles[UI_RPTR_PAGES] = {
     "\xD0\xA0\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80",         /* Репитер */
     "\xD0\xA1\xD0\xBE\xD1\x81\xD0\xB5\xD0\xB4\xD0\xB8",                 /* Соседи */
@@ -22,10 +25,12 @@ const char * const k_ui_rptr_titles[UI_RPTR_PAGES] = {
     "\xD0\xA0\xD0\xB0\xD0\xB4\xD0\xB8\xD0\xBE",                         /* Радио */
     "\xD0\xA1\xD0\xB8\xD1\x81\xD1\x82\xD0\xB5\xD0\xBC\xD0\xB0"          /* Система */
 };
+#endif
 
-const u8 k_ui_glyph_flame_5x7[5]  = { 0x30, 0x78, 0x7E, 0x7D, 0x30 };
-const u8 k_ui_glyph_middot_5x7[5] = { 0x00, 0x18, 0x18, 0x00, 0x00 };
-const u8 k_ui_glyph_ble_5x7[5]    = { 0x22, 0x14, 0x7F, 0x2A, 0x14 };
+const u8 k_ui_glyph_flame_5x7[5]    = { 0x30, 0x78, 0x7E, 0x7D, 0x30 };
+const u8 k_ui_glyph_middot_5x7[5]   = { 0x00, 0x18, 0x18, 0x00, 0x00 };
+const u8 k_ui_glyph_ble_5x7[5]      = { 0x22, 0x14, 0x7F, 0x2A, 0x14 };
+const u8 k_ui_glyph_ellipsis_5x7[5] = { 0x40, 0x00, 0x40, 0x00, 0x40 };
 
 /* 5x7 ASCII Font (0x20..0x7E, 95 chars x 5 bytes, column-major, bit0=top row) */
 const u8 k_ui_font_ascii_5x7[95 * 5] = {

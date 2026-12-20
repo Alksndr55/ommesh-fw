@@ -1,7 +1,6 @@
 /* ============================================================================
  * QEMU Test Wrapper for RV32 ESP32-C6 BLE 5.3 Host Bridge (ble_c6_host.inc)
  * ============================================================================ */
-#undef BOARD_XIAO_C6
 #include "ble_consts.inc"
 
 .equ C6_BLE_MAC_BASE,           0x600A1000

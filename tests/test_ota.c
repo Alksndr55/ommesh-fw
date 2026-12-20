@@ -67,17 +67,18 @@ extern void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_siz
 extern void mc_fwstore_sync(u32 online, const char *server, u32 now_sec);
 extern u32  mc_fwstore_take_pending_fetch(TestFwFetchJob *out);
 extern u32  mc_fwstore_complete_fetch(const TestFwFetchJob *job, u32 file_len, u32 now_sec);
+extern void mc_fwstore_record_fail(const TestFwFetchJob *job, u32 now_sec, const char *err);
+extern u32  mc_fwstore_in_fail_cooldown(u32 now_sec);
+extern void mc_fwstore_clear_cache(void);
 extern u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
                               u8 *reply_out, u32 reply_cap);
 
+static u32 g_wdt_feeds = 0u;
+void hal_wdt_feed(void) { g_wdt_feeds++; }
+
 static ALIGN4 u8 g_fwcache_ram[8192];
-#if defined(ARCH_XTENSA)
-#define TFL_OK  1
-#define TFL_ERR 0
-#else
 #define TFL_OK  0
 #define TFL_ERR -1
-#endif
 static i32 tfl_read(void *ctx, u32 addr, u8 *buf, u32 len) {
     (void)ctx;
     if (addr + len > sizeof(g_fwcache_ram)) return TFL_ERR;
@@ -250,9 +251,6 @@ static u32 mt_rread(void *c, u32 off, u8 *b, u32 len) {
     (void)c; if (off + len > sizeof(g_running)) return 0;
     memcpy(b, g_running + off, len); return 1;
 }
-#if defined(ARCH_ARM)
-static u32 mt_fmt(void *c) { (void)c; return 0; }
-#endif
 
 typedef struct {
     u32 (*capacity)(void *);
@@ -262,25 +260,15 @@ typedef struct {
     u32 (*activate_with)(void *, u32, u32);
     u32 (*running_capacity)(void *);
     u32 (*read_running)(void *, u32, u8 *, u32);
-#if defined(ARCH_ARM)
-    u32 (*get_format)(void *);
-    u32 nrf_load_addr;
-    u32 nrf_chip_id;
-#else
     u32 format_type;
     u32 chip_id;
     u32 load_addr;
     const char *fw_ver;
-#endif
 } OtaVtable;
 
 static const OtaVtable g_vt = {
     mt_cap, mt_erase, mt_write, mt_read, mt_activate, mt_rcap, mt_rread,
-#if defined(ARCH_ARM)
-    mt_fmt, 0x26000u, 0x52840u
-#else
     1u, 0x52840u, 0x26000u, 0
-#endif
 };
 
 typedef struct {
@@ -561,14 +549,10 @@ int test_main(void) {
     /* 7. FwState 3-boot trial rollback FSM + Adaptive pull backoff (#29/#40) */
     ALIGN4 u8 fwst[16];
     memset(fwst, 0, sizeof(fwst));
-#if defined(ARCH_ARM)
-    fwst[0] = 1; /* trial_active = 1 */
-#else
     fwst[0] = 1; /* trial_slot = 1 */
     fwst[1] = 0; /* prev_slot = 0 */
     fwst[2] = 0; /* boots = 0 */
     fwst[3] = 1; /* booted_slot = 1 */
-#endif
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot1");
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot2");
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot3");
@@ -576,11 +560,7 @@ int test_main(void) {
 
     /* Fresh healthy trial: boot 1 -> confirm -> subsequent boot returns 0 (normal) */
     memset(fwst, 0, sizeof(fwst));
-#if defined(ARCH_ARM)
-    fwst[0] = 1;
-#else
     fwst[0] = 1; fwst[1] = 0; fwst[2] = 0; fwst[3] = 1;
-#endif
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_healthy_boot1");
     mc_fwstate_confirm(fwst);
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 0, "fwstate_confirmed_normal");
@@ -684,6 +664,46 @@ int test_main(void) {
         mc_fwshare_encode_query(&qin, qwire);
         rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 17u, rsp, sizeof(rsp));
         CHECK(rl >= 1u && rsp[0] == 2u /* NONE */, "fws_up_to_date");
+
+        /* Full signed .mcfw fallback acceptance (unknown base_sha8, file_len == env_len + image_len) */
+        {
+            u8 full_mcfw[1024];
+            u8 raw_img[256];
+            for (u32 i = 0u; i < sizeof(raw_img); i++) raw_img[i] = (u8)(i ^ 0x5Au);
+            u8 raw_sha[32];
+            mc_sha256(raw_img, sizeof(raw_img), raw_sha);
+            u32 f_env = build_mcfw_env(full_mcfw, 10, 2, 305, sizeof(raw_img), raw_sha, "1-rs-305", prvA, pubA, 0, 0);
+            memcpy(full_mcfw + f_env, raw_img, sizeof(raw_img));
+            u32 full_len = f_env + (u32)sizeof(raw_img);
+
+            mc_fwstore_clear_cache();
+            qin.counter = 300u;
+            qin.base_sha8[0] ^= 0xFFu; /* unknown running SHA -> no delta, full .mcfw fallback */
+            mc_fwshare_encode_query(&qin, qwire);
+            rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 100u, rsp, sizeof(rsp));
+            CHECK(rl >= 3u && rsp[0] == 1u /* FETCHING */, "fws_full_fetching");
+            CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_full_take_job");
+            memcpy(g_fwcache_ram + job.flash_addr, full_mcfw, full_len);
+            CHECK_EQ(mc_fwstore_complete_fetch(&job, full_len, 101u), 1u, "fws_full_mcfw_complete_ok");
+
+            rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 102u, rsp, sizeof(rsp));
+            CHECK(rl >= 14u && rsp[0] == 0u /* READY */, "fws_full_mcfw_ready");
+            CHECK_EQ(rd_le32(rsp + 1u), full_len, "fws_full_mcfw_len");
+            CHECK_EQ(rd_le32(rsp + 9u), 305u, "fws_full_mcfw_ctr");
+        }
+
+        /* Transient vs permanent fail cooldowns + mc_fwstore_clear_cache() */
+        mc_fwstore_record_fail(&job, 1000u, "conn");
+        CHECK_EQ(mc_fwstore_in_fail_cooldown(1030u), 1u, "fws_transient_cooldown_active_30s");
+        CHECK_EQ(mc_fwstore_in_fail_cooldown(1050u), 0u, "fws_transient_cooldown_expired_50s");
+
+        mc_fwstore_record_fail(&job, 2000u, "bad size");
+        CHECK_EQ(mc_fwstore_in_fail_cooldown(2500u), 1u, "fws_perm_cooldown_active_500s");
+        mc_fwstore_clear_cache();
+        CHECK_EQ(mc_fwstore_in_fail_cooldown(2500u), 0u, "fws_clear_cache_resets_cooldown");
+
+        /* Verify hal_wdt_feed was exercised during OTA staging/verification above */
+        CHECK(g_wdt_feeds > 0u, "ota_fed_wdt");
         t_pass("fwshare_codecs_and_flash_store");
     }
 

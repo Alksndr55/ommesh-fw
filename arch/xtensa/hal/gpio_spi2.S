@@ -5,7 +5,7 @@
  *   IO_MUX  = 0x60009000
  *   GPSPI2  = 0x60024000
  *   SYSTEM  = 0x600C0000
- * Uses board pin table `g_board_cfg` defined in boards/<board>/board.S.
+ * Uses board pin table `g_board_desc` defined in boards/<board>/board.S.
  * Windowed ABI, dc232b + ESP32-S3 compatible.
  * ============================================================================ */
 
@@ -46,18 +46,7 @@
 .equ SPI_SLAVE_OFF,             0xE0
 .equ SPI_CLK_GATE_OFF,          0xE8
 
-/* BoardConfig offsets (must match boards/<board>/board.S) */
-.equ BCFG_OFF_SPI_SCK,          5
-.equ BCFG_OFF_SPI_MOSI,         6
-.equ BCFG_OFF_SPI_MISO,         7
-.equ BCFG_OFF_RADIO_NSS,        8
-.equ BCFG_OFF_RADIO_RST,        9
-.equ BCFG_OFF_RADIO_BUSY,       10
-.equ BCFG_OFF_RADIO_DIO1,       11
-.equ BCFG_OFF_FEM_LDO,          12
-.equ BCFG_OFF_FEM_CSD,          13
-.equ BCFG_OFF_FEM_CPS,          14
-.equ BCFG_OFF_FEM_CTX,          15
+#include "board_desc_consts.inc"
 
     .bss
     .align 4
@@ -67,7 +56,7 @@ g_fem_kind:     .space 4        /* 0 = GC1109 (V4.2), 1 = KCT8103L (V4.3) */
     .data
     .align 4
     .global g_fem_lna_en
-g_fem_lna_en:   .word 1         /* KCT8103L RX LNA enable (1=LNA on, 0=RX bypass) */
+g_fem_lna_en:   .word 0         /* KCT8103L RX LNA default OFF (bypass; matches meshcore_rust & meshcore-dev) */
 
     .text
 
@@ -232,6 +221,124 @@ hal_gpio_read:
     retw.n
     .size hal_gpio_read, .-hal_gpio_read
 
+/* ----------------------------------------------------------------------------
+ * void hal_gpio_cfg_out(u32 pin=a2, u32 initial_level=a3)
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_gpio_cfg_out, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_gpio_cfg_out
+    .type hal_gpio_cfg_out, @function
+hal_gpio_cfg_out:
+    entry   sp, 32
+    mov     a10, a2
+    mov     a11, a3
+    call8   hal_gpio_write
+    mov     a10, a2
+    call8   hal_gpio_set_output
+    retw.n
+    .size hal_gpio_cfg_out, .-hal_gpio_cfg_out
+
+/* ----------------------------------------------------------------------------
+ * void hal_gpio_cfg_in(u32 pin=a2, u32 pull=a3)  (pull: 0=none, 1=down, 3=up)
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_gpio_cfg_in, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_gpio_cfg_in
+    .type hal_gpio_cfg_in, @function
+hal_gpio_cfg_in:
+    entry   sp, 16
+    movi    a8, 49
+    bgeu    a2, a8, .Lgci_done
+
+    /* IO_MUX[pin]: MCU_SEL=1 (1<<12) | FUN_IE=1 (1<<9) | pull-down(1<<7) / pull-up(1<<8) */
+    movi    a9, 0x00001200
+    beqi    a3, 1, .Lgci_pd
+    beqi    a3, 3, .Lgci_pu
+    j       .Lgci_mux
+.Lgci_pd:
+    movi    a9, 0x00001280
+    j       .Lgci_mux
+.Lgci_pu:
+    movi    a9, 0x00001300
+.Lgci_mux:
+    movi    a8, IO_MUX_BASE + 4
+    addx4   a8, a2, a8
+    s32i    a9, a8, 0
+
+    /* Disable output driver */
+    movi    a8, GPIO_BASE
+    movi    a9, 32
+    bgeu    a2, a9, .Lgci_hi
+    movi    a9, 1
+    ssl     a2
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE_W1TC_OFF
+    memw
+    retw.n
+.Lgci_hi:
+    addi    a10, a2, -32
+    movi    a9, 1
+    ssl     a10
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE1_W1TC_OFF
+    memw
+.Lgci_done:
+    retw.n
+    .size hal_gpio_cfg_in, .-hal_gpio_cfg_in
+
+/* ----------------------------------------------------------------------------
+ * void hal_led_set(u32 on=a2) — drives board LED pin (g_board_desc[17], active HIGH)
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_led_set, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_led_set
+    .type hal_led_set, @function
+hal_led_set:
+    entry   sp, 32
+    movi    a4, g_board_desc
+    l8ui    a10, a4, BDESC_LED_PIN
+    movi    a8, 0xFF
+    beq     a10, a8, .Lls_done
+    movi    a11, 0
+    beqz    a2, 1f
+    movi    a11, 1
+1:  l32i    a8, a4, BDESC_HW_CAPS
+    extui   a8, a8, 11, 1           /* bit 11 = HW_CAP_LED_ACT_LOW */
+    xor     a11, a11, a8
+    call8   hal_gpio_write
+.Lls_done:
+    retw.n
+    .size hal_led_set, .-hal_led_set
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_btn_read(void) -> 1 if active-LOW button pressed (BDESC_BTN_PIN), else 0
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_btn_read, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_btn_read
+    .type hal_btn_read, @function
+hal_btn_read:
+    entry   sp, 32
+    movi    a4, g_board_desc
+    l8ui    a10, a4, BDESC_BTN_PIN
+    movi    a8, 0xFF
+    beq     a10, a8, .Lbr_zero
+    call8   hal_gpio_read
+    movi    a8, 1
+    xor     a2, a10, a8
+    extui   a2, a2, 0, 1
+    retw.n
+.Lbr_zero:
+    movi    a2, 0
+    retw.n
+    .size hal_btn_read, .-hal_btn_read
+
+    .text
+
 
 /* ----------------------------------------------------------------------------
  * void hal_spi_init(void)
@@ -259,31 +366,31 @@ hal_spi_init:
     s32i    a8, a4, 0x20
     memw
 
-    movi    a4, g_board_cfg
+    movi    a4, g_board_desc
 
     /* Radio NSS (output HIGH), RESET (output HIGH), BUSY (input), DIO1 (input) */
-    l8ui    a10, a4, BCFG_OFF_RADIO_NSS
+    l8ui    a10, a4, BDESC_RADIO_NSS
     movi    a11, 1
     call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_RADIO_NSS
+    l8ui    a10, a4, BDESC_RADIO_NSS
     call8   hal_gpio_set_output
 
-    l8ui    a10, a4, BCFG_OFF_RADIO_RST
+    l8ui    a10, a4, BDESC_RADIO_RST
     movi    a11, 1
     call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_RADIO_RST
+    l8ui    a10, a4, BDESC_RADIO_RST
     call8   hal_gpio_set_output
 
-    l8ui    a10, a4, BCFG_OFF_RADIO_BUSY
+    l8ui    a10, a4, BDESC_RADIO_BUSY
     movi    a11, 0
     call8   hal_gpio_set_input
 
-    l8ui    a10, a4, BCFG_OFF_RADIO_DIO1
+    l8ui    a10, a4, BDESC_RADIO_DIO_IRQ
     movi    a11, 0
     call8   hal_gpio_set_input
 
     /* SCK output routed to SIG_FSPICLK_OUT (101) */
-    l8ui    a5, a4, BCFG_OFF_SPI_SCK
+    l8ui    a5, a4, BDESC_RADIO_SCK
     mov     a10, a5
     call8   hal_gpio_set_output
     movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
@@ -292,7 +399,7 @@ hal_spi_init:
     s32i    a9, a8, 0
 
     /* MOSI output routed to SIG_FSPID_OUT (103) */
-    l8ui    a5, a4, BCFG_OFF_SPI_MOSI
+    l8ui    a5, a4, BDESC_RADIO_MOSI
     mov     a10, a5
     call8   hal_gpio_set_output
     movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
@@ -301,7 +408,7 @@ hal_spi_init:
     s32i    a9, a8, 0
 
     /* MISO input routed to SIG_FSPIQ_IN (102) */
-    l8ui    a5, a4, BCFG_OFF_SPI_MISO
+    l8ui    a5, a4, BDESC_RADIO_MISO
     mov     a10, a5
     movi    a11, 0
     call8   hal_gpio_set_input
@@ -354,8 +461,8 @@ hal_spi_xfer:
     beqz    a4, .Lxfer_ret
 
     /* Assert NSS LOW */
-    movi    a5, g_board_cfg
-    l8ui    a10, a5, BCFG_OFF_RADIO_NSS
+    movi    a5, g_board_desc
+    l8ui    a10, a5, BDESC_RADIO_NSS
     movi    a11, 0
     call8   hal_gpio_write
 
@@ -460,8 +567,8 @@ hal_spi_xfer:
     memw
 
     /* Deassert NSS HIGH */
-    movi    a5, g_board_cfg
-    l8ui    a10, a5, BCFG_OFF_RADIO_NSS
+    movi    a5, g_board_desc
+    l8ui    a10, a5, BDESC_RADIO_NSS
     movi    a11, 1
     call8   hal_gpio_write
 
@@ -478,8 +585,8 @@ hal_spi_xfer:
     .type hal_radio_reset, @function
 hal_radio_reset:
     entry   sp, 32
-    movi    a4, g_board_cfg
-    l8ui    a10, a4, BCFG_OFF_RADIO_RST
+    movi    a4, g_board_desc
+    l8ui    a10, a4, BDESC_RADIO_RST
     mov     a11, a2
     call8   hal_gpio_write
     retw.n
@@ -490,8 +597,8 @@ hal_radio_reset:
     .type hal_radio_busy, @function
 hal_radio_busy:
     entry   sp, 32
-    movi    a4, g_board_cfg
-    l8ui    a10, a4, BCFG_OFF_RADIO_BUSY
+    movi    a4, g_board_desc
+    l8ui    a10, a4, BDESC_RADIO_BUSY
     call8   hal_gpio_read
     mov     a2, a10
     retw.n
@@ -502,8 +609,8 @@ hal_radio_busy:
     .type hal_radio_irq, @function
 hal_radio_irq:
     entry   sp, 32
-    movi    a4, g_board_cfg
-    l8ui    a10, a4, BCFG_OFF_RADIO_DIO1
+    movi    a4, g_board_desc
+    l8ui    a10, a4, BDESC_RADIO_DIO_IRQ
     movi    a8, 0xFF
     beq     a10, a8, .Lri_always
     call8   hal_gpio_read
@@ -520,11 +627,36 @@ hal_radio_irq:
     .type hal_radio_fem_init, @function
 hal_radio_fem_init:
     entry   sp, 32
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_FEM_LDO
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_FEM_PWR
     movi    a8, 0xFF
     beq     a5, a8, .Lfemi_none
 
+    /* Release any ESP32-S3 RTC pad hold latched by prior firmware deep-sleep/power-off
+     * (RTC_CNTL_PAD_HOLD_REG = 0x600080D4, bits 0..21 = GPIO0..21: FEM LDO/CSD/CTX & NSS). */
+    movi    a9, 0
+    movi    a11, 22
+    l8ui    a10, a4, BDESC_FEM_PWR
+    bgeu    a10, a11, 1f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+1:  l8ui    a10, a4, BDESC_FEM_CSD
+    bgeu    a10, a11, 2f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+2:  l8ui    a10, a4, BDESC_FEM_CTX
+    bgeu    a10, a11, 3f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+3:  l8ui    a10, a4, BDESC_RADIO_NSS
+    bgeu    a10, a11, 4f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+4:  beqz    a9, 5f
+    movi    a10, 0x600080D4         /* RTC_CNTL_PAD_HOLD_REG */
+    l32i    a8, a10, 0
+    movi    a11, -1
+    xor     a9, a9, a11
+    and     a8, a8, a9
+    s32i    a8, a10, 0
+    memw
+5:
     /* Enable FEM LDO (GPIO7 HIGH) + 2ms settle */
     mov     a10, a5
     movi    a11, 1
@@ -535,7 +667,7 @@ hal_radio_fem_init:
     call8   hal_delay_ms
 
     /* Probe FEM CSD (GPIO2) idle pull: LOW=GC1109(0), HIGH=KCT8103L(1) */
-    l8ui    a6, a4, BCFG_OFF_FEM_CSD
+    l8ui    a6, a4, BDESC_FEM_CSD
     mov     a10, a6
     movi    a11, 0
     call8   hal_gpio_set_input
@@ -555,10 +687,10 @@ hal_radio_fem_init:
     call8   hal_gpio_set_output
 
     /* Configure control pin: GC1109 CPS=46 LOW for RX, or KCT8103L CTX=5 (!g_fem_lna_en) */
-    l8ui    a5, a4, BCFG_OFF_FEM_CPS
+    l8ui    a5, a4, BDESC_FEM_CPS
     movi    a11, 0
     beqz    a7, .Lfemi_ctl
-    l8ui    a5, a4, BCFG_OFF_FEM_CTX
+    l8ui    a5, a4, BDESC_FEM_CTX
     movi    a8, g_fem_lna_en
     l32i    a8, a8, 0
     bnez    a8, .Lfemi_ctl
@@ -579,16 +711,16 @@ hal_radio_fem_init:
     .type hal_radio_fem_mode, @function
 hal_radio_fem_mode:
     entry   sp, 32
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_FEM_CSD
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_FEM_CSD
     movi    a8, 0xFF
     beq     a5, a8, .Lfemm_done
 
     movi    a8, g_fem_kind
     l32i    a7, a8, 0
-    l8ui    a6, a4, BCFG_OFF_FEM_CPS
+    l8ui    a6, a4, BDESC_FEM_CPS
     beqz    a7, .Lfemm_switch
-    l8ui    a6, a4, BCFG_OFF_FEM_CTX
+    l8ui    a6, a4, BDESC_FEM_CTX
 
 .Lfemm_switch:
     beqz    a2, .Lfemm_off

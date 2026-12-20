@@ -40,7 +40,6 @@ static u32 lpp_put_gps_core(u8 *buf, u32 cap, u32 pos, u8 ch,
     return pos + 11u;
 }
 
-#if defined(ARCH_ARM)
 u32 mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10) {
     return lpp_put2_core(b, cap, pos, ch, LPP_TEMPERATURE, (u16)(i16)t10);
 }
@@ -63,54 +62,8 @@ u32 mc_lpp_add_power(u8 *b, u32 cap, u32 pos, u8 ch, i32 w) {
 u32 mc_lpp_add_gps(u8 *b, u32 cap, u32 pos, u8 ch, i32 lat, i32 lon, i32 alt) {
     return lpp_put_gps_core(b, cap, pos, ch, lat, lon, alt);
 }
-#elif defined(ARCH_RV32)
-u32 mc_lpp_add_temp(u8 *b, u32 cap, u8 ch, i32 t10) {
-    return lpp_put2_core(b, cap, 0u, ch, LPP_TEMPERATURE, (u16)(i16)t10);
-}
-u32 mc_lpp_add_hum(u8 *b, u32 cap, u8 ch, u32 h2) {
-    return lpp_put_hum_core(b, cap, 0u, ch, h2);
-}
-u32 mc_lpp_add_baro(u8 *b, u32 cap, u8 ch, u32 p10) {
-    return lpp_put2_core(b, cap, 0u, ch, LPP_BAROMETER, (u16)p10);
-}
-u32 mc_lpp_add_volt(u8 *b, u32 cap, u8 ch, i32 cv) {
-    return lpp_put2_core(b, cap, 0u, ch, LPP_VOLTAGE, (u16)(i16)cv);
-}
-u32 mc_lpp_add_curr(u8 *b, u32 cap, u8 ch, i32 ma) {
-    return lpp_put2_core(b, cap, 0u, ch, LPP_CURRENT, (u16)(i16)ma);
-}
-u32 mc_lpp_add_power(u8 *b, u32 cap, u8 ch, u32 w) {
-    return lpp_put2_core(b, cap, 0u, ch, LPP_POWER, (u16)w);
-}
-u32 mc_lpp_add_gps(u8 *b, u32 cap, u8 ch, i32 lat, i32 lon, i32 alt) {
-    return lpp_put_gps_core(b, cap, 0u, ch, lat, lon, alt);
-}
-#else /* ARCH_XTENSA */
-u32 mc_lpp_add_temp(u8 *b, u32 pos, u32 cap, u8 ch, i32 t10) {
-    return lpp_put2_core(b, cap, pos, ch, LPP_TEMPERATURE, (u16)(i16)t10);
-}
-u32 mc_lpp_add_hum(u8 *b, u32 pos, u32 cap, u8 ch, u32 h2) {
-    return lpp_put_hum_core(b, cap, pos, ch, h2);
-}
-u32 mc_lpp_add_baro(u8 *b, u32 pos, u32 cap, u8 ch, u32 p10) {
-    return lpp_put2_core(b, cap, pos, ch, LPP_BAROMETER, (u16)p10);
-}
-u32 mc_lpp_add_volt(u8 *b, u32 pos, u32 cap, u8 ch, i32 cv) {
-    return lpp_put2_core(b, cap, pos, ch, LPP_VOLTAGE, (u16)(i16)cv);
-}
-u32 mc_lpp_add_curr(u8 *b, u32 pos, u32 cap, u8 ch, i32 ma) {
-    return lpp_put2_core(b, cap, pos, ch, LPP_CURRENT, (u16)(i16)ma);
-}
-u32 mc_lpp_add_power(u8 *b, u32 pos, u32 cap, u8 ch, u32 w) {
-    return lpp_put2_core(b, cap, pos, ch, LPP_POWER, (u16)w);
-}
-u32 mc_lpp_add_gps(u8 *b, u32 pos, u32 cap, u8 ch, i32 lat, i32 lon, i32 alt) {
-    return lpp_put_gps_core(b, cap, pos, ch, lat, lon, alt);
-}
-#endif
 
 /* ---- INA219 & INA226 ---- */
-#if defined(ARCH_ARM)
 u32 mc_sensor_decode_ina219(const u8 *regs6, u16 cfg, i32 *out3) {
     if (!regs6 || !out3) return 0u;
     if ((cfg & 0x0078u) != 0x0018u) return 0u; /* reject 128-avg 0x39FF (#dev.17) */
@@ -128,51 +81,6 @@ u32 mc_sensor_decode_ina226(const u8 *regs6, u16 die_id, u16 cfg, i32 *out3) {
     out3[2] = (i32)(((u32)mc_rd_be16(regs6 + 4u) * 625u) >> 10);
     return 1u;
 }
-#elif defined(ARCH_RV32)
-u16 mc_sensor_ina219_config(void) { return 0x399Fu; }
-u32 mc_sensor_decode_ina219(u16 bus, i16 cur, u16 pwr, i32 *out3) {
-    if (!out3) return 0u;
-    out3[0] = (i32)((bus >> 3) << 2);
-    out3[1] = (i32)cur;
-    out3[2] = (i32)(i16)pwr * 2;
-    return 1u;
-}
-u16 mc_sensor_ina226_config(void) { return 0x4523u; }
-u32 mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3) {
-    if (!out3) return 0u;
-    if (die_id != 0x2260u && die_id != 0x2261u) return 0u;
-    out3[0] = (i32)(((u32)bus * 5u) >> 2);
-    out3[1] = mc_sdiv32((i32)cur * 800, 32768);
-    out3[2] = (i32)(((u32)pwr * 625u) >> 10);
-    return 1u;
-}
-#else /* ARCH_XTENSA */
-u16 mc_sensor_ina219_config(u32 mode) {
-    if (mode == 0u) return 0x399Fu;
-    if (mode == 1u) return 0x399Bu;
-    return 0x3998u;
-}
-u32 mc_sensor_decode_ina219(u16 bus, i16 cur, i16 pwr, i32 *out3) {
-    if (!out3) return 0u;
-    out3[0] = (i32)((bus >> 3) << 2);
-    out3[1] = mc_sdiv32((i32)cur, 10);
-    i32 pw = (i32)pwr;
-    if (pw < 0) pw = -pw;
-    out3[2] = pw * 2;
-    return 1u;
-}
-u16 mc_sensor_ina226_config(u32 trig) {
-    return trig ? 0x4523u : 0x4520u;
-}
-u32 mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3) {
-    if (!out3) return 0u;
-    if (die_id != 0x2260u && die_id != 0x2261u) return 0u;
-    out3[0] = (i32)mc_udiv32((u32)bus * 125u, 100u);
-    out3[1] = mc_sdiv32((i32)cur * 800, 32768);
-    out3[2] = (i32)(((u32)pwr * 625u) >> 10);
-    return 1u;
-}
-#endif
 
 /* ---- Bosch BME280 exact 64-bit compensation (zero libgcc/muluh) ---- */
 static inline i64 s64_mul(i64 a, i64 b) {
@@ -241,24 +149,14 @@ static u32 bme280_core(const u8 *tp26, const u8 *h7, const u8 *d8, i32 *out, int
     if (hv < 0) hv = 0;
     if (hv > 419430400) hv = 419430400;
     u32 hum_q = (u32)hv >> 12;
-#if defined(ARCH_RV32)
-    out[2] = (i32)hum_q;
-#else
     out[2] = (i32)((hum_q * 100u) >> 10);
-#endif
     return 1u;
 }
 
-#if defined(ARCH_ARM)
 u32 mc_sensor_decode_bme280(const u8 *cal33, const u8 *d8, i32 *out4) {
     if (!cal33) return 0u;
     return bme280_core(cal33, cal33 + 26u, d8, out4, 1);
 }
-#else
-u32 mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, i32 *out) {
-    return bme280_core(tp26, h7, d8, out, 0);
-}
-#endif
 
 /* ---- CRC-8 & SHT3x/4x ---- */
 static u8 crc8_calc(const u8 *buf, u32 len, u8 poly, u8 init) {
@@ -332,37 +230,6 @@ u32 mc_sensor_decode_ds3231(const u8 *cal7, u8 ctrl, u8 status, u32 *out_epoch) 
 }
 
 /* ---- Generic linear sensor descriptor evaluator ---- */
-#if defined(ARCH_XTENSA)
-i32 mc_sensor_eval_descriptor(const u8 *raw, u32 len_flags, i32 snum, i32 sden, i32 off) {
-    u32 w = len_flags & 0x0Fu;
-    if (w < 1u || w > 4u || sden == 0) return off;
-    u32 acc = 0;
-    if (len_flags & 0x10u) {
-        for (u32 i = 0; i < w; i++) acc = (acc << 8) | raw[i];
-    } else {
-        for (u32 i = w; i > 0u; i--) acc = (acc << 8) | raw[i - 1u];
-    }
-    if ((len_flags & 0x20u) && w < 4u) {
-        u32 sh = (4u - w) * 8u;
-        acc = (u32)((i32)(acc << sh) >> sh);
-    }
-    i32 prod = (i32)acc * snum;
-    return mc_sdiv32(prod, sden) + off;
-}
-#else
-typedef struct {
-    u8  i2c_addr;
-    u8  reg_addr;
-    u8  width;
-    u8  flags;
-    i32 scale_num;
-    i32 scale_den;
-    i32 offset;
-    u8  lpp_kind;
-    u8  channel;
-    u8  _pad[6];
-} SensorDesc;
-
 u32 mc_sensor_eval_descriptor(const SensorDesc *desc, const u8 *raw, u32 raw_len, i32 *out_val) {
     if (!desc || !raw || !out_val) return 0u;
     u32 w = desc->width;
@@ -396,4 +263,3 @@ u32 mc_sensor_eval_descriptor(const SensorDesc *desc, const u8 *raw, u32 raw_len
     *out_val = (i32)res + desc->offset;
     return 1u;
 }
-#endif

@@ -3,9 +3,10 @@
  * Full parity with upstream MeshCore C++ (CommonCLI + MyMesh) & meshcore-rs.
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 uptime_ms, u8 *resp, u32 cap) __attribute__((weak));
-extern u32  mc_mcrs_format_cli(NodeState *node, u8 *out, u32 cap) __attribute__((weak));
+/* Weak hook to mcep_ext */
 extern u32  mc_timeserve_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
 extern void mc_timesync_note_set(NodeState *node, u32 clock_state) __attribute__((weak));
 extern u32  mc_timesync_build_req(NodeState *node, Packet *pkt) __attribute__((weak));
@@ -98,8 +99,11 @@ static u32 cmd_neighbor_remove(NodeState *node, const u8 *hex, u32 hlen, u8 *res
     while (hlen > 0u && *hex == ' ') { hex++; hlen--; }
     while (hlen > 0u && hex[hlen - 1u] == ' ') hlen--;
     u32 pos = 0u;
+    if (hlen == 0u || (hlen & 1u) != 0u || hlen > MC_PUB_KEY_SIZE * 2u) {
+        mc_buf_puts(resp, cap, &pos, "ERR: bad pubkey");
+        return pos;
+    }
     u32 nbytes = hlen >> 1;
-    if (nbytes > MC_PUB_KEY_SIZE) nbytes = MC_PUB_KEY_SIZE;
     u8 pfx[MC_PUB_KEY_SIZE];
     for (u32 i = 0u; i < nbytes; i++) {
         i32 hi = mc_hex_nibble(hex[i * 2u]);
@@ -110,15 +114,11 @@ static u32 cmd_neighbor_remove(NodeState *node, const u8 *hex, u32 hlen, u8 *res
         }
         pfx[i] = (u8)((hi << 4) | lo);
     }
-    if (hlen == 1u && mc_hex_nibble(hex[0]) < 0) {
-        mc_buf_puts(resp, cap, &pos, "ERR: bad pubkey");
-        return pos;
-    }
     u32 cnt = node->neighbor_count;
     if (cnt > NEIGHBOR_MAX) cnt = NEIGHBOR_MAX;
     u32 dst = 0u;
     for (u32 i = 0u; i < cnt; i++) {
-        bool match = (nbytes == 0u) || (memcmp(node->neighbors[i].pub_key, pfx, nbytes) == 0);
+        bool match = memcmp(node->neighbors[i].pub_key, pfx, nbytes) == 0;
         if (!match) {
             if (dst != i) node->neighbors[dst] = node->neighbors[i];
             dst++;
@@ -320,9 +320,17 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 6. neighbors / neighbor.remove / discover.neighbors */
+    /* 6. neighbors / neighbors.clear / neighbor.remove / discover.neighbors */
     if (mc_str_eq(cmd, cmd_len, "neighbors")) {
         return fmt_neighbors(node, resp, cap);
+    }
+    /* Ommesh clients send an empty neighbor.remove argument. The CLI
+     * trims trailing whitespace, so accept the exact bare command as an alias. */
+    if (mc_str_eq(cmd, cmd_len, "neighbors.clear") ||
+        mc_str_eq(cmd, cmd_len, "neighbor.remove")) {
+        node->neighbor_count = 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "neighbor.remove ")) != 0u) {
         return cmd_neighbor_remove(node, cmd + pfx, cmd_len - pfx, resp, cap);
@@ -401,13 +409,12 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 10. mcrs */
-    if (mc_str_eq(cmd, cmd_len, "mcrs")) {
-        if (mc_mcrs_format_cli) {
-            u32 n = mc_mcrs_format_cli(node, resp, cap);
-            if (n != 0u) return n;
-        }
-        return mc_cli_format_mcrs(node, resp, cap);
+    /* 10. mcep / mcep features (alias: mcrs) */
+    if (mc_str_eq(cmd, cmd_len, "mcep features") || mc_str_eq(cmd, cmd_len, "get features")) {
+        return mc_cli_format_mcep_features(node, resp, cap);
+    }
+    if (mc_str_eq(cmd, cmd_len, "mcep") || mc_str_eq(cmd, cmd_len, "mcrs")) {
+        return mc_cli_format_mcep(node, resp, cap);
     }
 
     /* 11. allow.read.only, loop.detect, room, bootloader.ver, pwrmgt.*, buzzer */
@@ -453,11 +460,9 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "get bootloader.ver")) {
-#if defined(ARCH_ARM)
-        mc_buf_puts(resp, cap, &pos, "> unknown");
-#else
-        mc_buf_puts(resp, cap, &pos, "Error: unsupported");
-#endif
+        const McBoardDesc *bd = mc_board_desc();
+        mc_buf_puts(resp, cap, &pos,
+                    (bd && bd->ota_stage_kind != OTA_STAGE_ESP_PART) ? "> unknown" : "Error: unsupported");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "get pwrmgt.support")) {
@@ -684,7 +689,51 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 22. get/set screen */
+    /* 22. get/set screen, screen.timeout, screen.home */
+    if (mc_str_eq(cmd, cmd_len, "get screen.timeout")) {
+        mc_cli_prefs_ensure_init();
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos,
+                       g_cli_prefs.screen_timeout_s ? g_cli_prefs.screen_timeout_s : UI_SCREEN_TIMEOUT_DEFAULT_S);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set screen.timeout ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u32 sec = 0u;
+        if (mc_cli_parse_u32(cmd + pfx, cmd_len - pfx, &sec) &&
+            sec >= UI_SCREEN_TIMEOUT_MIN_S && sec <= UI_SCREEN_TIMEOUT_MAX_S) {
+            g_cli_prefs.screen_timeout_s = (u16)sec;
+            g_cli_prefs.prefs_dirty      = 1u;
+            g_rptr_screen_dirty          = 1u;
+            mc_buf_puts(resp, cap, &pos, "OK");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Err - 5..300");
+        }
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get screen.home")) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = (g_cli_prefs.screen_home <= 4u) ? g_cli_prefs.screen_home : 0u;
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, hp);
+        mc_buf_puts(resp, cap, &pos, " (");
+        mc_buf_puts(resp, cap, &pos, mc_cli_screen_home_name(hp, 0u));
+        mc_buf_putc(resp, cap, &pos, ')');
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set screen.home ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = 0u;
+        if (mc_cli_parse_screen_home(cmd + pfx, cmd_len - pfx, 0u, &hp)) {
+            g_cli_prefs.screen_home = hp;
+            g_cli_prefs.prefs_dirty = 1u;
+            g_rptr_screen_dirty     = 1u;
+            mc_buf_puts(resp, cap, &pos, "OK");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Err - 0..4 or home|nodes|stats|radio|power");
+        }
+        return pos;
+    }
     if (mc_str_eq(cmd, cmd_len, "get screen")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_puts(resp, cap, &pos,
@@ -716,11 +765,14 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     /* 23. Sensors & GPS extended CLI */
     if (mc_str_eq(cmd, cmd_len, "sensor scan")) {
         mc_buf_puts(resp, cap, &pos, "> ");
-        if (hal_sensors_format_scan) {
-            u32 n = hal_sensors_format_scan(resp + pos, cap - pos);
+        u32 (*scan_fn)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr((void *)hal_sensors_format_scan);
+        if (scan_fn) {
+            u32 n = scan_fn(resp + pos, cap - pos);
             if (n != 0u) return pos + n;
+            mc_buf_puts(resp, cap, &pos, "no i2c sensors");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "sensors unavailable");
         }
-        mc_buf_puts(resp, cap, &pos, "no i2c sensors");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "sensors") ||

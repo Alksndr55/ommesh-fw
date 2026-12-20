@@ -36,7 +36,7 @@ Shared portable subsystems live in freestanding C under `src/` (compiled with `-
 | `src/ble/` | Freestanding C | `ble_crypto.c`, `att.c`, `smp.c` (sits atop pure-ASM `p256.S` & `aes128.S`) |
 | `src/net/` | Freestanding C | `wifi_mac.c`, `wpa2_crypto.c`, `net_ip.c`, `net_tcp.c`, `wifi_apps.c`, `wifi_runtime.c`, `mqtt_uplink.c` |
 | `src/ota/` | Freestanding C | `inflate.c`, `release.c`, `inplace.c`, `ota.c`, `fwshare.c` |
-| `src/proto/` | Freestanding C | `mcrs_ext.c`, `region_room.c`, `timesync.c`, `timeserve.c`, `bridge_net.c`, `storage_fs.c`, `lpp_sensors.c`, `gps_nmea.c`, `ui_{engine,canvas,resources}.c` |
+| `src/proto/` | Freestanding C | `mcep_ext.c`, `region_room.c`, `timesync.c`, `timeserve.c`, `bridge_net.c`, `storage_fs.c`, `lpp_sensors.c`, `gps_nmea.c`, `ui_{engine,canvas,resources}.c` |
 | `src/radio/`, `src/hal/` | Freestanding C | `sx1262.c` (ARM/Xtensa), `lr2021.c` (RV32), `i2c_sensors.c` (9-chip I2C sensor driver) |
 | `src/app/` | Freestanding C | `app_common.c` (shared FlashOps/OTA/display runtime + inline SRAM NVMC updater), `app_companion.c`, `app_repeater.c` |
 | `src/include/` | Freestanding C | Shared C headers (`mc_types.h`, `mc_consts.h`, `mc_core.h`, `mc_comp.h`, `mc_ble.h`, `mc_net.h`, `mc_ota.h`, `mc_radio.h`, `mc_ui.h`) |

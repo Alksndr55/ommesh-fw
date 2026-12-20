@@ -6,27 +6,58 @@
 #define BID BOARD_T096
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x9c000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_T096, .mcep_board_id = MCEP_BOARD_HELTEC_T096,
+    .disp_type = DISP_TYPE_ST7735,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 31u, .piezo_b_pin = 29u, .ext_led_pin = 45u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_T114)
 #define BID BOARD_T114
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x8f000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_T114, .mcep_board_id = MCEP_BOARD_HELTEC_T114,
+    .disp_type = DISP_TYPE_ST7789,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_GPS | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 31u, .piezo_b_pin = 29u, .ext_led_pin = 30u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_PROMICRO)
 #define BID BOARD_PROMICRO
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x8f000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_PROMICRO, .mcep_board_id = MCEP_BOARD_PROMICRO,
+    .disp_type = DISP_TYPE_SSD1306,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = 38u, .piezo_b_pin = 24u, .ext_led_pin = 39u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_T_ECHO)
 #define BID BOARD_TECHO
 #define OTHER_BID BOARD_T096
 #define BASE 0x01010000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_TECHO, .mcep_board_id = MCEP_BOARD_T_ECHO,
+    .disp_type = DISP_TYPE_SSD1681,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_GPS | HW_CAP_ADC_MULT | HW_CAP_QSPI | HW_CAP_OTA_ROLLBACK | HW_CAP_TOUCH | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 6u, .piezo_b_pin = 39u, .ext_led_pin = 38u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_MESH_POCKET)
 #define BID BOARD_MESHPOCKET
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x9c000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_MESHPOCKET, .mcep_board_id = MCEP_BOARD_HELTEC_MESH_POCKET,
+    .disp_type = DISP_TYPE_SSD1680,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT,
+    .piezo_a_pin = 7u, .piezo_b_pin = 6u, .ext_led_pin = BDESC_PIN_NONE, .alert_outputs = 7u,
+};
 #else
 #error "Unsupported ARM board in test_comp_alerts.c"
 #endif
-#define PIN_A MC_ALERT_PIEZO_A
-#define PIN_B MC_ALERT_PIEZO_B
+#define PIN_A (g_board_desc.piezo_a_pin)
+#define PIN_B (g_board_desc.piezo_b_pin)
+#define EXT_LED_PIN (g_board_desc.ext_led_pin)
 
 volatile u32 mc_alert_test_regs[0x580u/4u];
 #define REG(o) mc_alert_test_regs[(o)/4u]
@@ -47,7 +78,7 @@ void mc_alert_board_led(u32 on) {
 }
 void mc_alert_test_gpio(u32 pin, u32 level) {
 #ifdef MC_ALERT_EXT_LED
-    if (pin == MC_ALERT_EXT_LED_PIN) {
+    if (pin == EXT_LED_PIN) {
         CHECK_EQ(level,0,"external PWM GPIO fallback is dark");
         ++ext_rises; mc_alert_test_ext_cnf=3u; return;
     }
@@ -57,7 +88,6 @@ void mc_alert_test_gpio(u32 pin, u32 level) {
     ++pin_cfgs; pins |= 1ULL << pin;
 }
 static NodeState n, peer;
-#ifdef MC_ALERT_TINY
 u32 mc_alert_board_now(void) { return n.uptime_ms; }
 static u32 dwell_steps, gaps[4], pitches[4], lamps[4];
 static void dwell_delay(u32 ms) {
@@ -65,7 +95,6 @@ static void dwell_delay(u32 ms) {
     gaps[dwell_steps]=ms; pitches[dwell_steps]=REG(0x500)?REG(0x508):0u; lamps[dwell_steps]=light;
     ++dwell_steps; n.uptime_ms+=ms;
 }
-#endif
 static Packet pkt, ret;
 static u8 resp[300], push[300], shared[32], scratch[4096];
 static const u8 defaults[] = {0,0,0,255,255,255,255};
@@ -75,57 +104,141 @@ static u32 frame(const u8 *payload, u32 len) {
     wr_le16(f+1,(u16)len); memcpy(f+3,payload,len);
     return mc_companion_handle_frame(&n, f, len+3u, resp, sizeof(resp));
 }
-static void op(u8 opcode, const u8 *cfg) {
-    cmd[3]=opcode;
-    if (cfg) memcpy(cmd+4,cfg,7u);
-    CHECK_EQ(frame(cmd,cfg?11u:4u),16u,"valid controls exact frame size");
-    CHECK_MEM(resp+3,cmd,4u,"operation echoed");
-    CHECK_EQ(resp[7],cmd[2]==2u?15u:7u,"only versioned output capabilities");
+static u32 cli_send(const char *s) {
+    u32 slen = 0u;
+    while (s[slen]) slen++;
+    u8 p[128];
+    p[0] = CMD_RUN_CLI_COMMAND;
+    memcpy(p + 1u, s, slen);
+    u32 nlen = frame(p, slen + 1u);
+    CHECK(nlen >= 4u && resp[3] == RESP_CODE_CLI_REPLY, "CLI reply frame");
+    u32 rlen = nlen - 4u;
+    resp[4u + rlen] = 0u;
+    return rlen;
 }
-static void bad(u32 len) {
-    CHECK_EQ(frame(cmd,len),5u,"reject malformed");
-    CHECK_EQ(resp[3],1u,"standard error");
-    CHECK_EQ(resp[4],6u,"illegal argument");
+static u8 info_feat_ver(u32 flen, u8 fid) {
+    if (flen < 14u || resp[3] != MCEP_OPCODE || resp[4] != MCEP_SUB_INFO) return 0u;
+    u32 vlen = resp[3u + 9u];
+    u32 foff = 3u + 10u + vlen;
+    if (foff >= flen) return 0u;
+    u32 fcnt = resp[foff];
+    for (u32 i = 0u; i < fcnt && (foff + 1u + i * 2u + 1u) < flen; i++) {
+        if (resp[foff + 1u + i * 2u] == fid) return resp[foff + 2u + i * 2u];
+    }
+    return 0u;
+}
+static void fmt_u2(char *b, u32 *p, u32 v) {
+    b[(*p)++] = (char)('0' + (v / 10u));
+    b[(*p)++] = (char)('0' + (v % 10u));
+}
+static void fmt_str(char *b, u32 *p, const char *s) {
+    while (*s) b[(*p)++] = *s++;
+}
+static void fmt_cfg_args(char *b, u32 *p, const u8 *cfg, u32 with_quiet) {
+    static const char *const leds[] = {"off", "stock", "ext"};
+    static const char *const tones[] = {"off", "single", "bridge"};
+    static const char *const pats[] = {"tiny", "two", "three"};
+    fmt_str(b, p, cfg[0] <= 2u ? leds[cfg[0]] : "9");
+    b[(*p)++] = ' ';
+    fmt_str(b, p, cfg[1] <= 2u ? tones[cfg[1]] : "9");
+    b[(*p)++] = ' ';
+    fmt_str(b, p, cfg[2] <= 2u ? pats[cfg[2]] : "9");
+    if (with_quiet) {
+        u16 from = rd_le16(cfg + 3u), to = rd_le16(cfg + 5u);
+        b[(*p)++] = ' ';
+        if (from == 0xFFFFu && to == 0xFFFFu) {
+            fmt_str(b, p, "off");
+        } else {
+            fmt_u2(b, p, from / 60u); b[(*p)++] = ':'; fmt_u2(b, p, from % 60u);
+            b[(*p)++] = '-';
+            fmt_u2(b, p, to / 60u); b[(*p)++] = ':'; fmt_u2(b, p, to % 60u);
+        }
+    }
+}
+static void sync_alert_resp(void) {
+    /* Populate resp[8]=durable, resp[9..15]=mc_alert_config from live CLI get alert */
+    u32 r = cli_send("get alert");
+    CHECK(r > 20u && resp[4] == '>', "get alert reply");
+    u8 saved = (resp[4u + r - 1u] == '1') ? 1u : 0u;
+    resp[8] = saved;
+    memcpy(resp + 9u, mc_alert_config, MC_ALERT_CFG_LEN);
+}
+static void op(u8 opcode, const u8 *cfg) {
+    char line[96];
+    u32 pos = 0u;
+    if (opcode == 0u) {
+        sync_alert_resp();
+        return;
+    }
+    if (opcode == 1u) {
+        fmt_str(line, &pos, "set alert ");
+        fmt_cfg_args(line, &pos, cfg, 1u);
+        line[pos] = 0;
+        CHECK_EQ(cli_send(line), 2u, "CLI set alert OK");
+        CHECK_MEM(resp + 4u, "OK", 2u, "CLI set alert text");
+        sync_alert_resp();
+        return;
+    }
+    if (opcode == 2u) {
+        if (cfg[0] == 0u && cfg[1] == 0u) {
+            CHECK_EQ(cli_send("alert stop"), 2u, "silent preview -> stop");
+            return;
+        }
+        fmt_str(line, &pos, "alert test ");
+        fmt_cfg_args(line, &pos, cfg, 0u);
+        line[pos] = 0;
+        CHECK_EQ(cli_send(line), 2u, "CLI alert test OK");
+        CHECK_MEM(resp + 4u, "OK", 2u, "CLI alert test text");
+        return;
+    }
+    CHECK_EQ(cli_send("alert stop"), 2u, "CLI alert stop OK");
+    CHECK_MEM(resp + 4u, "OK", 2u, "CLI alert stop text");
 }
 static void protocol(void) {
     n.board_id=BID; n.role=MC_ADV_TYPE_CHAT;
-    u8 info[]={0x70,0};
-    CHECK_EQ(frame(info,2),28,"standard INFO size");
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERTS,"advertise on supported board");
+    u8 info[]={MCEP_OPCODE,MCEP_SUB_INFO};
+    u32 ilen = frame(info,2);
+    CHECK(ilen >= 16u && resp[5] == MCEP_VERSION, "MCEP v4 INFO");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERTS), 1u, "advertise alerts feature v1");
 #ifdef MC_ALERT_EXT_LED
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERTS_EXT_LED,"board advertises layout 2");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_EXT_LED), 1u, "board advertises ext LED");
 #else
-    CHECK(!(rd_le32(resp+12)&MCRS_CAP_ALERTS_EXT_LED),"no ext LED cap");
-    cmd[2]=2u;cmd[3]=0;bad(4u);cmd[2]=1u;
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_EXT_LED), 0u, "no ext LED feature");
 #endif
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_TINY,"board advertises Tiny");
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_FOCUS,"board advertises focus");
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_REMINDER,"board advertises offline repeat");
-    CHECK(!(rd_le32(resp+12)&((1u<<22)|(1u<<23))),"no experimental mailbox or read tracking");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_PIEZO), 1u, "board advertises piezo");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_FOCUS), 1u, "board advertises focus");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_REMINDER), 1u, "board advertises offline repeat");
+#ifndef MC_ALERT_EXT_LED
+    cli_send("set alert.led ext");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "ext LED rejected without HW");
+#endif
     n.role=MC_ADV_TYPE_REPEATER;
-    frame(info,2); CHECK(!(rd_le32(resp+12)&MCRS_CAP_ALERTS),"no repeater cap");
-    cmd[3]=0; CHECK_EQ(frame(cmd,4),5,"reject other role"); CHECK_EQ(resp[4],1,"unsupported");
+    ilen = frame(info,2); CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERTS), 0u, "no repeater alerts feature");
     n.role=MC_ADV_TYPE_CHAT; n.board_id=OTHER_BID;
-    CHECK_EQ(frame(cmd,4),5,"reject other board");
+    ilen = frame(info,2); CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERTS), 0u, "no other-board alerts feature");
     n.board_id=BID;
-    const u8 usb_focus[]={MCRS_OPCODE,MCRS_SUB_ALERT_FOCUS,1u};
-    const u8 mailbox[]={MCRS_OPCODE,0x09u,1u,0u};
+    /* Legacy 0x70 06 / 0x08 / 0x09 / USB focus rejected as unsupported */
+    const u8 old6[]={MCEP_OPCODE,0x06u,1u,0u};
+    const u8 usb_focus[]={MCEP_OPCODE,MCEP_SUB_ALERT_FOCUS};
+    const u8 old8[]={MCEP_OPCODE,0x08u,1u,0u};
+    const u8 mailbox[]={MCEP_OPCODE,0x09u,1u,0u};
+    CHECK_EQ(frame(old6,sizeof(old6)),5u,"legacy 0x70 06 unsupported");
+    CHECK_EQ(resp[4],1u,"0x06 unsupported");
     CHECK_EQ(frame(usb_focus,sizeof(usb_focus)),5u,"USB cannot acquire BLE focus");
     CHECK_EQ(resp[4],1u,"focus unsupported on USB");
+    CHECK_EQ(frame(old8,sizeof(old8)),5u,"legacy 0x70 08 unsupported");
+    CHECK_EQ(resp[4],1u,"0x08 unsupported");
     CHECK_EQ(frame(mailbox,sizeof(mailbox)),5u,"no experimental mailbox opcode");
     CHECK_EQ(resp[4],1u,"mailbox unsupported");
     op(0,0); CHECK_EQ(resp[8],0,"fresh unconfirmed");
     CHECK_MEM(resp+9,defaults,7,"default all silent");
     CHECK_EQ(pin_cfgs|light|mc_alert_wait(0),0,"no pin claim/deadline on boot");
-    for (u32 opn=0;opn<4;++opn) {
-        cmd[3]=(u8)opn; u32 good=(opn==1||opn==2)?11:4;
-        for(u32 len=2;len<=12;++len) if(len!=good) bad(len);
-    }
-    cmd[2]=3;cmd[3]=0;bad(4);cmd[2]=1;cmd[3]=4;bad(4);cmd[3]=2;
-    const u8 invalid[][7]={{2,0,0,255,255,255,255},{1,3,0,255,255,255,255},
-        {0,0,3,255,255,255,255},{1,1,0,0,0,0,0},{1,1,0,0xa0,5,0,0},
-        {1,1,0,0,0,0xa0,5},{1,1,0,255,255,0,0},{1,1,0,0,0,255,255}};
-    for (u32 i=0;i<sizeof(invalid)/7u;i++) { memcpy(cmd+4,invalid[i],7u);bad(11); }
+    cli_send("set alert stock bogus tiny off");
+    CHECK(memcmp(resp+4u,"Error:",6u)==0,"invalid tone rejected");
+    cli_send("set alert stock single bogus off");
+    CHECK(memcmp(resp+4u,"Error:",6u)==0,"invalid pattern rejected");
+    cli_send("set alert stock single tiny 10:00-10:00");
+    CHECK(memcmp(resp+4u,"Error:",6u)==0,"equal quiet times rejected");
     op(0,0);CHECK_MEM(resp+9,defaults,7,"bad drafts change nothing");
     CHECK_EQ(pin_cfgs,0,"invalid never drive");
     t_pass("wire validation, capability/role, default off and inactive deadlines");
@@ -209,7 +322,6 @@ static void admission(void) {
     CHECK_EQ(rx(MC_PT_REQ,0),0,"remote settings not implemented");CHECK_EQ(REG(0x500),1,"no RF silence");
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"second still queued");CHECK_EQ(cfgs,pin_cfgs,"active burst coalesced");
     op(3,0);CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_SIGNED_PLAIN),4,"signed admitted");
-#ifdef MC_ALERT_TINY
     CHECK_EQ(REG(0x500),0,"signed room post without mention silent");
     CHECK(frame(fetch,1)>4,"client sync unchanged");
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"new private text admitted");
@@ -222,7 +334,6 @@ static void admission(void) {
     CHECK_EQ(gaps[2],25,"rest of original hold");
     CHECK_EQ(REG(0x500),0,"admitted sound de-claimed after hold");
     dwell_steps=0;
-#endif
     const u8 sync[]={CMD_SYNC_NEXT_MESSAGE};op(3,0); CHECK(frame(sync,1)>4,"client sync unchanged");CHECK_EQ(REG(0x500),0,"queue fetch no new sound");
     for (u32 i=g_msgq_count;i<32u;++i) {
         CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"fill admitted");
@@ -302,14 +413,13 @@ static void blank_native_prefs(void) {
 }
 static void ext_led_v2(void) {
     const u8 ext[]={2,0,1,255,255,255,255};
-    const u8 changed[]={0,1,0,255,255,255,255}, onboard[]={1,0,0,255,255,255,255};
-    CHECK_EQ(mc_alert_test_ext_cnf,2,"high impedance before any v2 command");
-    CHECK_EQ(ext_rises,0,"v1-only session never touches external pin");
-    cmd[2]=2;op(0,0);CHECK_EQ(resp[7],15,"v2 caps");
+    const u8 onboard[]={1,0,0,255,255,255,255};
+    CHECK_EQ(mc_alert_test_ext_cnf,2,"high impedance before any ext LED command");
+    CHECK_EQ(ext_rises,0,"stock-only session never touches external pin");
     op(1,ext);CHECK_EQ(mc_alert_test_ext_cnf,2,"SET alone never claims external");
     u32 old=board_writes;op(2,ext);
-    CHECK_EQ(ext_rises,1,"v2 TEST explicitly drives external");
-    CHECK_EQ(board_writes,old,"external preview leaves P0.28 alone");
+    CHECK_EQ(ext_rises,1,"TEST explicitly drives external");
+    CHECK_EQ(board_writes,old,"external preview leaves onboard LED alone");
     mc_alert_set_tx_led(1u);CHECK_EQ(light,1,"TX still active");
     n.uptime_ms+=500u;mc_alert_tick(n.uptime_ms);
     CHECK_EQ(EXT_REG(0x500),1,"hardware continues through gap");CHECK_EQ(light,1,"TX unchanged in gap");
@@ -317,27 +427,17 @@ static void ext_led_v2(void) {
     op(3,0);CHECK_EQ(mc_alert_test_ext_cnf,2,"SILENCE releases pin");
     CHECK_EQ(EXT_REG(0x500),0,"SILENCE disables PWM2");
     mc_alert_set_tx_led(0);CHECK_EQ(light,0,"normal TX release");
-    mc_alert_dm(&n);CHECK_EQ(mc_alert_test_ext_cnf,3,"v2 saved profile used for admitted DM");
+    mc_alert_dm(&n);CHECK_EQ(mc_alert_test_ext_cnf,3,"saved ext profile used for admitted DM");
     master=0;mc_alert_tick(n.uptime_ms);CHECK_EQ(mc_alert_test_ext_cnf,2,"master change releases pin");
-    op(3,0);op(2,ext);CHECK_EQ(mc_alert_test_ext_cnf,2,"LED master also gates v2 TEST");
+    op(3,0);op(2,ext);CHECK_EQ(mc_alert_test_ext_cnf,2,"LED master also gates ext TEST");
     op(3,0);master=1;
-    cmd[2]=1;op(0,0);CHECK_EQ(resp[9],0,"v1 projects ext to off");
-    CHECK_EQ(resp[7],7,"v1 never sees external cap");
-    memcpy(cmd+4,ext,7);cmd[3]=2;bad(11);cmd[3]=1;bad(11);
-    old=ext_rises;op(2,defaults);CHECK_EQ(ext_rises,old,"v1 preview cannot light ext");
-    op(1,changed);CHECK_MEM(resp+9,changed,7,"v1 reply self-consistent");
-    cmd[2]=2;op(0,0);CHECK_EQ(resp[9],2,"v1 saved changes without disabling ext");CHECK_EQ(resp[10],1,"tone change retained");
-    cmd[3]=1;cmd[4]=3u;bad(11);op(0,0);CHECK_EQ(resp[9],2,"v2 invalid mode doesn't mutate");
-    cmd[2]=1;op(1,onboard);cmd[2]=2;op(0,0);CHECK_EQ(resp[9],1,"explicit legacy onboard choice honored");
-    op(1,ext);mc_alert_store_poll(&n,&ops,BASE,scratch);op(0,0);CHECK_EQ(resp[8],1,"v2 durable");
+    op(1,ext);mc_alert_store_poll(&n,&ops,BASE,scratch);op(0,0);CHECK_EQ(resp[8],1,"ext durable");
     i32 count=mc_storage_load_pair_safe(&ops,BASE+0x2000u,BASE+0x3000u,scratch,3584);
-    CHECK(count>0 && t_strfind((const char*)scratch,(u32)count,"alert_v2=020001FFFFFFFF")>=0,"only v2 stores ext");
+    CHECK(count>0 && t_strfind((const char*)scratch,(u32)count,"alert_v2=020001FFFFFFFF")>=0,"ext uses alert_v2 row");
     CHECK(t_strfind((const char*)scratch,(u32)count,"alert_v1=")<0,"rollback sees no stale v1 row");
     CHECK(t_strfind((const char*)scratch,(u32)count,"unknown_future_option=keep")>=0,"foreign rows intact");
     memcpy(mc_alert_config,defaults,7);mc_alert_store_native(0);
-    CHECK(mc_companion_load_mcrs_flash(&n,&ops,scratch,0),"v2 boot");op(0,0);CHECK_MEM(resp+9,ext,7,"v2 reload");CHECK_EQ(mc_alert_test_ext_cnf,2,"reload never drives");
-    /* An actual v1 writer ignores (retains) the unknown v2 row, then appends
-     * its replacement v1 row last. Reproduce its resulting record in flash. */
+    CHECK(mc_companion_load_mcrs_flash(&n,&ops,scratch,0),"ext boot");op(0,0);CHECK_MEM(resp+9,ext,7,"ext reload");CHECK_EQ(mc_alert_test_ext_cnf,2,"reload never drives");
     count=mc_storage_load_pair_safe(&ops,BASE+0x2000u,BASE+0x3000u,scratch,3584);
     const char legacy[]="alert_v1=010000FFFFFFFF\n";
     memcpy(scratch+count,legacy,sizeof(legacy)-1u);
@@ -349,7 +449,7 @@ static void ext_led_v2(void) {
     count=mc_storage_load_pair_safe(&ops,BASE+0x2000u,BASE+0x3000u,scratch,3584);
     CHECK(count>0 && t_strfind((const char*)scratch,(u32)count,"alert_v2=")<0,"explicit off removes stale v2");
     mc_alert_store_load("020001FFFFFFFF");op(0,0);CHECK_EQ(resp[9],0,"invalid v1 stored ext cannot activate");
-    t_pass("T096 v2 fixed external LED, high-Z, TX/legacy projection, unknown rows and upgrade/rollback");
+    t_pass("External LED high-Z, TX coexistence, unknown rows and upgrade/rollback");
 }
 #endif
 /* Pattern 0 is intentionally different only on bit20-capable firmware. */
@@ -358,7 +458,6 @@ static void base_sound(void) {
     cmd[2]=1; n.uptime_ms=0xffffffc0u;
     op(2,base);
     CHECK_EQ(REG(0x500),1,"starts with active tone");CHECK_EQ(light,1,"board LED starts");
-#ifdef MC_ALERT_TINY
     CHECK_EQ(REG(0x50c),0,"16 MHz base");
     CHECK_EQ(REG(0x510),3,"WaveForm decoder");
     CHECK_EQ(REG(0x514),1,"hardware chains both sequences once");
@@ -391,24 +490,18 @@ static void base_sound(void) {
     CHECK_EQ(lamps[0],1,"LED active initially");CHECK_EQ(lamps[1]|lamps[2],0,"LED not lengthened to 175ms");
     dwell_steps=0;mc_alert_rx_dwell(50u,dwell_delay);CHECK_EQ(dwell_steps,1,"inactive RX path unsplit");CHECK_EQ(gaps[0],50,"unchanged idle dwell");
     t_pass("Tiny's two notes and gap armed in hardware independent of ACK/CPU timing");
-#else
-    CHECK_EQ(REG(0x508),500,"T114 remains 2kHz");
-    CHECK_EQ(REG(0x528),199,"T114 remains 100ms");
-    mc_alert_tick(n.uptime_ms+100u);CHECK_EQ(REG(0x500)|light,0,"T114 one full pulse");
-    t_pass("legacy T114 audible and light default unchanged");
-#endif
 }
-#ifdef MC_ALERT_TINY
 static void notice_routing(void) {
     const u8 cfg[]={1,2,0,255,255,255,255};
     u8 peer1[32]={41}, peer2[32]={41}; peer2[31]=1;
-    u8 req[35]={MCRS_OPCODE,MCRS_SUB_ALERT_FOCUS,1u}, out[3];
-    memcpy(req+3,peer1,32);
+    u8 req[34]={MCEP_OPCODE,MCEP_SUB_ALERT_FOCUS}, out[2];
+    memcpy(req+2,peer1,32);
     op(1,cfg); op(3,0);
     n.uptime_ms=0xfffffff0u;
-    CHECK_EQ(mc_alert_focus_command(&n,req,sizeof(req),out,sizeof(out)),3,"focus accepted");
-    CHECK_EQ(out[1],MCRS_SUB_ALERT_FOCUS,"separate wire response");
-    CHECK_EQ(mc_alert_focus_command(&n,req,34,out,sizeof(out)),2,"partial key refused");
+    CHECK_EQ(mc_alert_focus_command(&n,req,sizeof(req),out,sizeof(out)),2,"focus accepted");
+    CHECK_EQ(out[1],MCEP_SUB_ALERT_FOCUS,"separate wire response");
+    CHECK_EQ(mc_alert_focus_command(&n,req,33,out,sizeof(out)),2,"partial key refused");
+    CHECK_EQ(out[0],RESP_CODE_ERR,"partial key err");
     mc_alert_for_peer(&n,peer1);
     CHECK_EQ(REG(0x500),0,"only buzzer suppressed for open DM"); CHECK_EQ(light,1,"DM LED kept");
     op(3,0);mc_alert_for_peer(&n,peer2);
@@ -443,13 +536,12 @@ static void notice_routing(void) {
     CHECK_EQ(REG(0x500),0,"lease active before wrapped deadline");op(3,0);
     ++n.uptime_ms; mc_alert_for_peer(&n,peer1);
     CHECK_EQ(REG(0x500),1,"lease expires across wrap");op(3,0);
-    CHECK_EQ(mc_alert_focus_command(&n,req,sizeof(req),out,sizeof(out)),3,"renew");
+    CHECK_EQ(mc_alert_focus_command(&n,req,sizeof(req),out,sizeof(out)),2,"renew");
     mc_alert_clear_focus();mc_alert_for_peer(&n,peer1);
     CHECK_EQ(REG(0x500),1,"disconnect restores local behavior");op(3,0);
     t_pass("DM focus, identity isolation, timed expiry, channel self-mention and disconnect");
 }
-#endif
-#if defined(MC_ALERT_TINY) && defined(MC_ALERT_EXT_LED)
+#ifdef MC_ALERT_EXT_LED
 static void double_flash(void) {
     const u8 cfg[]={2,2,0,255,255,255,255};
     const u8 fetch[]={CMD_SYNC_NEXT_MESSAGE};
@@ -466,7 +558,7 @@ static void double_flash(void) {
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"encrypted DM admitted");
     CHECK_EQ(mc_alert_test_ext_cnf,3,"D45 PWM pin is configured");
     CHECK_EQ(EXT_REG(0x500),1,"dedicated PWM2 is running");
-    CHECK_EQ(EXT_REG(0x560),MC_ALERT_EXT_LED_PIN,"only ext LED pin is selected");
+    CHECK_EQ(EXT_REG(0x560),EXT_LED_PIN,"only ext LED pin is selected");
     CHECK_EQ(EXT_REG(0x564)&EXT_REG(0x568)&EXT_REG(0x56c),0x80000000u,"no other PWM2 outputs");
     CHECK_EQ(EXT_REG(0x510),0,"common decoder with automatic refresh");
     CHECK_EQ(EXT_REG(0x200),1,"sequence stops at final low sample");
@@ -492,10 +584,10 @@ static void double_flash(void) {
     CHECK_EQ(mc_alert_test_ext_cnf,2,"D45 returns high-Z after hardware completion");
     CHECK_EQ(mc_alert_wait(start+1502u),0,"no extra wake after cleanup");
 
-    u8 req[35]={MCRS_OPCODE,MCRS_SUB_ALERT_FOCUS,1u}, out[3];
-    memcpy(req+3,peer.pub_key,32);
+    u8 req[34]={MCEP_OPCODE,MCEP_SUB_ALERT_FOCUS}, out[2];
+    memcpy(req+2,peer.pub_key,32);
     n.uptime_ms=start+1600u; rises=ext_rises;
-    CHECK_EQ(mc_alert_focus_command(&n,req,sizeof(req),out,sizeof(out)),3,"open DM focus");
+    CHECK_EQ(mc_alert_focus_command(&n,req,sizeof(req),out,sizeof(out)),2,"open DM focus");
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"encrypted focused DM admitted");
     CHECK_EQ(REG(0x500),0,"focused DM initially silent");
     start=n.uptime_ms;dwell_steps=0;
@@ -523,7 +615,6 @@ static void double_flash(void) {
     t_pass("D45 autonomous 500/500/500ms, encrypted focused DM, unchanged ACK budget, high-Z cleanup");
 }
 #endif
-#ifdef MC_ALERT_TINY
 static void group_text_reaction_does_not_sound(void) {
     const u8 pull[] = {CMD_SYNC_NEXT_MESSAGE};
     while(g_msgq_count) CHECK(frame(pull,1)>4,"drain reaction fixtures");
@@ -557,33 +648,33 @@ static void group_text_reaction_does_not_sound(void) {
 
 
 static void repeat_get(u32 minutes, u32 saved) {
-    const u8 req[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,0u};
-    CHECK_EQ(frame(req,sizeof(req)),10u,"repeat GET size");
-    CHECK_MEM(resp+3,req,sizeof(req),"repeat GET echo");
-    CHECK_EQ(rd_le16(resp+7),minutes,"repeat value");
-    CHECK_EQ(resp[9],saved,"repeat committed");
+    CHECK_EQ(mc_alert_repeat_minutes, minutes, "repeat value");
+    sync_alert_resp();
+    CHECK_EQ(resp[8], saved, "repeat committed");
 }
 
 static void repeat_set(u16 minutes, u32 saved) {
-    u8 req[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,1u,0u,0u};
-    wr_le16(req+4,minutes);
-    CHECK_EQ(frame(req,sizeof(req)),10u,"repeat SET size");
-    CHECK_MEM(resp+3,req,sizeof(req),"repeat SET echo and value");
-    CHECK_EQ(resp[9],saved,"repeat SET durable status");
+    char line[32];
+    u32 pos = 0u;
+    fmt_str(line, &pos, "set alert.reminder ");
+    if (minutes == 0u) {
+        line[pos++] = '0';
+    } else {
+        char d[6]; u32 dn = 0u; u32 v = minutes;
+        while (v > 0u) { d[dn++] = (char)('0' + (v % 10u)); v /= 10u; }
+        while (dn > 0u) line[pos++] = d[--dn];
+    }
+    line[pos] = 0;
+    CHECK_EQ(cli_send(line), 2u, "CLI repeat SET OK");
+    CHECK_MEM(resp + 4u, "OK", 2u, "CLI repeat SET text");
+    sync_alert_resp();
+    CHECK_EQ(resp[8], saved, "repeat SET durable status");
 }
 
 static void repeat_settings(void) {
-    const u8 get[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,0u};
-    u8 bad[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,1u,0xa1u,0x05u}; /* 1441 */
-    n.role=MC_ADV_TYPE_REPEATER;
-    CHECK_EQ(frame(get,sizeof(get)),5u,"repeater does not expose repeat");
-    n.role=MC_ADV_TYPE_CHAT;n.board_id=OTHER_BID;
-    CHECK_EQ(frame(get,sizeof(get)),5u,"other board does not expose repeat");
-    n.board_id=BID;
-    CHECK_EQ(frame(bad,sizeof(bad)),5u,"1441 is invalid");
-    CHECK_EQ(resp[4],6u,"interval bounds");
-    bad[2]=2u;CHECK_EQ(frame(bad,sizeof(bad)),5u,"unknown repeat schema");
-    bad[2]=1u;CHECK_EQ(frame(bad,5u),5u,"partial minutes rejected");
+    mc_alert_store_poll(&n,&ops,BASE,scratch);
+    cli_send("set alert.reminder 1441");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "1441 is invalid");
     /* Previous test built a native preferences pair, including the default. */
     repeat_get(15u,1u);
     u32 old=erases;
@@ -842,15 +933,135 @@ static void repeat_quiet_and_eviction(void) {
     t_pass("quiet-hours resume, queue eviction and disabled reminders");
 }
 
+static void cli_control(void) {
+    restrict_to_prefs = 0u;
+    memset(flash, 255, sizeof(flash));
+    u8 id[96] = {1};
+    const u8 pref[] = "name=CliNode\n";
+    CHECK(mc_storage_save_pair_safe(&ops, BASE, BASE + 0x1000u, id, sizeof(id)), "save id");
+    CHECK(mc_storage_save_pair_safe(&ops, BASE + 0x2000u, BASE + 0x3000u, pref, sizeof(pref) - 1u), "save prefs");
+    CHECK(mc_companion_load_mcrs_flash(&n, &ops, scratch, 0), "load native flash");
+    CHECK_EQ(mc_alert_store_enabled(), 1u, "native store enabled");
+    restrict_to_prefs = 1u;
+    g_cli_prefs.prefs_dirty = 0u;
+    g_comp_gps_dirty = 0u;
+    g_comp_contacts_dirty = 0u;
+    g_comp_channels_dirty = 0u;
 
+    /* Reset alert state via CLI off */
+    cli_send("alert off");
+    mc_alert_store_poll(&n, &ops, BASE, scratch);
+    CHECK_EQ(cli_send("get prefs.status"), 7u, "prefs.status starts clean");
+    CHECK_MEM(resp + 4u, "> clean", 7u, "clean before alert change");
+
+    u32 r = cli_send("alert help");
+    CHECK(r > 10u && memcmp(resp + 4u, "> alert ", 8u) == 0, "alert help");
+
+    r = cli_send("alert test");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "alert test rejected when off");
+
+    CHECK_EQ(cli_send("set alert.led stock"), 2u, "set alert.led stock");
+    CHECK_MEM(resp + 4u, "OK", 2u, "set alert.led OK");
+    CHECK_EQ(g_cli_prefs.prefs_dirty, 0u, "set alert.* does not dirty full prefs");
+    CHECK_EQ(cli_send("get prefs.status"), 9u, "prefs.status pending");
+    CHECK_MEM(resp + 4u, "> pending", 9u, "alert pending visible in prefs.status");
+
+    CHECK_EQ(cli_send("01|get alert.led"), 10u, "prefixed get alert.led");
+    CHECK_MEM(resp + 4u, "01|> stock", 10u, "prefixed reply");
+
+#ifdef MC_ALERT_EXT_LED
+    CHECK_EQ(cli_send("set alert.led ext"), 2u, "set alert.led ext");
+    CHECK_MEM(resp + 4u, "OK", 2u, "ext LED accepted");
+    CHECK_EQ(cli_send("get alert.led"), 5u, "get alert.led ext");
+    CHECK_MEM(resp + 4u, "> ext", 5u, "ext LED readback");
+#else
+    r = cli_send("set alert.led ext");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "ext LED rejected without HW");
 #endif
+    r = cli_send("set alert.led bogus");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "invalid LED rejected");
+
+    CHECK_EQ(cli_send("set alert.tone bridge"), 2u, "set alert.tone bridge");
+    CHECK_MEM(resp + 4u, "OK", 2u, "bridge tone OK");
+    CHECK_EQ(cli_send("get alert.buzzer"), 8u, "get alert.buzzer alias");
+    CHECK_MEM(resp + 4u, "> bridge", 8u, "buzzer alias readback");
+    CHECK_EQ(cli_send("set alert.buzzer single"), 2u, "set alert.buzzer alias");
+    CHECK_MEM(resp + 4u, "OK", 2u, "single tone OK");
+    r = cli_send("set alert.tone nope");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "invalid tone rejected");
+
+    CHECK_EQ(cli_send("set alert.pattern two"), 2u, "set alert.pattern two");
+    CHECK_MEM(resp + 4u, "OK", 2u, "pattern two OK");
+    CHECK_EQ(cli_send("get alert.pattern"), 5u, "get alert.pattern");
+    CHECK_MEM(resp + 4u, "> two", 5u, "pattern two readback");
+    CHECK_EQ(cli_send("set alert.pattern tiny"), 2u, "set alert.pattern tiny");
+    CHECK_MEM(resp + 4u, "OK", 2u, "pattern tiny OK");
+    r = cli_send("set alert.pattern 9");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "invalid pattern rejected");
+
+    CHECK_EQ(cli_send("set alert.quiet 22:00-07:00"), 2u, "set alert.quiet");
+    CHECK_MEM(resp + 4u, "OK", 2u, "quiet hours OK");
+    CHECK_EQ(cli_send("get alert.quiet"), 13u, "get alert.quiet");
+    CHECK_MEM(resp + 4u, "> 22:00-07:00", 13u, "quiet hours readback");
+    CHECK_EQ(cli_send("set alert.quiet 9:30 18:15"), 2u, "set alert.quiet space sep");
+    CHECK_EQ(cli_send("get alert.quiet"), 13u, "get alert.quiet normalized");
+    CHECK_MEM(resp + 4u, "> 09:30-18:15", 13u, "quiet normalized HH:MM");
+    r = cli_send("set alert.quiet 10:00-10:00");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "equal quiet start/end rejected");
+    r = cli_send("set alert.quiet 25:00-07:00");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "invalid hour rejected");
+
+    CHECK_EQ(cli_send("set alert.reminder 25"), 2u, "set alert.reminder 25");
+    CHECK_MEM(resp + 4u, "OK", 2u, "reminder 25 OK");
+    CHECK_EQ(cli_send("get alert.reminder"), 8u, "get alert.reminder");
+    CHECK_MEM(resp + 4u, "> 25 min", 8u, "reminder readback");
+    r = cli_send("set alert.reminder 1441");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "reminder >1440 rejected");
+
+    /* Preview and stop via CLI */
+    n.uptime_ms = 5000u;
+    CHECK_EQ(cli_send("alert test"), 2u, "alert test");
+    CHECK_MEM(resp + 4u, "OK", 2u, "alert test OK");
+    CHECK(mc_alert_wait(5000u) > 0u, "alert test active");
+    CHECK_EQ(cli_send("alert stop"), 2u, "alert stop");
+    CHECK_MEM(resp + 4u, "OK", 2u, "alert stop OK");
+    CHECK_EQ(mc_alert_wait(5000u), 0u, "alert stop silenced");
+
+    /* Persist via store poll and reload across reboot */
+    mc_alert_store_poll(&n, &ops, BASE, scratch);
+    CHECK_EQ(cli_send("get prefs.status"), 7u, "prefs.status clean after poll");
+    CHECK_MEM(resp + 4u, "> clean", 7u, "prefs.status clean");
+    r = cli_send("get alert");
+    CHECK(r > 20u && memcmp(resp + 4u + r - 7u, "saved:1", 7u) == 0, "get alert shows saved:1");
+
+    u8 saved_cfg[MC_ALERT_CFG_LEN];
+    memcpy(saved_cfg, mc_alert_config, sizeof(saved_cfg));
+    memset(mc_alert_config, 0, sizeof(mc_alert_config));
+    mc_alert_repeat_minutes = 0u;
+    CHECK(mc_companion_load_mcrs_flash(&n, &ops, scratch, 0), "reload flash");
+    CHECK_MEM(mc_alert_config, saved_cfg, sizeof(saved_cfg), "CLI profile persisted across reboot");
+    CHECK_EQ(mc_alert_repeat_minutes, 25u, "CLI reminder persisted across reboot");
+
+    /* alert off disables LED & tone while preserving quiet hours */
+    CHECK_EQ(cli_send("alert off"), 2u, "alert off");
+    CHECK_EQ(mc_alert_config[0], 0u, "alert off clears LED");
+    CHECK_EQ(mc_alert_config[1], 0u, "alert off clears tone");
+    CHECK_EQ(cli_send("get alert.quiet"), 13u, "alert off preserves quiet hours");
+    CHECK_EQ(cli_send("set alert.quiet off"), 2u, "set alert.quiet off");
+    CHECK_EQ(cli_send("get alert.quiet"), 5u, "quiet off readback");
+    CHECK_MEM(resp + 4u, "> off", 5u, "quiet off text");
+    CHECK_EQ(cli_send("set alert.reminder off"), 2u, "set alert.reminder off");
+    CHECK_EQ(cli_send("get alert.reminder"), 5u, "reminder off readback");
+    CHECK_MEM(resp + 4u, "> off", 5u, "reminder off text");
+    t_pass("CLI alert control, validation, preview/stop and flash persistence");
+}
+
 int test_main(void) {
     protocol();preview();quiet();admission();storage();
 #ifdef MC_ALERT_EXT_LED
     ext_led_v2();
 #endif
     base_sound();
-#ifdef MC_ALERT_TINY
     notice_routing();
 #ifdef MC_ALERT_EXT_LED
     double_flash();
@@ -862,6 +1073,6 @@ int test_main(void) {
     softdevice_notify_admission();
     repeat_eligible_rf();
     repeat_quiet_and_eviction();
-#endif
+    cli_control();
     return 0;
 }

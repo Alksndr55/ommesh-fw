@@ -54,13 +54,18 @@
 .equ ROM_C6_RC_CAL,             0x40001118
 .equ ROM_C6_SET_CHAN_REG,       0x4000113C
 .equ ROM_C6_I2C_MASTER_RST,     0x40001140
+.equ ROM_C6_FREQ_MOD_RESETN,    0x40001148
 .equ ROM_C6_TX_PWCTRL_BG,       0x400011D0
+.equ ROM_C6_SET_CCA,            0x40001210
 .equ ROM_C6_CHAN_TO_FREQ,       0x40001224
 .equ ROM_C6_SET_CH_RFPLL,       0x4000123C
 .equ ROM_C6_RFPLL_CAP_CAL,      0x40001244
 .equ ROM_C6_SET_CHAN_ANA,       0x40001250
+.equ ROM_C6_CHIP_I2C_RD,        0x400012B8
 .equ ROM_C6_CHIP_I2C_WR,        0x400012C0
 .equ ROM_C6_I2C_SAR2_INIT,      0x400012EC
+.equ ROM_C6_PBUS_FORCE_TEST,    0x400012FC
+.equ ROM_C6_PBUS_DEBUGMODE,     0x40001320
 .equ ROM_C6_PBUS_WORKMODE,      0x40001324
 .equ ROM_C6_DISABLE_AGC,        0x40001338
 .equ ROM_C6_ENABLE_AGC,         0x4000133C
@@ -70,10 +75,12 @@
 .equ ROM_C6_I2CMST_INIT,        0x40001360
 .equ ROM_C6_FE_REG_INIT,        0x40001368
 .equ ROM_C6_MAC_ENABLE_BB,      0x4000136C
+.equ ROM_C6_BB_WDG_CFG,         0x40001370
 .equ ROM_C6_FE_TXRX_RESET,      0x40001374
 .equ ROM_C6_AGC_REG_INIT,       0x4000137C
 .equ ROM_C6_BB_REG_INIT,        0x40001380
 .equ ROM_C6_OPEN_I2C_XPD,       0x40001384
+.equ ROM_C6_IQ_CORR_EN,         0x400013A4
 .equ ROM_C6_WIFI_AGC_SAT,       0x400013A8
 .equ ROM_C6_PHY_BBPLL_CAL,      0x400013AC
 .equ ROM_C6_PHY_ANT_INIT,       0x400013B0
@@ -83,7 +90,7 @@
 .equ ROM_C6_ETS_DELAY_US,       0x40000018
 
 .equ C6_RX_DESC_CNT,            16
-.equ C6_RX_BUF_SIZE,            1600
+.equ C6_RX_BUF_SIZE,            1728
 
 /* --- Static DMA Descriptor Ring & Buffers in HP SRAM (.bss) --- */
     .section .bss.wifi_c6_dma, "aw", @nobits
@@ -156,14 +163,24 @@ hal_wifi_read_mac:
 
 /* ============================================================================
  * void hal_wifi_set_bssid(const u8 *bssid6)
+ *   Programs WMAC BSSID0 filter, or clears BSSID0 when bssid6 == NULL or all-0.
  * ============================================================================ */
     .section .text.hal_wifi_set_bssid, "ax", @progbits
     .globl hal_wifi_set_bssid
     .type hal_wifi_set_bssid, @function
 hal_wifi_set_bssid:
+    beqz    a0, .Lc6b_clr
+    lbu     t1, 0(a0)
+    lbu     t2, 1(a0); or t3, t1, t2
+    lbu     t2, 2(a0); or t3, t3, t2
+    lbu     t2, 3(a0); or t3, t3, t2
+    lbu     t2, 4(a0); or t3, t3, t2
+    lbu     t2, 5(a0); or t3, t3, t2
+    beqz    t3, .Lc6b_clr
+
     /* Save BSSID for WMAC soft-reset recovery */
     la      t4, g_c6_bssid
-    lbu     t1, 0(a0); sb t1, 0(t4)
+    sb      t1, 0(t4)
     lbu     t1, 1(a0); sb t1, 1(t4)
     lbu     t1, 2(a0); sb t1, 2(t4)
     lbu     t1, 3(a0); sb t1, 3(t4)
@@ -172,6 +189,9 @@ hal_wifi_set_bssid:
     la      t4, g_c6_bssid_set
     li      t1, 1
     sw      t1, 0(t4)
+    la      t4, g_c6_wifi_up
+    lw      t4, 0(t4)
+    beqz    t4, .Lc6b_ret
     li      t0, C6_WMAC_BASE
     lbu     t1, 0(a0)
     lbu     t2, 1(a0); slli t2, t2, 8;  or t1, t1, t2
@@ -183,8 +203,107 @@ hal_wifi_set_bssid:
     li      t3, 0x80000000
     or      t1, t1, t3                      /* enable BSSID0 */
     sw      t1, C6_WMAC_BSSID0_HI(t0)
+.Lc6b_ret:
+    ret
+.Lc6b_clr:
+    la      t4, g_c6_bssid
+    sw      zero, 0(t4)
+    sw      zero, 4(t4)
+    la      t4, g_c6_bssid_set
+    sw      zero, 0(t4)
+    la      t4, g_c6_wifi_up
+    lw      t4, 0(t4)
+    beqz    t4, .Lc6b_ret
+    li      t0, C6_WMAC_BASE
+    sw      zero, C6_WMAC_BSSID0_LO(t0)
+    sw      zero, C6_WMAC_BSSID0_HI(t0)
     ret
     .size hal_wifi_set_bssid, .-hal_wifi_set_bssid
+
+/* ============================================================================
+ * Internal WMAC quiesce / resume / TXQ0 abort helpers
+ *   Matches Espressif libpp.a hal_mac_deinit / hal_mac_init / lmacDisableTransmit.
+ * ============================================================================ */
+    .section .text._c6_mac_quiesce, "ax", @progbits
+    .type _c6_mac_quiesce, @function
+_c6_mac_quiesce:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    li      t0, 0x600A4CA8
+    lw      t1, 0(t0)
+    li      t2, 0x00FF1000                  /* block all TXQs + RX (hal_mac_deinit) */
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+    li      a0, 20
+    li      t3, ROM_C6_ETS_DELAY_US
+    jalr    t3
+    li      t0, 0x600A4CA8
+    li      t2, 0x00006000                  /* bit 13=TXing, bit 14=RXing */
+    li      t3, 200000
+.Lc6mq_wait:
+    lw      t1, 0(t0)
+    and     t1, t1, t2
+    beqz    t1, .Lc6mq_idle
+    addi    t3, t3, -1
+    bnez    t3, .Lc6mq_wait
+.Lc6mq_idle:
+    li      a0, 5
+    li      t3, ROM_C6_ETS_DELAY_US
+    jalr    t3
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+    .size _c6_mac_quiesce, .-_c6_mac_quiesce
+
+    .section .text._c6_mac_resume, "ax", @progbits
+    .type _c6_mac_resume, @function
+_c6_mac_resume:
+    li      t0, 0x600A4CA8
+    lw      t1, 0(t0)
+    li      t2, 0xFF00EFFF                  /* release TXQs + RX (hal_mac_init) */
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+    ret
+    .size _c6_mac_resume, .-_c6_mac_resume
+
+    .section .text._c6_txq0_abort, "ax", @progbits
+    .type _c6_txq0_abort, @function
+_c6_txq0_abort:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    /* lmacDisableTransmit(0): hal_mac_tx_set_cca(3) -> 16us -> invalid -> cca(0) -> disable -> clr */
+    li      t0, 0x600A4C5C
+    lw      t1, 0(t0)
+    li      t2, 0xC0000000
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+    li      a0, 16
+    li      t3, ROM_C6_ETS_DELAY_US
+    jalr    t3
+    li      t0, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP0)
+    lw      t1, 0(t0)
+    li      t2, 0xBFFFFFFF                  /* hal_mac_set_txq_invalid(0): clear bit 30 */
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+    li      t0, 0x600A4C5C
+    lw      t1, 0(t0)
+    li      t2, 0x3FFFFFFF                  /* hal_mac_tx_set_cca(0) */
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+    li      t0, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP0)
+    lw      t1, 0(t0)
+    and     t1, t1, t2                      /* hal_mac_txq_disable(0): clear bits 31:30 */
+    sw      t1, 0(t0)
+    li      t0, 0x600A4D64
+    lw      t1, 0(t0); andi t1, t1, -9; sw t1, 0(t0)       /* clear mplen valid */
+    li      t0, 0x600A4CAC
+    li      t1, 0x00010001; sw t1, 0(t0)                   /* clear TXQ0 coll & timeout */
+    li      t0, 0x600A4CB4
+    lw      t1, 0(t0); ori  t1, t1, 1;  sw t1, 0(t0)       /* clear TXQ0 complete */
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+    .size _c6_txq0_abort, .-_c6_txq0_abort
 
 /* ============================================================================
  * void hal_wifi_set_channel(u32 ch)
@@ -195,12 +314,14 @@ hal_wifi_set_bssid:
     .globl hal_wifi_set_channel
     .type hal_wifi_set_channel, @function
 hal_wifi_set_channel:
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    sw      s0, 8(sp)
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)                      /* saved mstatus (when BLE active) */
+    sw      s2, 16(sp)                      /* BLE active flag */
     mv      s0, a0
     la      t0, g_c6_wifi_ch
-    sw      s0, 0(t0)                          /* ch (1..13) */
+    sw      s0, 0(t0)                       /* ch (1..13) */
     li      t0, 1
     bgeu    s0, t0, .Lc6c_hi
     li      s0, 1
@@ -215,7 +336,7 @@ hal_wifi_set_channel:
     sb      zero, 0x11E(t0)
     sb      zero, 0x11F(t0)
 
-    /* Pause WMAC RX & wait briefly for any in-flight TXQ0 to finish before gating BB/RF! */
+    /* Quiesce WMAC (hal_mac_deinit) & pause RX before gating BB/RF! */
     la      t0, g_c6_wifi_up
     lw      t0, 0(t0)
     beqz    t0, .Lc6c_no_mac
@@ -229,6 +350,7 @@ hal_wifi_set_channel:
     addi    t2, t2, -1
     bnez    t2, .Lc6c_wtx
 .Lc6c_rxoff:
+    call    _c6_mac_quiesce
     li      t0, C6_WMAC_BASE
     lw      t1, C6_WMAC_RX_CTRL(t0)
     li      t2, 0x7FFFFFFF
@@ -238,6 +360,23 @@ hal_wifi_set_channel:
     li      t0, ROM_C6_ETS_DELAY_US
     jalr    t0
 .Lc6c_no_mac:
+    /* When BLE is active, mask MIE & pause HW RFPLL auto-sequencer during I2C writes */
+    li      s2, 0
+    li      s1, 0
+    la      t0, g_c6_ble_up
+    beqz    t0, .Lc6c_no_ble_pre
+    lw      s2, 0(t0)
+    beqz    s2, .Lc6c_no_ble_pre
+    csrrci  s1, mstatus, 8
+    li      t0, 0x600A00C0
+    lw      t1, 0(t0)
+    li      t2, 0x04000000                  /* phy_dis_hw_set_freq_1: pause HW RFPLL seq */
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+    li      a0, 2
+    li      t0, ROM_C6_ETS_DELAY_US
+    jalr    t0
+.Lc6c_no_ble_pre:
     /* disable_agc -> force_txrx_off(1) -> phy_bbpll_cal(1) -> chan_to_freq(ch) -> set_channel_rfpll_freq */
     li      t0, ROM_C6_DISABLE_AGC
     jalr    t0
@@ -285,38 +424,40 @@ hal_wifi_set_channel:
     li      a0, 0
     li      t0, ROM_C6_PHY_BBPLL_CAL
     jalr    t0
-    /* If BLE is active, keep HW RFPLL frequency auto-sequencer enabled (bit 26 = 0) */
-    la      t0, g_c6_ble_up
-    beqz    t0, .Lc6c_no_ble_hwf
-    lw      t0, 0(t0)
-    beqz    t0, .Lc6c_no_ble_hwf
+    li      a0, 0
+    call    _c6_force_txrx_off
+    li      t0, ROM_C6_ENABLE_AGC
+    jalr    t0
+    /* If BLE is active, re-enable HW RFPLL auto-sequencer (bit 26 = 0) & restore MIE */
+    beqz    s2, .Lc6c_no_ble_hwf
     li      t0, 0x600A00C0
     lw      t1, 0(t0)
     li      t2, 0xFBFFFFFF
     and     t1, t1, t2
     sw      t1, 0(t0)
+    andi    s1, s1, 8
+    csrs    mstatus, s1
 .Lc6c_no_ble_hwf:
-    li      a0, 0
-    call    _c6_force_txrx_off
-    li      t0, ROM_C6_ENABLE_AGC
-    jalr    t0
     li      a0, 500
     li      t0, ROM_C6_ETS_DELAY_US
     jalr    t0
 
-    /* Resume WMAC RX if WMAC is active */
+    /* Resume WMAC (hal_mac_init) & RX if WMAC is active */
     la      t0, g_c6_wifi_up
     lw      t0, 0(t0)
     beqz    t0, .Lc6c_ret
+    call    _c6_mac_resume
     li      t0, C6_WMAC_BASE
     lw      t1, C6_WMAC_RX_CTRL(t0)
     li      t2, 0x80000000
     or      t1, t1, t2
     sw      t1, C6_WMAC_RX_CTRL(t0)
 .Lc6c_ret:
-    lw      s0, 8(sp)
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
+    lw      s2, 16(sp)
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
     ret
     .size hal_wifi_set_channel, .-hal_wifi_set_channel
 
@@ -367,6 +508,206 @@ _c6_force_txrx_off:
     addi    sp, sp, 16
     ret
     .size _c6_force_txrx_off, .-_c6_force_txrx_off
+
+/* ============================================================================
+ * _c6_pbus_force_mode(u32 force)
+ *   Exact ram_pbus_force_mode from Espressif C6 libphy.a (also patched into
+ *   ROM phy_romfuncs slot 0x68). On exit to workmode (force==0) when Wi-Fi BB
+ *   is enabled (0x600A981C[1]==1), strobes 0x600A702C[23] to latch RX gain.
+ * ============================================================================ */
+    .section .text._c6_pbus_force_mode, "ax", @progbits
+    .type _c6_pbus_force_mode, @function
+_c6_pbus_force_mode:
+    beqz    a0, .Lc6pfm_work
+    li      t0, 0x600A090C
+    lw      t1, 0(t0)
+    li      t2, 0xF7FFFFFF
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+    li      t0, 0x600A0904
+    lw      t1, 0(t0)
+    ori     t1, t1, 1
+    sw      t1, 0(t0)
+    ret
+.Lc6pfm_work:
+    li      t0, 0x600A0904
+    lw      t1, 0(t0)
+    andi    t1, t1, -2
+    sw      t1, 0(t0)
+    li      t0, 0x600A090C
+    lw      t1, 0(t0)
+    li      t2, 0x08000000
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+    li      t0, 0x600A981C
+    lw      t1, 0(t0)
+    andi    t1, t1, 2
+    beqz    t1, .Lc6pfm_ret
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    li      a0, 1
+    li      t3, ROM_C6_ETS_DELAY_US
+    jalr    t3
+    li      t0, 0x600A702C
+    lw      t1, 0(t0)
+    li      t2, 0x00FFFFFF
+    and     t1, t1, t2
+    li      t2, 0x32000000
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+    li      t2, 0x00800000                  /* bit 23 RX-gain-latch strobe high */
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+    li      a0, 2
+    li      t3, ROM_C6_ETS_DELAY_US
+    jalr    t3
+    li      t0, 0x600A702C
+    lw      t1, 0(t0)
+    li      t2, 0xFF7FFFFF                  /* bit 23 strobe low */
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+.Lc6pfm_ret:
+    ret
+    .size _c6_pbus_force_mode, .-_c6_pbus_force_mode
+
+/* ============================================================================
+ * _c6_pbus_clear_reg(void)
+ *   Clears all 12 PBUS force_test latches (matching libphy.a pbus_clear_reg).
+ *   Caller must ensure BLE is inactive (shared 2.4 GHz FE PBUS).
+ * ============================================================================ */
+    .section .rodata.c6_pbus_clr_tbl, "a", @progbits
+.Lc6_pbus_clr_tbl:
+    /* (blk, stage) pairs: first 8 get val=0, last 4 get val=0x100 */
+    .byte 4,1, 4,2, 5,1, 5,2, 0,1, 0,2, 1,1, 1,2
+    .byte 2,1, 3,1, 2,2, 3,2
+
+    .section .text._c6_pbus_clear_reg, "ax", @progbits
+    .type _c6_pbus_clear_reg, @function
+_c6_pbus_clear_reg:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    sw      s1, 4(sp)
+    li      t0, ROM_C6_PBUS_DEBUGMODE
+    jalr    t0
+    la      s0, .Lc6_pbus_clr_tbl
+    li      s1, 0
+.Lc6pcr_loop:
+    lbu     a0, 0(s0)
+    lbu     a1, 1(s0)
+    li      a2, 0
+    li      t0, 8
+    bltu    s1, t0, 1f
+    li      a2, 0x100
+1:  li      t0, ROM_C6_PBUS_FORCE_TEST
+    jalr    t0
+    addi    s0, s0, 2
+    addi    s1, s1, 1
+    li      t0, 12
+    bltu    s1, t0, .Lc6pcr_loop
+    li      t0, ROM_C6_PBUS_WORKMODE
+    jalr    t0
+    lw      s1, 4(sp)
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+    .size _c6_pbus_clear_reg, .-_c6_pbus_clear_reg
+
+/* ============================================================================
+ * _c6_wifi_bb_init(void)
+ *   Re-initializes all Wi-Fi Baseband (0x600A7xxx/0x600A8004) registers after
+ *   cold init or RST_WIFIBB (0x600A9810 bit 8), including bb_wdg_cfg and
+ *   rx_11b_opt(1). Preserves shared BLE BB bits (0x600A7CD0, 0x600A7C00[9],
+ *   0x600A981C[11]) so it is safe to call even when BLE is active!
+ * ============================================================================ */
+    .section .text._c6_wifi_bb_init, "ax", @progbits
+    .type _c6_wifi_bb_init, @function
+_c6_wifi_bb_init:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+
+    li      t0, ROM_C6_IQ_CORR_EN;     jalr t0
+    li      t0, ROM_C6_BB_REG_INIT;    jalr t0
+
+    /* bb_reg_init_new (exact register updates from libphy.a phy_reg.o) */
+    li      t0, 0x600A7400
+    lw      t1, 0x000(t0); li t2, 0x00006000; or  t1, t1, t2; sw t1, 0x000(t0)
+    lw      t1, 0x028(t0); li t2, 0xFFFFC0FF; and t1, t1, t2; li t2, 0x1500; or t1, t1, t2; sw t1, 0x028(t0)
+    lw      t1, 0x448(t0); li t2, 0xFF000000; and t1, t1, t2; li t2, 0x000433AF; or t1, t1, t2; sw t1, 0x448(t0)
+    lw      t1, 0x448(t0); li t2, 0xE0FFFFFF; and t1, t1, t2; li t2, 0x17000000; or t1, t1, t2; sw t1, 0x448(t0)
+    lw      t1, 0x408(t0); li t2, 0xFFFFC07F; and t1, t1, t2; li t2, 0x00003000; or t1, t1, t2; sw t1, 0x408(t0)
+    lw      t1, 0x4DC(t0); li t2, 0xFFFFC07F; and t1, t1, t2; ori t1, t1, 0x100; sw t1, 0x4DC(t0)
+    lw      t1, 0x4E4(t0); li t2, 0xFFBFFFFF; and t1, t1, t2; sw t1, 0x4E4(t0)
+    li      t0, 0x600A7800
+    lw      t1, 0x430(t0); li t2, 0xFFF00FFF; and t1, t1, t2; sw t1, 0x430(t0)
+    lw      t1, 0x10C(t0); li t2, 0xFFFFF7FF; and t1, t1, t2; sw t1, 0x10C(t0)
+    lw      t1, 0x4A8(t0); li t2, 0x00100000; or  t1, t1, t2; sw t1, 0x4A8(t0)
+    lw      t1, 0x180(t0); li t2, 0xFDFFFFFF; and t1, t1, t2; sw t1, 0x180(t0)
+    lw      t1, 0x090(t0); li t2, 0xFDFFFFFF; and t1, t1, t2; li t2, 0x01000000; or t1, t1, t2; sw t1, 0x090(t0)
+    lw      t1, 0x228(t0); li t2, 0xFFBFFFFF; and t1, t1, t2; sw t1, 0x228(t0)
+    li      t0, 0x600A7400
+    lw      t1, 0x024(t0); li t2, 0xE01FFFFF; and t1, t1, t2; li t2, 0x01000000; or t1, t1, t2; sw t1, 0x024(t0)
+    li      t0, 0x600A7C00
+    lw      t1, 0x0D0(t0); li t2, 0x000F000F; or  t1, t1, t2; sw t1, 0x0D0(t0)
+    lw      t1, 0x000(t0); ori t1, t1, 0x200; sw t1, 0x000(t0)
+    li      t0, 0x600A981C
+    lw      t1, 0(t0); li t2, 0x00000800; or t1, t1, t2; sw t1, 0(t0)
+    li      t0, 0x600A7438
+    lw      t1, 0(t0); andi t1, t1, -0x1C1; sw t1, 0(t0)
+
+    /* Wi-Fi BB hardware watchdog (bb_wdg_cfg) + 11b RX optimization (rx_11b_opt(1)) */
+    li      t0, ROM_C6_BB_WDG_CFG;     jalr t0
+    li      t0, 0x600A7000
+    lw      t1, 0x044(t0); li t2, 0x003F0000; or  t1, t1, t2
+    li      t2, 0xFFFFC0FF; and t1, t1, t2; li t2, 0x00002100; or t1, t1, t2; sw t1, 0x044(t0)
+    lw      t1, 0x124(t0); li t2, 0xFFFF03F0; and t1, t1, t2
+    li      t2, 0x00008403; or  t1, t1, t2; sw t1, 0x124(t0)
+    lw      t1, 0x104(t0); li t2, 0xFFFFFE00; and t1, t1, t2; ori t1, t1, 0x1E2; sw t1, 0x104(t0)
+    li      t0, 0x600A8004
+    lw      t1, 0(t0); li t2, 0xFFFF0FFF; and t1, t1, t2; li t2, 0x00009000; or t1, t1, t2; sw t1, 0(t0)
+
+    li      a0, 0x4F
+    li      a1, 0x47
+    li      t0, ROM_C6_AGC_REG_INIT;   jalr t0
+    li      a0, 0x00081825
+    li      t0, ROM_C6_WIFI_AGC_SAT;   jalr t0
+    li      a0, 1
+    li      t0, ROM_C6_MAC_ENABLE_BB;  jalr t0
+    li      t0, ROM_C6_PHY_BBFREQ_INIT; jalr t0
+
+    /* tx_paon_set_new (BB part) + noise_floor_auto_set_new */
+    li      t0, 0x600A7C00
+    lw      t1, 0(t0); li t2, 0xFFE007FF; and t1, t1, t2; li t2, 0x0000A000; or t1, t1, t2; sw t1, 0(t0)
+    li      t1, 0x0140C81E; sw t1, 0x6C(t0)
+    lw      t1, 0x30(t0); andi t1, t1, -0x400; ori t1, t1, 0x1E; sw t1, 0x30(t0)
+    li      t0, 0x600A7018
+    lw      t1, 0(t0); li t2, 0x10800000; or t1, t1, t2; sw t1, 0(t0)
+
+    /* C6 Wi-Fi BB AGC & CCA operating thresholds */
+    li      t0, 0x600A7000
+    li      t1, 0x32004FE9; sw t1, 0x02C(t0)
+    li      t1, 0x01E1E3E3; sw t1, 0x04C(t0)
+    li      t1, 0x42407E7B; sw t1, 0x050(t0)
+    li      t1, 0xF5780800; sw t1, 0x05C(t0)
+    li      t1, 0x00081825; sw t1, 0x064(t0)
+    li      t1, 0x00002A27; sw t1, 0x06C(t0)
+    li      t1, 0x0082024C; sw t1, 0x078(t0)
+    li      t1, 0xDAB8B13B; sw t1, 0x094(t0)
+    li      t1, 0x00081825; sw t1, 0x114(t0)
+    li      t1, 0xD20639FE; sw t1, 0x128(t0)
+    li      t1, 0xDC9D84CA; sw t1, 0x138(t0)
+    li      t1, 0x053BF9FC; sw t1, 0x13C(t0)
+    li      t1, 0x06120008; sw t1, 0x1D4(t0)
+    li      t0, 0x600A785C; li t1, 0x00007D00; sw t1, 0(t0)
+    li      t0, 0x600A7A18; li t1, 0x09AC3350; sw t1, 0(t0)
+
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+    .size _c6_wifi_bb_init, .-_c6_wifi_bb_init
 
 .include "rodata/c6_phy_gain.inc"
 
@@ -437,12 +778,16 @@ hal_c6_phy_init:
     sw      s0, 24(sp)
     sw      s1, 20(sp)
 
-    /* 1. Enable PMU ICG non-gating maps + MODEM_LPCON + MODEM_SYSCON clocks */
+    /* 1. Enable PMU ICG non-gating maps (RMW to preserve BT bits) + MODEM_LPCON clocks */
     li      t0, C6_MODEM_SYSCON
-    li      t1, 0x66664600
+    lw      t1, 0x0C(t0)
+    li      t2, 0x66664600
+    or      t1, t1, t2
     sw      t1, 0x0C(t0)                    /* MODEM_SYSCON_CLK_CONF_POWER_ST */
     li      t0, C6_MODEM_LPCON
-    li      t1, 0x66660000
+    lw      t1, 0x20(t0)
+    li      t2, 0x66660000
+    or      t1, t1, t2
     sw      t1, 0x20(t0)                    /* MODEM_LPCON_CLK_CONF_POWER_ST */
     lw      t1, C6_MLP_CLK_CONF(t0)
     ori     t1, t1, 0x07                    /* wifipwr(0) | coex(1) | i2c_mst(2) */
@@ -454,24 +799,49 @@ hal_c6_phy_init:
     ori     t1, t1, 0x3FF                   /* MODEM_LPCON_CLK_CONF_FORCE_ON */
     sw      t1, 0x1C(t0)
 
-    /* 2. Enable MODEM_SYSCON Wi-Fi MAC/APB/FE/BB clocks + phy_wifi_enable_set(1) */
+    /* 2. Enable MODEM_SYSCON Wi-Fi MAC/APB/FE/BB clocks (0x00FFFFFF incl. FE 160M/80M/APB)
+     *    and clear phy_wifi_enable_set (0x600A981C[1]=0) during cold RF/I2C/PBUS init. */
     li      t0, C6_MODEM_SYSCON
     lw      t1, 0x04(t0)
     ori     t1, t1, 3                       /* modem_apb */
     sw      t1, 0x04(t0)
     lw      t1, C6_MSYS_CLK_CONF1(t0)
-    li      t2, 0x0003FFFF
+    li      t2, 0x00FFFFFF
     or      t1, t1, t2
     sw      t1, C6_MSYS_CLK_CONF1(t0)
     lw      t1, 0x18(t0)
     or      t1, t1, t2                      /* clk_conf1_force_on */
     sw      t1, 0x18(t0)
     lw      t1, 0x1C(t0)
-    ori     t1, t1, 2                       /* MODEM_SYSCON_WIFI_BB_CFG: phy_wifi_enable_set(1) */
+    andi    t1, t1, -3                      /* phy_wifi_enable_set(0) during cold init */
     sw      t1, 0x1C(t0)
 
-    /* 3. Populate g_c6_phy_param defaults + register with Mask ROM PHY */
+    /* Cold-reset FE | WIFIMAC | WIFIBB (0x4500) when BLE is inactive (never touch BT bits 15..18) */
+    la      t2, g_c6_ble_up
+    beqz    t2, .Lc6p_cold_rst
+    lw      t2, 0(t2)
+    bnez    t2, .Lc6p_skip_rst
+.Lc6p_cold_rst:
+    lw      t1, C6_MSYS_RST_CONF(t0)
+    li      t2, 0x00004500                  /* RST_FE(14) | RST_WIFIMAC(10) | RST_WIFIBB(8) */
+    or      t1, t1, t2
+    sw      t1, C6_MSYS_RST_CONF(t0)
+    fence   iorw, iorw
+    not     t2, t2
+    and     t1, t1, t2
+    sw      t1, C6_MSYS_RST_CONF(t0)
+    fence   iorw, iorw
+.Lc6p_skip_rst:
+
+    /* 3. Zero full 1024-byte g_c6_phy_param, populate defaults + register with Mask ROM PHY */
     la      t0, g_c6_phy_param
+    li      t2, 0
+    li      t3, 1024
+.Lc6i_zero_par:
+    add     t4, t0, t2
+    sw      zero, 0(t4)
+    addi    t2, t2, 4
+    bltu    t2, t3, .Lc6i_zero_par
     la      t1, .Lc6_param_defaults
     li      t2, 0
     li      t3, 112
@@ -495,15 +865,15 @@ hal_c6_phy_init:
     la      t1, g_c6_phy_funcs
     sw      a0, 0(t1)
     /* Patch NULL slots in ROM phy_romfuncs table (44 words: 0x4087F954..0x4087FA00) +
-     * install C6 I2C & RFPLL SDM hooks. NEVER exceed 44 words: +0xB0 is g_phyFuns,
-     * +0xB4 is *rom_spiflash_legacy_data, and +0xD0 is *rom_spiflash_legacy_funcs
-     * (overrunning past 44 words overwrites SPI flash ROM hooks with .Lc6i_nop!). */
+     * install C6 I2C, RFPLL SDM & ram_pbus_force_mode hooks. NEVER exceed 44 words:
+     * +0xB0 is g_phyFuns, +0xB4 is *rom_spiflash_legacy_data, +0xD0 is *rom_spiflash_legacy_funcs. */
     beqz    a0, .Lc6i_nofn
-    la      t1, .Lc6_rfpll_calc_sdm; sw t1, 0x30(a0)
-    la      t1, .Lc6_i2c_read_mask; sw t1, 0x3C(a0)
-    la      t1, .Lc6_i2c_mst0_mask; sw t1, 0x40(a0)
-    la      t1, .Lc6_i2c_hostid;    sw t1, 0x44(a0)
-    la      t1, .Lc6_i2c_rd_org;    sw t1, 0x48(a0)
+    la      t1, .Lc6_rfpll_calc_sdm;  sw t1, 0x30(a0)
+    la      t1, .Lc6_i2c_read_mask;   sw t1, 0x3C(a0)
+    la      t1, .Lc6_i2c_mst0_mask;   sw t1, 0x40(a0)
+    la      t1, .Lc6_i2c_hostid;      sw t1, 0x44(a0)
+    la      t1, .Lc6_i2c_rd_org;      sw t1, 0x48(a0)
+    la      t1, _c6_pbus_force_mode;  sw t1, 0x68(a0)
     la      t1, .Lc6i_nop
     li      t2, 0
     li      t3, 44
@@ -570,10 +940,13 @@ hal_c6_phy_init:
     li      t1, 0x04000000
     or      a3, a3, t1
     sw      a3, 0(a2)
+    li      t3, 100000
 1:  lw      t1, 0(a2)
     slli    t2, t1, 6
-    bltz    t2, 1b
-    lw      a0, 0(a2)
+    bgez    t2, 2f
+    addi    t3, t3, -1
+    bnez    t3, 1b
+2:  lw      a0, 0(a2)
     srli    a0, a0, 16
     andi    a0, a0, 0xFF
     ret
@@ -598,7 +971,9 @@ hal_c6_phy_init:
     li      a0, 0
     ret
 .Lc6i_nofn:
-    /* 4. PMU analog power rails (open_i2c_xpd_new) & I2C master clock (i2c_clk_sel(8)) */
+    /* 4. Full PMU analog power rails (open_i2c_xpd_new(1) incl. bit27/26 handshake) +
+     *    i2c_clk_sel(8) + force_txrx_off(1) + freq_module_resetn + phy_dis_hw_set_freq_1 +
+     *    i2c_master_reset + bounded wait_i2c_sdm_stable + pbus_clear_reg + fe_txrx_reset */
     li      t0, 0x600B0000
     lw      t1, 0x154(t0); li t2, 0x0FFFFFFF; and t1, t1, t2; sw t1, 0x154(t0)
     lw      t1, 0x0CC(t0); li t2, 0xEFFFFFFF; and t1, t1, t2; sw t1, 0x0CC(t0)
@@ -608,7 +983,26 @@ hal_c6_phy_init:
     li      t0, 0x600B0000
     lw      t1, 0x154(t0); li t2, 0xF0000000; or  t1, t1, t2; sw t1, 0x154(t0)
     lw      t1, 0x0CC(t0); li t2, 0x10000000; or  t1, t1, t2; sw t1, 0x0CC(t0)
-    lw      t1, 0x154(t0); li t2, 0x04000000; or  t1, t1, t2; sw t1, 0x154(t0)
+    lw      t1, 0x154(t0)
+    li      t2, 0x08000000
+    and     t3, t1, t2
+    bnez    t3, .Lc6p_b27_set
+    or      t1, t1, t2                      /* set bit 27 */
+    sw      t1, 0x154(t0)
+    li      t2, 0xFBFFFFFF                  /* clear bit 26 */
+    and     t1, t1, t2
+    sw      t1, 0x154(t0)
+    li      t2, 0x04000000                  /* set bit 26 */
+    or      t1, t1, t2
+    sw      t1, 0x154(t0)
+    j       .Lc6p_xpd_done
+.Lc6p_b27_set:
+    li      t2, 0x04000000
+    and     t3, t1, t2
+    bnez    t3, .Lc6p_xpd_done
+    or      t1, t1, t2
+    sw      t1, 0x154(t0)
+.Lc6p_xpd_done:
     /* i2c_clk_sel(8) -> 0x600AF824/828/82C: (8<<4)&0x7C0 | (8>>1)&0x3F = 0x84 */
     li      t0, 0x600AF824
     li      t2, -0x800
@@ -616,22 +1010,51 @@ hal_c6_phy_init:
     lw      t1, 4(t0); and t1, t1, t2; ori t1, t1, 0x84; sw t1, 4(t0)
     lw      t1, 8(t0); and t1, t1, t2; ori t1, t1, 0x84; sw t1, 8(t0)
 
-    li      t0, ROM_C6_I2C_MASTER_RST; jalr t0
+    li      a0, 1
+    call    _c6_force_txrx_off
+    li      t0, ROM_C6_FREQ_MOD_RESETN; jalr t0
+    /* phy_dis_hw_set_freq_1 (0x600A00C0 |= 0x04000000, 2 us) */
+    li      t0, 0x600A00C0
+    lw      t1, 0(t0)
+    li      t2, 0x04000000
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+    li      a0, 2
+    li      t0, ROM_C6_ETS_DELAY_US;    jalr t0
+    li      t0, ROM_C6_I2C_MASTER_RST;  jalr t0
+
+    /* Bounded wait_i2c_sdm_stable: poll chip_i2c_readReg(0x63, 1, 0) == 0x5B (max 10 ms) */
+    li      s0, 200
+.Lc6p_sdm_wait:
+    li      a0, 0x63
+    li      a1, 1
+    li      a2, 0
+    li      t0, ROM_C6_CHIP_I2C_RD
+    jalr    t0
+    li      t1, 0x5B
+    beq     a0, t1, .Lc6p_sdm_ok
+    li      a0, 50
+    li      t0, ROM_C6_ETS_DELAY_US
+    jalr    t0
+    addi    s0, s0, -1
+    bnez    s0, .Lc6p_sdm_wait
+.Lc6p_sdm_ok:
+    call    _c6_pbus_clear_reg
+    li      t0, ROM_C6_FE_TXRX_RESET;   jalr t0
+
     li      a0, 1
     li      t0, ROM_C6_PHY_BBPLL_CAL;  jalr t0
     li      t0, ROM_C6_I2CMST_INIT;    jalr t0
     li      t0, ROM_C6_PWDET_REG_INIT; jalr t0
     li      t0, ROM_C6_FE_REG_INIT;    jalr t0
 
-    /* reg_set_new (exact 5 MMIO writes from phy_init.o) */
+    /* reg_set_new FE portion (BB reg 0x600A7428 is set inside _c6_wifi_bb_init) */
     li      t0, 0x600A08F8
     lw      t1, 0(t0); andi t1, t1, -0x100; ori t1, t1, 4; sw t1, 0(t0)
     li      t0, 0x600A0000
     lw      t1, 0x44C(t0); li t2, 0x08000000; or  t1, t1, t2; sw t1, 0x44C(t0)
     lw      t1, 0x46C(t0); li t2, 0xDFFFFFFF; and t1, t1, t2; sw t1, 0x46C(t0)
     lw      t1, 0x450(t0); li t2, 0x80008000; or  t1, t1, t2; sw t1, 0x450(t0)
-    li      t0, 0x600A7428
-    lw      t1, 0(t0); li t2, 0xFFFFC0FF; and t1, t1, t2; li t2, 0x1500; or t1, t1, t2; sw t1, 0(t0)
 
     li      t0, ROM_C6_TX_PWCTRL_BG;   jalr t0
 
@@ -651,67 +1074,16 @@ hal_c6_phy_init:
     li      a0, 0x578
     li      t0, ROM_C6_I2C_SAR2_INIT;  jalr t0
 
-    /* 6. Mask ROM Baseband, AGC, RX gain table, PA timing & RFPLL cap calibration */
-    li      t0, 0x400013A4;            jalr t0 /* iq_corr_enable */
-    li      t0, ROM_C6_BB_REG_INIT;    jalr t0
-    /* bb_reg_init_new (exact register updates from libphy.a phy_reg.o) */
-    li      t0, 0x600A7400
-    lw      t1, 0x000(t0); li t2, 0x00006000; or  t1, t1, t2; sw t1, 0x000(t0)
-    lw      t1, 0x448(t0); li t2, 0xFF000000; and t1, t1, t2; li t2, 0x000433AF; or t1, t1, t2; sw t1, 0x448(t0)
-    lw      t1, 0x448(t0); li t2, 0xE0FFFFFF; and t1, t1, t2; li t2, 0x17000000; or t1, t1, t2; sw t1, 0x448(t0)
-    lw      t1, 0x408(t0); li t2, 0xFFFFC07F; and t1, t1, t2; li t2, 0x00003000; or t1, t1, t2; sw t1, 0x408(t0)
-    lw      t1, 0x4DC(t0); li t2, 0xFFFFC07F; and t1, t1, t2; ori t1, t1, 0x100; sw t1, 0x4DC(t0)
-    lw      t1, 0x4E4(t0); li t2, 0xFFBFFFFF; and t1, t1, t2; sw t1, 0x4E4(t0)
-    li      t0, 0x600A7800
-    lw      t1, 0x430(t0); li t2, 0xFFF00FFF; and t1, t1, t2; sw t1, 0x430(t0)
-    lw      t1, 0x10C(t0); li t2, 0xFFFFF7FF; and t1, t1, t2; sw t1, 0x10C(t0)
-    lw      t1, 0x4A8(t0); li t2, 0x00100000; or  t1, t1, t2; sw t1, 0x4A8(t0)
-    lw      t1, 0x180(t0); li t2, 0xFDFFFFFF; and t1, t1, t2; sw t1, 0x180(t0)
-    lw      t1, 0x090(t0); li t2, 0xFDFFFFFF; and t1, t1, t2; li t2, 0x01000000; or t1, t1, t2; sw t1, 0x090(t0)
-    lw      t1, 0x228(t0); li t2, 0xFFBFFFFF; and t1, t1, t2; sw t1, 0x228(t0)
-    li      t0, 0x600A7400
-    lw      t1, 0x024(t0); li t2, 0xE01FFFFF; and t1, t1, t2; li t2, 0x01000000; or t1, t1, t2; sw t1, 0x024(t0)
-    li      t0, 0x600A7C00
-    lw      t1, 0x0D0(t0); li t2, 0x000F000F; or  t1, t1, t2; sw t1, 0x0D0(t0)
-    lw      t1, 0x000(t0); ori t1, t1, 0x200; sw t1, 0x000(t0)
-    li      t0, 0x600A981C
-    lw      t1, 0(t0); li t2, 0x00000800; or t1, t1, t2; sw t1, 0(t0)
-    li      t0, 0x600A7438
-    lw      t1, 0(t0); andi t1, t1, -0x1C1; sw t1, 0(t0)
-    /* bt_filter_reg_new */
+    /* 6. Shared FE filter/antenna/ADC/PA timing + full Wi-Fi BB init (_c6_wifi_bb_init) */
     li      t0, 0x600A0900
     lw      t1, 0(t0); li t2, 0x02000000; or t1, t1, t2
     li      t2, 0xFE3FFFFF; and t1, t1, t2; sw t1, 0(t0)
-
-    li      a0, 0x4F
-    li      a1, 0x47
-    li      t0, ROM_C6_AGC_REG_INIT;   jalr t0
-    li      a0, 0x00081825
-    li      t0, ROM_C6_WIFI_AGC_SAT;   jalr t0
     li      t0, ROM_C6_PHY_ANT_INIT;   jalr t0
     li      t0, ROM_C6_FE_ADC_ON;      jalr t0
-    li      a0, 1
-    li      t0, ROM_C6_MAC_ENABLE_BB;  jalr t0
-    li      t0, ROM_C6_FE_TXRX_RESET;  jalr t0
-    li      t0, ROM_C6_PHY_BBFREQ_INIT; jalr t0
-
-    /* tx_paon_set_new + noise_floor_auto_set_new */
-    li      t0, 0x600A7C00
-    lw      t1, 0(t0); li t2, 0xFFE007FF; and t1, t1, t2; li t2, 0x0000A000; or t1, t1, t2; sw t1, 0(t0)
-    li      t1, 0x0140C81E; sw t1, 0x6C(t0)
-    lw      t1, 0x30(t0); andi t1, t1, -0x400; ori t1, t1, 0x1E; sw t1, 0x30(t0)
     li      t0, 0x600A08F8
     lw      t1, 0(t0); li t2, 0xFFFF00FF; and t1, t1, t2; li t2, 0x00005000; or t1, t1, t2; sw t1, 0(t0)
     lw      t1, 4(t0); li t2, 0x000000FF; and t1, t1, t2; li t2, 0x0A0EC800; or t1, t1, t2; sw t1, 4(t0)
-    li      t0, 0x600A7018
-    lw      t1, 0(t0); li t2, 0x10800000; or t1, t1, t2; sw t1, 0(t0)
-
-    /* phy_dis_hw_set_freq_reg (0x600A00C0 |= 0x04000000) */
-    li      t0, 0x600A00C0
-    lw      t1, 0(t0)
-    li      t2, 0x04000000
-    or      t1, t1, t2
-    sw      t1, 0(t0)
+    call    _c6_wifi_bb_init
 
     /* Load 30-word Hardware I2C Master Command Memory (0x600AFC00..0x600AFC74) */
     la      t0, g_c6_i2c_cmd_mem
@@ -740,8 +1112,7 @@ hal_c6_phy_init:
     /* Program PBUS RAM (0x200..0x23B) & full 200-entry RX AGC + BLE RX + TX PA gain RAM
      * (0x00..0x4F Wi-Fi RX, 0x50..0x97 BLE RX, 0xA0..0xCF TX PA) while in PBUS debugmode
      * with RX/TX clocks enabled (matching wr_rx_gain_mem / write_gain_mem_new)! */
-    li      t0, 0x600A090C; lw t1, 0(t0); li t2, 0xF7FFFFFF; and t1, t1, t2; sw t1, 0(t0)
-    li      t0, 0x600A0904; lw t1, 0(t0); ori t1, t1, 1; sw t1, 0(t0)
+    li      a0, 1; call _c6_pbus_force_mode
     li      a0, 1; li t0, 0x40001394; jalr t0  /* set_rxclk_en(1) */
     li      a0, 1; li t0, 0x40001390; jalr t0  /* set_txclk_en(1) */
 
@@ -778,84 +1149,43 @@ hal_c6_phy_init:
 .Lc6i_rxg_done:
     li      a0, 0; li t0, 0x40001394; jalr t0  /* set_rxclk_en(0) */
     li      a0, 0; li t0, 0x40001390; jalr t0  /* set_txclk_en(0) */
-    li      t0, 0x600A0904; lw t1, 0(t0); andi t1, t1, -2; sw t1, 0(t0)
-    li      t0, 0x600A090C; lw t1, 0(t0); li t2, 0x08000000; or t1, t1, t2; sw t1, 0(t0)
+    li      a0, 0; call _c6_pbus_force_mode
 
-    /* Calibrate per-chip RX DC Offset BEFORE final FE/BB operating regs & WMAC init */
+    /* Calibrate per-chip RX DC Offset BEFORE final FE operating regs & WMAC init */
     call    _c6_cal_rxdco
 
-    /* Apply C6 FE/BB TX PA/DAC, AGC & CCA operating thresholds */
+    /* Apply C6 FE TX PA/DAC operating thresholds (BB operating regs set in _c6_wifi_bb_init) */
     li      t0, 0x600A0000
-    li      t1, 0x00C00000
-    sw      t1, 0x014(t0)
-    li      t1, 0xF9BDE1FF
-    sw      t1, 0x450(t0)
+    li      t1, 0x00C00000; sw t1, 0x014(t0)
+    li      t1, 0xF9BDE1FF; sw t1, 0x450(t0)
     li      t0, 0x600A0800
-    li      t1, 0x00290501
-    sw      t1, 0x010(t0)
-    li      t1, 0x00FF0F64
-    sw      t1, 0x01C(t0)
-    li      t1, 0x08F208F6
-    sw      t1, 0x024(t0)
-    li      t1, 0x08EE08EE
-    sw      t1, 0x028(t0)
-    li      t1, 0x211C0000
-    sw      t1, 0x034(t0)
-    li      t1, 0x001312A0
-    sw      t1, 0x114(t0)
-    li      t1, 0x000000FC
-    sw      t1, 0x118(t0)
-    li      t1, 0x0439F306
-    sw      t1, 0x11C(t0)
-    li      t1, 0x01E57E00
-    sw      t1, 0x120(t0)
-    li      t1, 0x40000000
-    sw      t1, 0x138(t0)
-    li      t1, 0x000974F0
-    sw      t1, 0x158(t0)
-    li      t0, 0x600A7000
-    li      t1, 0x32004FE9
-    sw      t1, 0x02C(t0)
-    li      t1, 0x01E1E3E3
-    sw      t1, 0x04C(t0)
-    li      t1, 0x42407E7B
-    sw      t1, 0x050(t0)
-    li      t1, 0xF5780800
-    sw      t1, 0x05C(t0)
-    li      t1, 0x00081825
-    sw      t1, 0x064(t0)
-    li      t1, 0x00002A27
-    sw      t1, 0x06C(t0)
-    li      t1, 0x0082024C
-    sw      t1, 0x078(t0)
-    li      t1, 0xDAB8B13B
-    sw      t1, 0x094(t0)
-    li      t1, 0x00081825
-    sw      t1, 0x114(t0)
-    li      t1, 0xD20639FE
-    sw      t1, 0x128(t0)
-    li      t1, 0xDC9D84CA
-    sw      t1, 0x138(t0)
-    li      t1, 0x053BF9FC
-    sw      t1, 0x13C(t0)
-    li      t1, 0x06120008
-    sw      t1, 0x1D4(t0)
-    li      t0, 0x600A785C
-    li      t1, 0x00007D00
-    sw      t1, 0(t0)
-    li      t0, 0x600A7A18
-    li      t1, 0x09AC3350
-    sw      t1, 0(t0)
+    li      t1, 0x00290501; sw t1, 0x010(t0)
+    li      t1, 0x00FF0F64; sw t1, 0x01C(t0)
+    li      t1, 0x08F208F6; sw t1, 0x024(t0)
+    li      t1, 0x08EE08EE; sw t1, 0x028(t0)
+    li      t1, 0x211C0000; sw t1, 0x034(t0)
+    li      t1, 0x001312A0; sw t1, 0x114(t0)
+    li      t1, 0x000000FC; sw t1, 0x118(t0)
+    li      t1, 0x0439F306; sw t1, 0x11C(t0)
+    li      t1, 0x01E57E00; sw t1, 0x120(t0)
+    li      t1, 0x40000000; sw t1, 0x138(t0)
+    li      t1, 0x000974F0; sw t1, 0x158(t0)
 
     li      a0, 0
     li      t0, ROM_C6_PHY_BBPLL_CAL;  jalr t0
+    li      a0, 0
+    call    _c6_force_txrx_off
+    /* Enable Wi-Fi BB (phy_wifi_enable_set(1)) BEFORE PBUS_WORKMODE so slot 0x68
+     * (_c6_pbus_force_mode(0)) executes the 0x600A702C[23] RX-gain-latch strobe! */
+    li      t0, 0x600A981C
+    lw      t1, 0(t0); ori t1, t1, 2; sw t1, 0(t0)
     li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
     li      t0, ROM_C6_ENABLE_AGC;     jalr t0
     li      t0, ROM_C6_ENABLE_CCA;     jalr t0
     /* Restore default CCA threshold -65 dBm (0xBF) in case modem wasn't power-cycled */
     li      a0, 0
     li      a1, 0
-    li      t0, 0x40001210;            jalr t0
+    li      t0, ROM_C6_SET_CCA;        jalr t0
 
     /* ram_stop_tx_tone: disable TX tone generator & switch TX DAC mux back to BB (0x600A0414 |= 3) */
     li      t0, 0x600A0400
@@ -884,13 +1214,52 @@ hal_c6_phy_init:
     .globl hal_wifi_init
     .type hal_wifi_init, @function
 hal_wifi_init:
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    sw      s0, 8(sp)
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
     mv      s0, a0                          /* mac6 */
 
+    /* Remember whether shared PHY was already up (e.g. BLE-ON re-init after deinit) */
+    la      t0, g_c6_phy_up
+    lw      s1, 0(t0)
     call    hal_c6_phy_init
+    beqz    s1, .Lc6wi_wmac
 
+    /* Shared PHY stayed up (BLE active): reset ONLY Wi-Fi BB (RST_WIFIBB bit 8),
+     * re-init Wi-Fi BB regs atomically w.r.t. BLE ISR, re-enable phy_wifi_enable_set(1),
+     * AGC/CCA, and strobe 0x600A702C[23] RX-gain latch! */
+    li      s2, 0
+    la      t0, g_c6_ble_up
+    beqz    t0, .Lc6wi_bb_rst
+    lw      t0, 0(t0)
+    beqz    t0, .Lc6wi_bb_rst
+    csrrci  s2, mstatus, 8
+.Lc6wi_bb_rst:
+    li      t0, (C6_MODEM_SYSCON + C6_MSYS_RST_CONF)
+    lw      t1, 0(t0)
+    ori     t1, t1, 0x100                   /* bit 8 = RST_WIFIBB ONLY */
+    sw      t1, 0(t0)
+    fence   iorw, iorw
+    andi    t1, t1, -0x101
+    sw      t1, 0(t0)
+    fence   iorw, iorw
+    call    _c6_wifi_bb_init
+    li      t0, 0x600A981C
+    lw      t1, 0(t0); ori t1, t1, 2; sw t1, 0(t0)
+    beqz    s2, .Lc6wi_bb_done
+    andi    s2, s2, 8
+    csrs    mstatus, s2
+.Lc6wi_bb_done:
+    li      t0, ROM_C6_ENABLE_AGC;     jalr t0
+    li      t0, ROM_C6_ENABLE_CCA;     jalr t0
+    li      a0, 0; li a1, 0
+    li      t0, ROM_C6_SET_CCA;        jalr t0
+    li      t0, 0x600A0414; lw t1, 0(t0); ori t1, t1, 3; sw t1, 0(t0)
+    li      a0, 0; call _c6_pbus_force_mode
+
+.Lc6wi_wmac:
     /* 7. Wake ESP32-C6 WMAC & program full hal_init/mac_txrx_init/hal_he_init */
     mv      a0, s0
     call    hal_wifi_wmac_init
@@ -900,9 +1269,11 @@ hal_wifi_init:
     call    hal_wifi_set_channel
 
     li      a0, 0
-    lw      s0, 8(sp)
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
+    lw      s2, 16(sp)
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
     ret
     .size hal_wifi_init, .-hal_wifi_init
 
@@ -1242,6 +1613,8 @@ hal_wifi_wmac_init:
     sw      zero, 0(t1)
     la      t1, g_c6_last_bfl
     sw      zero, 0(t1)
+    la      t1, g_c6_tx_stall
+    sw      zero, 0(t1)
 
     /* C6 mac_txrx_init + hal_init (exact sequence from hal_mac.o) */
     li      t3, 0x600A4C8C
@@ -1377,21 +1750,42 @@ hal_wifi_poll_rx:
     add     t3, t3, t2                      /* desc ptr */
     fence   iorw, iorw
     lw      t4, 0(t3)                       /* ctrl word */
+    /* IMPORTANT: ESP32-C6 WMAC RX DMA sets bit 30 (EOF) while keeping bit 31 set;
+     * MUST test EOF (bit 30) BEFORE bit 31! */
     li      t5, (1 << 30)                   /* bit 30 (EOF) == 1 -> frame ready! */
     and     t5, t4, t5
     bnez    t5, .Lc6r_hit
+    bltz    t4, .Lc6r_hw                    /* bit 31 (owner) == 1 -> still owned by HW */
+    /* owner==0 && EOF==0: multi-descriptor fragment / error -> recycle immediately! */
+    li      t5, (0x80000000 | (C6_RX_BUF_SIZE << 14) | C6_RX_BUF_SIZE)
+    sw      t5, 0(t3)
+    fence   iorw, iorw
+.Lc6r_hw:
     addi    t1, t1, 1
     andi    t1, t1, (C6_RX_DESC_CNT - 1)
     addi    a5, a5, -1
     bnez    a5, .Lc6r_scan
 
-    /* Check if WMAC RX DMA stalled on buffer-full (WDEVRX_BUF_FULLCNT changed) -> recover ring! */
+    /* Check if WMAC RX DMA stalled (WDEVRX_BUF_FULLCNT delta OR RX_NEXT == 0) -> recover ring! */
     li      t2, 0x600A4360
     lw      t3, 0(t2)
     la      t4, g_c6_last_bfl
     lw      t5, 0(t4)
-    beq     t3, t5, .Lc6r_none
+    bne     t3, t5, .Lc6r_bfl_upd
+    li      t2, C6_WMAC_BASE
+    lw      t3, C6_WMAC_RX_NEXT(t2)
+    bnez    t3, .Lc6r_none
+    j       .Lc6r_rec_ring
+.Lc6r_bfl_upd:
     sw      t3, 0(t4)
+.Lc6r_rec_ring:
+    /* Pause RX_ENABLE before rewriting descriptors & RX_BASE, then reload & wait bit 0 clear */
+    li      t2, C6_WMAC_BASE
+    lw      t3, C6_WMAC_RX_CTRL(t2)
+    li      t4, 0x7FFFFFFF
+    and     t3, t3, t4
+    sw      t3, C6_WMAC_RX_CTRL(t2)
+    fence   iorw, iorw
     la      t2, g_c6_rx_desc
     li      t3, C6_RX_DESC_CNT
     li      t4, (0x80000000 | (C6_RX_BUF_SIZE << 14) | C6_RX_BUF_SIZE)
@@ -1407,6 +1801,13 @@ hal_wifi_poll_rx:
     sw      t3, C6_WMAC_RX_BASE(t2)
     li      t3, 0x80000001
     sw      t3, C6_WMAC_RX_CTRL(t2)
+    li      t4, 4096
+.Lc6r_rec_wt:
+    lw      t3, C6_WMAC_RX_CTRL(t2)
+    andi    t3, t3, 1
+    beqz    t3, .Lc6r_none
+    addi    t4, t4, -1
+    bnez    t4, .Lc6r_rec_wt
     j       .Lc6r_none
 
 .Lc6r_hit:
@@ -1594,8 +1995,12 @@ hal_wifi_tx_raw:
 
 /* ============================================================================
  * void hal_wifi_recover(void)
- *   Full WMAC soft-reset + restore MAC/BSSID + retune channel/BB/CCA without
- *   dropping STA association or IP (called on persistent TXQ0 or RX silence).
+ *   Full Wi-Fi BB + (BLE-off FE/PBUS) + WMAC recovery without dropping STA
+ *   association or IP:
+ *   1. TXQ0 abort + WMAC quiesce + disable AGC & phy_wifi_enable_set(0).
+ *   2. When BLE off: force_txrx_off(1) + pbus_clear_reg + fe_txrx_reset.
+ *   3. Pulse RST_WIFIBB (bit 8, BLE-safe!) + _c6_wifi_bb_init + phy_wifi_enable_set(1).
+ *   4. Re-init WMAC + restore BSSID + retune channel + restore AGC/CCA/DAC/RX-latch.
  * ============================================================================ */
     .section .text.hal_wifi_recover, "ax", @progbits
     .globl hal_wifi_recover
@@ -1604,8 +2009,52 @@ hal_wifi_recover:
     la      t0, g_c6_wifi_up
     lw      t0, 0(t0)
     beqz    t0, .Lc6rec_ret
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)                      /* BLE active flag */
+    sw      s1, 20(sp)                      /* saved mstatus */
+
+    call    _c6_txq0_abort
+    call    _c6_mac_quiesce
+    li      t0, 0x600A981C
+    lw      t1, 0(t0); andi t1, t1, -3; sw t1, 0(t0)
+    li      t0, ROM_C6_DISABLE_AGC;    jalr t0
+
+    li      s0, 0
+    li      s1, 0
+    la      t0, g_c6_ble_up
+    beqz    t0, .Lc6rec_ble_off
+    lw      s0, 0(t0)
+    bnez    s0, .Lc6rec_ble_on
+.Lc6rec_ble_off:
+    li      a0, 1
+    call    _c6_force_txrx_off
+    call    _c6_pbus_clear_reg
+    li      t0, ROM_C6_FE_TXRX_RESET;  jalr t0
+    j       .Lc6rec_bb
+.Lc6rec_ble_on:
+    csrrci  s1, mstatus, 8
+.Lc6rec_bb:
+    /* Pulse RST_WIFIBB (0x600A9810 bit 8 ONLY — safe when BLE is ON) */
+    li      t0, (C6_MODEM_SYSCON + C6_MSYS_RST_CONF)
+    lw      t1, 0(t0)
+    ori     t1, t1, 0x100
+    sw      t1, 0(t0)
+    fence   iorw, iorw
+    andi    t1, t1, -0x101
+    sw      t1, 0(t0)
+    fence   iorw, iorw
+    call    _c6_wifi_bb_init
+    li      t0, 0x600A981C
+    lw      t1, 0(t0); ori t1, t1, 2; sw t1, 0(t0)
+    bnez    s0, .Lc6rec_ble_unmask
+    li      a0, 0
+    call    _c6_force_txrx_off
+    j       .Lc6rec_wmac
+.Lc6rec_ble_unmask:
+    andi    s1, s1, 8
+    csrs    mstatus, s1
+.Lc6rec_wmac:
     la      a0, g_c6_mac
     call    hal_wifi_wmac_init
     la      t0, g_c6_bssid_set
@@ -1618,19 +2067,34 @@ hal_wifi_recover:
     bnez    a0, 2f
     li      a0, 1
 2:  call    hal_wifi_set_channel
+    bnez    s0, .Lc6rec_pbus_ble
     li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
+    j       .Lc6rec_fin
+.Lc6rec_pbus_ble:
+    li      a0, 0
+    call    _c6_pbus_force_mode
+.Lc6rec_fin:
     li      t0, ROM_C6_ENABLE_AGC;     jalr t0
     li      t0, ROM_C6_ENABLE_CCA;     jalr t0
-    li      a0, 0; li a1, 0; li t0, 0x40001210; jalr t0
+    li      a0, 0; li a1, 0; li t0, ROM_C6_SET_CCA; jalr t0
     li      t0, 0x600A0414; lw t1, 0(t0); ori t1, t1, 3; sw t1, 0(t0)
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
+    la      t0, g_c6_tx_stall
+    sw      zero, 0(t0)
+
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
 .Lc6rec_ret:
     ret
     .size hal_wifi_recover, .-hal_wifi_recover
 
 /* ============================================================================
  * void hal_wifi_deinit(void)
+ *   Cleanly quiesces TXQ0 & WMAC, zeroes WMAC coex PTI so BLE is never starved,
+ *   clears BSSID/interrupts/phy_wifi_enable_set(0), and when BLE is inactive runs
+ *   full phy_close_rf_ shutdown so a subsequent hal_wifi_init() does a clean cold
+ *   bringup. Safe to call repeatedly (idempotent).
  * ============================================================================ */
     .section .text.hal_wifi_deinit, "ax", @progbits
     .globl hal_wifi_deinit
@@ -1638,19 +2102,58 @@ hal_wifi_recover:
 hal_wifi_deinit:
     addi    sp, sp, -16
     sw      ra, 12(sp)
+
+    la      t0, g_c6_wifi_up
+    lw      t0, 0(t0)
+    beqz    t0, .Lc6d_chk_phy
+
+    call    _c6_txq0_abort
+    call    _c6_mac_quiesce
     li      t0, C6_WMAC_BASE
     lw      t1, C6_WMAC_RX_CTRL(t0)
     li      t2, 0x7FFFFFFF                  /* hal_mac_rx_disable: clear bit 31 */
     and     t1, t1, t2
     sw      t1, C6_WMAC_RX_CTRL(t0)
-    /* Do not close shared 2.4 GHz PA if BLE is still active! */
+    li      t3, 0x600A4308                  /* WMAC RX DMA stop/flush */
+    lw      t1, 0(t3); ori t1, t1, 1; sw t1, 0(t3)
+    /* Zero WMAC coex PTI so idle Wi-Fi cannot starve BLE slots */
+    li      t3, 0x600A4DD8
+    lw      t1, 0(t3); andi t1, t1, -16; sw t1, 0(t3)
+    li      t3, 0x600A42FC
+    lw      t1, 0(t3); andi t1, t1, -256; sw t1, 0(t3)
+    /* Mask & clear WMAC IRQs + clear BSSID0 */
+    li      t3, (C6_WMAC_BASE + C6_WMAC_INT_EN);  sw zero, 0(t3)
+    li      t3, (C6_WMAC_BASE + C6_WMAC_INT_CLR); li t1, -1; sw t1, 0(t3)
+    sw      zero, C6_WMAC_BSSID0_LO(t0)
+    sw      zero, C6_WMAC_BSSID0_HI(t0)
+    la      t1, g_c6_bssid_set; sw zero, 0(t1)
+    la      t1, g_c6_tx_stall;  sw zero, 0(t1)
+    /* phy_wifi_enable_set(0) */
+    li      t3, 0x600A981C
+    lw      t1, 0(t3); andi t1, t1, -3; sw t1, 0(t3)
+
+.Lc6d_chk_phy:
+    /* Do not close shared 2.4 GHz RF/PA if BLE is still active or PHY already down! */
     la      t0, g_c6_ble_up
-    beqz    t0, .Lc6d_close_pa
+    beqz    t0, .Lc6d_chk_up
     lw      t0, 0(t0)
     bnez    t0, .Lc6d_skip_pa
-.Lc6d_close_pa:
-    li      t0, ROM_C6_PHY_CLOSE_PA
-    jalr    t0
+.Lc6d_chk_up:
+    la      t0, g_c6_phy_up
+    lw      t0, 0(t0)
+    beqz    t0, .Lc6d_skip_pa
+    /* Full phy_close_rf_ sequence (libphy.a) */
+    li      t0, 0x600A00C0
+    lw      t1, 0(t0); li t2, 0x04000000; or t1, t1, t2; sw t1, 0(t0)
+    li      a0, 2; li t0, ROM_C6_ETS_DELAY_US; jalr t0
+    li      a0, 1; call _c6_force_txrx_off
+    li      t0, ROM_C6_DISABLE_AGC;    jalr t0
+    li      t0, ROM_C6_PHY_CLOSE_PA;   jalr t0
+    li      a0, 0x67; li a1, 1; li a2, 2; li a3, 6
+    li      t0, ROM_C6_CHIP_I2C_WR;    jalr t0
+    li      t0, 0x600B0154
+    lw      t1, 0(t0); li t2, 0x0FFFFFFF; and t1, t1, t2; sw t1, 0(t0)
+    li      a0, 1; li t0, ROM_C6_PHY_BBPLL_CAL; jalr t0
     la      t0, g_c6_phy_up
     sw      zero, 0(t0)
 .Lc6d_skip_pa:

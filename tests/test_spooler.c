@@ -1,0 +1,1157 @@
+/* ============================================================================
+ * Unified Freestanding C MCSP v2.1 Spooler Test Suite (ARM / RV32 / Xtensa)
+ * Covers full acceptance matrix T01..T09 + all 7 items from MCSP v2.0 review:
+ *   T01: Normative wire codec, strict validation & RFC v2.1 hex test vectors
+ *   T02: Long DM (132/148/164/180B), 2-part FRAG_DATA, drop/retry & reboot reset
+ *   T03: Page loss/retry with new req_tag, snapshot isolation & late resp vs STATUS
+ *   T04: Unified seq_id, 2-zone HISTORY_GAP (bit7), gap #2 & cursor isolation
+ *   T05: 33rd DM (SeenTable vs DeliveredRing) & msgq[32] live priority/eviction
+ *   T06: Power-fail NOR commit (torn write before magic) & cursor_flash drain
+ *   T07: NO_KEY deferred recovery, read-only spooler_acl & strict 72h TTL
+ *   T08: Pure archived ingest (no CLI/ACK/PATH), DM attempt dedup & 2x same text
+ *   T09: Partition guard, CLI commands & exact Semtech SX1262 airtime parity
+ * ============================================================================ */
+#include "test_harness.h"
+#include "mc_core.h"
+#include "mc_comp.h"
+#include "mc_spooler.h"
+
+extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
+extern u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *pub32, u8 *secret32);
+extern u32  mc_encrypt_then_mac(const u8 *secret32, u8 *dst, const u8 *src, u32 src_len);
+extern i32  mc_mac_then_decrypt(const u8 *secret32, u8 *dst, const u8 *src, u32 src_len);
+extern u32  mc_companion_rx_packet(NodeState *node, const Packet *pkt,
+                                   u8 *out_push_frame, Packet *out_ack_pkt);
+extern u32  mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
+                                     Packet *out_reply_pkt, Packet *out_ack_pkt);
+extern u32  mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+extern u32  mc_radio_airtime_ms(const RadioParams *cfg, u32 pkt_len);
+extern u32  mc_companion_pop_msg(u8 *out_body);
+extern void mc_companion_init_channels(void);
+extern u32  mc_mesh_route_rx(NodeState *node, Packet *pkt);
+
+/* ============================================================================
+ * RAM-backed NOR Flash Mock with Power-Fail Fault Injection (64 KiB = 16x4K)
+ * ============================================================================ */
+#define MOCK_FLASH_BASE  0x100000u
+#define MOCK_FLASH_SIZE  (16u * 4096u)
+
+typedef struct {
+    u8  mem[MOCK_FLASH_SIZE];
+    u32 fail_write_countdown; /* >0: fail when hits 1 (simulates power loss) */
+    u32 erase_count;
+} MockFlash;
+
+static MockFlash g_mflash;
+
+static u32 mf_read(void *ctx, u32 addr, u8 *out, u32 len) {
+    MockFlash *mf = (MockFlash *)ctx;
+    if (addr < MOCK_FLASH_BASE || addr + len > MOCK_FLASH_BASE + MOCK_FLASH_SIZE) return 0u;
+    memcpy(out, mf->mem + (addr - MOCK_FLASH_BASE), len);
+    return 1u;
+}
+
+static u32 mf_write(void *ctx, u32 addr, const u8 *data, u32 len) {
+    MockFlash *mf = (MockFlash *)ctx;
+    if (addr < MOCK_FLASH_BASE || addr + len > MOCK_FLASH_BASE + MOCK_FLASH_SIZE) return 0u;
+    if (mf->fail_write_countdown > 0u) {
+        mf->fail_write_countdown--;
+        if (mf->fail_write_countdown == 0u) return 0u; /* torn write! */
+    }
+    u32 off = addr - MOCK_FLASH_BASE;
+    /* NOR semantics: bits only clear 1 -> 0 */
+    for (u32 i = 0u; i < len; i++) mf->mem[off + i] &= data[i];
+    return 1u;
+}
+
+static u32 mf_erase(void *ctx, u32 addr) {
+    MockFlash *mf = (MockFlash *)ctx;
+    if (addr < MOCK_FLASH_BASE || addr + 4096u > MOCK_FLASH_BASE + MOCK_FLASH_SIZE) return 0u;
+    if ((addr & 4095u) != 0u) return 0u;
+    memset(mf->mem + (addr - MOCK_FLASH_BASE), 0xFF, 4096u);
+    mf->erase_count++;
+    return 1u;
+}
+
+static void mf_reset(void) {
+    memset(g_mflash.mem, 0xFF, sizeof(g_mflash.mem));
+    g_mflash.fail_write_countdown = 0u;
+    g_mflash.erase_count = 0u;
+}
+
+static SpoolFlashOps mf_ops(void) {
+    SpoolFlashOps ops = { mf_read, mf_write, mf_erase, &g_mflash };
+    return ops;
+}
+
+/* ============================================================================
+ * Test Identities & Helpers
+ * ============================================================================ */
+static NodeState g_alice, g_bob, g_spooler, g_comp;
+
+static void make_node(NodeState *n, u8 seed_byte, u8 role) {
+    memset(n, 0, sizeof(*n));
+    u8 seed[32];
+    for (u32 i = 0u; i < 32u; i++) seed[i] = (u8)(seed_byte + i * 7u);
+    mc_ed25519_from_seed(seed, n->prv_key, n->pub_key);
+    n->role = role;
+    n->max_hops = 16u;
+    n->rtc_sec = 1765584000u;
+    n->uptime_ms = 50000u;
+}
+
+static void reset_companion_state(void) {
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    memset(g_msgq_slots, 0, sizeof(g_msgq_slots));
+    memset(g_msgq_meta, 0, sizeof(g_msgq_meta));
+    g_comp_contact_cnt = 0u;
+    memset(g_comp_contacts, 0, sizeof(g_comp_contacts));
+    g_comp_app_ver = 3u;
+    g_comp_pending_login = 0u;
+    g_comp_pending_status = 0u;
+    g_comp_pending_telem = 0u;
+    g_comp_ch_inited = 0u;
+    mc_companion_init_channels();
+    mc_mcsp_client_init(&g_mcsp_client);
+}
+
+static void add_contact(const NodeState *peer, const char *name) {
+    CompContact *c = &g_comp_contacts[g_comp_contact_cnt++];
+    memset(c, 0, sizeof(*c));
+    memcpy(c->pub_key, peer->pub_key, 32u);
+    u32 nlen = 0u;
+    while (name[nlen] && nlen < 31u) { c->name[nlen] = (u8)name[nlen]; nlen++; }
+    c->type = peer->role;
+    c->out_path_len = OUT_PATH_UNKNOWN;
+}
+
+static void build_dm_pkt(const NodeState *sender, const NodeState *receiver,
+                         u32 ts, u8 txt_type, u8 attempt,
+                         const u8 *text, u32 text_len, Packet *out) {
+    u8 secret[32], plain[184];
+    mc_ed25519_key_exchange(sender->prv_key, receiver->pub_key, secret);
+    mc_wr_le32(plain, ts);
+    plain[4] = (u8)((txt_type << 2) | (attempt & 3u));
+    memcpy(plain + 5u, text, text_len);
+    memset(out, 0, sizeof(*out));
+    out->header = (u8)((MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    out->payload[0] = receiver->pub_key[0];
+    out->payload[1] = sender->pub_key[0];
+    u32 elen = mc_encrypt_then_mac(secret, out->payload + 2u, plain, 5u + text_len);
+    out->payload_len = (u16)(elen + 2u);
+}
+
+static void build_grp_pkt(u32 ch_idx, u32 ts, const u8 *text, u32 text_len, Packet *out) {
+    const CompChannel *ch = &g_comp_channels[ch_idx];
+    u8 plain[184];
+    mc_wr_le32(plain, ts);
+    plain[4] = 0u;
+    memcpy(plain + 5u, text, text_len);
+    memset(out, 0, sizeof(*out));
+    out->header = (u8)((MC_PT_GRP_TXT << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD);
+    out->payload[0] = ch->hash;
+    u32 elen = mc_encrypt_then_mac(ch->secret, out->payload + 1u, plain, 5u + text_len);
+    out->payload_len = (u16)(elen + 1u);
+}
+
+static u32 mount_fresh_spooler(u32 epoch, u16 boot_gen) {
+    mf_reset();
+    mc_spool_server_init(&g_spool_server);
+    SpoolFlashOps ops = mf_ops();
+    u32 ok = mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE,
+                                   30u, epoch, boot_gen);
+    g_spool_server.enabled = 1u;
+    mc_spool_acl_add(&g_spool_server, g_comp.pub_key);
+    return ok;
+}
+
+/* ============================================================================
+ * T01: Normative Codec, Strict Rejections & Exact RFC v2.1 Hex Test Vectors
+ * ============================================================================ */
+static void test_t01_codec_and_vectors(void) {
+    /* Vector 1: MCSP_REQ_PAGE (26 B -> 32 B AES padded) */
+    static const u8 exp_req[26] = {
+        0xA1,0xB2,0xC3,0xD4, 0x0A,0x02,0x03,0x14, 0x42,0x00,0x01,0x00, 0x44,0x33,0x22,0x11,
+        0x64,0x00,0x00,0x00, 0x01,0x02,0x00,0x00, 0x11,0x9C
+    };
+    McspReqPage req;
+    memset(&req, 0, sizeof(req));
+    req.req_tag   = 0xD4C3B2A1u;
+    req.op        = REQ_TYPE_MCSP_PAGE;
+    req.ver       = MCSP_PROTO_VER;
+    req.flags     = MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP;
+    req.max_items = 20u;
+    req.sess_id   = 0x0042u;
+    req.page_seq  = 1u;
+    req.epoch_id  = 0x11223344u;
+    req.after_seq = 100u;
+    req.sub_ver   = 1u;
+    req.ch_cnt    = 2u;
+    req.ch_hashes[0] = 0x11u;
+    req.ch_hashes[1] = 0x9Cu;
+
+    u8 buf[64];
+    memset(buf, 0, sizeof(buf));
+    u32 n = mc_mcsp_encode_req(&req, buf, sizeof(buf));
+    CHECK_EQ(n, 26u, "t01_req_len");
+    CHECK_MEM(buf, exp_req, 26u, "t01_req_vec");
+
+    McspReqPage dec;
+    CHECK_EQ(mc_mcsp_decode_req(buf, 32u, &dec), 1u, "t01_req_dec_padded");
+    CHECK_EQ(dec.after_seq, 100u, "t01_req_after");
+    CHECK_EQ(dec.ch_cnt, 2u, "t01_req_chcnt");
+
+    /* Strict rejection checks */
+    buf[30] = 0xFFu; /* non-zero byte in AES padding -> reject */
+    CHECK_EQ(mc_mcsp_decode_req(buf, 32u, &dec), 0u, "t01_reject_nonzero_pad");
+    buf[30] = 0x00u;
+    buf[5] = 3u; /* unknown version -> reject */
+    CHECK_EQ(mc_mcsp_decode_req(buf, 32u, &dec), 0u, "t01_reject_ver");
+    buf[5] = 2u;
+    buf[6] |= 0x08u; /* reserved flag bit -> reject */
+    CHECK_EQ(mc_mcsp_decode_req(buf, 32u, &dec), 0u, "t01_reject_rsv_flag");
+    buf[6] = 0x03u;
+    buf[7] = 0u; /* max_items == 0 -> reject */
+    CHECK_EQ(mc_mcsp_decode_req(buf, 32u, &dec), 0u, "t01_reject_zero_items");
+    buf[7] = 20u;
+    buf[21] = 17u; /* ch_cnt == 17 (>16) -> reject */
+    CHECK_EQ(mc_mcsp_decode_req(buf, 48u, &dec), 0u, "t01_reject_17_ch");
+
+    /* 0 channels and 16 channels both valid */
+    memset(buf, 0, sizeof(buf));
+    req.ch_cnt = 0u;
+    CHECK_EQ(mc_mcsp_encode_req(&req, buf, sizeof(buf)), 24u, "t01_0ch_enc");
+    CHECK_EQ(mc_mcsp_decode_req(buf, 32u, &dec), 1u, "t01_0ch_dec");
+    memset(buf, 0, sizeof(buf));
+    req.ch_cnt = 16u;
+    CHECK_EQ(mc_mcsp_encode_req(&req, buf, sizeof(buf)), 40u, "t01_16ch_enc");
+    CHECK_EQ(mc_mcsp_decode_req(buf, 48u, &dec), 1u, "t01_16ch_dec");
+
+    /* Vector 2: MCSP_PAGE_ACK (16 B exact) */
+    static const u8 exp_ack[16] = {
+        0xE5,0xF6,0x07,0x18, 0x0C,0x02,0x01,0x00, 0x42,0x00,0x01,0x00, 0x68,0x00,0x00,0x00
+    };
+    McspPageAck ack = { 0x1807F6E5u, REQ_TYPE_MCSP_ACK, 2u, MCSP_ACK_FLAG_DONE, 0u, 0x0042u, 1u, 104u };
+    CHECK_EQ(mc_mcsp_encode_ack(&ack, buf, sizeof(buf)), 16u, "t01_ack_len");
+    CHECK_MEM(buf, exp_ack, 16u, "t01_ack_vec");
+
+    /* Vector 3: Flash Record synthetic CRC-32 = 0xAECC1176 */
+    static const u8 flash_vec[28] = {
+        0x65,0x00,0x00,0x00, 0x80,0xAC,0x3C,0x69, 0x03,0x00,0x02,0x01,
+        0x02,0x7E,0xA1,0x04, 0x01,0x02,0x03,0x04, 0x05,0x06,0x07,0x08,
+        0x7E,0xA1,0x12,0x34
+    };
+    CHECK_EQ(mc_spool_crc32(flash_vec, 28u), 0xAECC1176u, "t01_flash_crc32");
+
+    /* 67B channel payload aligns to 32 + 68 = 100 B */
+    CHECK_EQ(mc_spool_record_aligned_size(67u), 100u, "t01_align_67b");
+    CHECK_EQ(mc_spool_record_aligned_size(68u), 100u, "t01_align_68b");
+    t_pass("T01_codec_strict_and_hex_vectors");
+}
+
+/* ============================================================================
+ * T02: Long DM (132, 148, 164, 180B), 2-Part Fragmentation, Drop & Spooler Reboot
+ * ============================================================================ */
+static void test_t02_long_dm_fragmentation(void) {
+    CHECK_EQ(mount_fresh_spooler(0x2000u, 1u), 1u, "t02_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+
+    /* Build 4 DMs with raw_payload = 132 (120B), 148 (136B), 164 (140B), 180 (156B) */
+    const u32 lens[4] = { 120u, 136u, 140u, 156u };
+    const u32 exp_raw[4] = { 132u, 148u, 164u, 180u };
+    u8 txt[160];
+    for (u32 k = 0u; k < 4u; k++) {
+        for (u32 i = 0u; i < lens[k]; i++) txt[i] = (u8)('A' + ((i + k) & 15u));
+        Packet dm;
+        build_dm_pkt(&g_alice, &g_comp, 1765584100u + k, MC_TXT_TYPE_PLAIN, 0u, txt, lens[k], &dm);
+        CHECK_EQ((u32)dm.payload_len, exp_raw[k], "t02_dm_raw_len");
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm, 1765584100u + k, 2u), k + 1u, "t02_arch");
+    }
+
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key,
+                                 MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0010u);
+
+    u8 req_p[64], resp_p[MCSP_PLAIN_MAX];
+    u32 tag = 0x1000u;
+
+    /* Page 1: 132B unfragmented */
+    u32 rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    u32 rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 1000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t02_132_ok");
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 1000u);
+    CHECK_EQ(g_msgq_count, 1u, "t02_q1");
+
+    /* Page 2: 148B unfragmented (exact max unfragmented fit = 176B!) */
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 2000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(rs_len, 176u, "t02_148_exact_176");
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t02_148_ok");
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 2000u);
+    CHECK_EQ(g_msgq_count, 2u, "t02_q2");
+
+    /* Page 3: 164B -> FRAG 1 (146B), NO entry in msgq yet! */
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 3000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_FRAG_DATA, "t02_164_frag1");
+    CHECK_EQ(rs_len, 176u, "t02_frag1_176");
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 3000u);
+    CHECK_EQ(g_msgq_count, 2u, "t02_no_partial_in_msgq");
+    CHECK_EQ(g_mcsp_client.frag.valid, 1u, "t02_frag_active");
+
+    /* Simulate DROP of FRAG 2, then RETRY with fresh req_tag -> succeeds! */
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    (void)mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 3500u, resp_p, sizeof(resp_p));
+    /* Dropped! Retry with new req_tag */
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 1u, req_p, sizeof(req_p));
+    rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 4000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_FRAG_DATA, "t02_164_frag2");
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 4000u);
+    CHECK_EQ(g_msgq_count, 3u, "t02_164_delivered");
+    CHECK_EQ(g_mcsp_client.frag.valid, 0u, "t02_frag_cleared");
+
+    /* Page 4: 180B -> FRAG 1, then simulate Spooler REBOOT (clears sessions) -> explicit rejection! */
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 5000u, resp_p, sizeof(resp_p));
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 5000u);
+    CHECK_EQ(g_mcsp_client.frag.valid, 1u, "t02_180_frag1_ok");
+
+    /* Wipe server sessions (simulating reboot without session state) */
+    memset(g_spool_server.sessions, 0, sizeof(g_spool_server.sessions));
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 6000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_STALE_EPOCH, "t02_reboot_rejects_resume");
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 6000u);
+    CHECK_EQ(g_mcsp_client.frag.valid, 0u, "t02_client_resets_frag");
+
+    /* Fresh fetch from confirmed cursor (#3) now delivers 180B in 2 clean fragments! */
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 6500u, resp_p, sizeof(resp_p));
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 6500u);
+    rq_len = mc_mcsp_client_build_next_req(&g_mcsp_client, ++tag, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+    rs_len = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rq_len, 1765584200u, 2u, 7000u, resp_p, sizeof(resp_p));
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rs_len, 7000u);
+    CHECK_EQ(g_msgq_count, 4u, "t02_180_delivered");
+    t_pass("T02_long_dm_fragmentation_and_reboot");
+}
+
+/* ============================================================================
+ * T03: Snapshot Isolation, Stale ACK & Late MCSP Response vs Phone STATUS
+ * ============================================================================ */
+static void test_t03_retry_snapshot_and_late_resp(void) {
+    CHECK_EQ(mount_fresh_spooler(0x3000u, 1u), 1u, "t03_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    add_contact(&g_spooler, "Spooler");
+
+    Packet dm;
+    build_dm_pkt(&g_alice, &g_comp, 1765584300u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"msg1", 4u, &dm);
+    mc_spool_archive_pkt(&g_spool_server, &dm, 1765584300u, 2u);
+
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0077u);
+    u8 req_a[64], req_b[64], resp_a[MCSP_PLAIN_MAX], resp_b[MCSP_PLAIN_MAX];
+
+    /* Send A (delayed in flight), then archive msg2 AFTER snapshot started */
+    u32 len_a = mc_mcsp_client_build_next_req(&g_mcsp_client, 0xAAAA0001u, 20u, 0u, req_a, sizeof(req_a));
+    u32 rlen_a = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_a, len_a, 1765584310u, 2u, 1000u, resp_a, sizeof(resp_a));
+    build_dm_pkt(&g_alice, &g_comp, 1765584320u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"msg2_post_snap", 14u, &dm);
+    mc_spool_archive_pkt(&g_spool_server, &dm, 1765584320u, 2u);
+
+    /* Retry B with fresh req_tag keeps exact snapshot_head = 1 (does NOT skip msg2!) */
+    u32 len_b = mc_mcsp_client_build_next_req(&g_mcsp_client, 0xBBBB0002u, 20u, 1u, req_b, sizeof(req_b));
+    u32 rlen_b = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_b, len_b, 1765584325u, 2u, 1500u, resp_b, sizeof(resp_b));
+    McspRespHdr hb;
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_b, rlen_b, &hb), 1u, "t03_dec_b");
+    CHECK_EQ(hb.scan_end_seq, 1u, "t03_snapshot_preserved");
+    CHECK_EQ(hb.snap_rem, 0u, "t03_snap_done");
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_b, rlen_b, 1500u);
+    CHECK_EQ(g_mcsp_client.active, 0u, "t03_session_closed");
+
+    /* Now phone sends STATUS to the SAME node (g_spooler) -> g_comp_pending_status set */
+    g_comp_pending_status = mc_rd_le32(g_spooler.pub_key);
+
+    /* Delayed response A arrives wrapped in encrypted MC_PT_RESPONSE! */
+    u8 sec[32];
+    mc_ed25519_key_exchange(g_spooler.prv_key, g_comp.pub_key, sec);
+    Packet late_pkt;
+    memset(&late_pkt, 0, sizeof(late_pkt));
+    late_pkt.header = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    late_pkt.payload[0] = g_comp.pub_key[0];
+    late_pkt.payload[1] = g_spooler.pub_key[0];
+    u32 elen = mc_encrypt_then_mac(sec, late_pkt.payload + 2u, resp_a, rlen_a);
+    late_pkt.payload_len = (u16)(elen + 2u);
+
+    u8 push[200];
+    Packet ack_out;
+    u32 pushed = mc_companion_rx_packet(&g_comp, &late_pkt, push, &ack_out);
+    CHECK_EQ(pushed, 0u, "t03_late_resp_not_pushed_as_status");
+    CHECK_EQ(g_comp_pending_status, mc_rd_le32(g_spooler.pub_key), "t03_phone_status_preserved");
+
+    /* New session fetches msg2 cleanly! */
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0078u);
+    u32 len_c = mc_mcsp_client_build_next_req(&g_mcsp_client, 0xCCCC0003u, 20u, 0u, req_b, sizeof(req_b));
+    u32 rlen_c = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_b, len_c, 1765584330u, 2u, 2000u, resp_b, sizeof(resp_b));
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_b, rlen_c, 2000u);
+    CHECK_EQ(g_msgq_count, 2u, "t03_msg2_fetched");
+    t_pass("T03_snapshot_retry_and_late_resp_vs_phone");
+}
+
+/* ============================================================================
+ * T04: Unified seq_id, Independent 2-Zone HISTORY_GAP & Missing #2 Among 1,3,4
+ * ============================================================================ */
+static void test_t04_two_zone_history_gap_and_hole(void) {
+    CHECK_EQ(mount_fresh_spooler(0x4000u, 1u), 1u, "t04_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+
+    /* Archive 1 DM (seq=1), then flood GRP zone so GRP wraps and evicts older GRP records */
+    Packet dm, grp;
+    build_dm_pkt(&g_alice, &g_comp, 1765584400u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"dm_seq1", 7u, &dm);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm, 1765584400u, 2u), 1u, "t04_dm1");
+
+    u8 ch_text[72];
+    memset(ch_text, 'X', sizeof(ch_text));
+    /* 11 GRP sectors * ~35 records/sector ~ 385 -> write 430 GRP msgs to force wrap! */
+    for (u32 i = 0u; i < 430u; i++) {
+        ch_text[0] = (u8)('A' + (i & 15u));
+        build_grp_pkt(0u, 1765584401u + i, ch_text, 64u, &grp);
+        mc_spool_archive_pkt(&g_spool_server, &grp, 1765584401u + i, 2u);
+    }
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq, 0u, "t04_dm_not_evicted");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_GRP].max_evicted_seq > 0u, 1u, "t04_grp_evicted");
+
+    /* Query BOTH zones with after_seq=0 & non-matching channel -> EMPTY + HISTORY_GAP (0x81)! */
+    u8 req_p[64], resp_p[MCSP_PLAIN_MAX];
+    McspReqPage rq;
+    memset(&rq, 0, sizeof(rq));
+    rq.req_tag = 0x55551111u; rq.op = REQ_TYPE_MCSP_PAGE; rq.ver = 2u;
+    rq.flags = MCSP_FLAG_ZONE_GRP; rq.max_items = 10u; rq.sess_id = 9u; rq.page_seq = 1u;
+    rq.epoch_id = 0x4000u; rq.after_seq = 0u; rq.ch_cnt = 1u; rq.ch_hashes[0] = 0xFEu;
+    u32 rql = mc_mcsp_encode_req(&rq, req_p, sizeof(req_p));
+    u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765585000u, 2u, 1000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(rsl, 22u, "t04_empty_gap_len");
+    CHECK_EQ(resp_p[6], (u8)(MCSP_STATUS_EMPTY | MCSP_STATUS_HISTORY_GAP), "t04_empty_has_gap_bit");
+
+    /* Query DM-only zone -> NO HISTORY_GAP because DM zone was NOT evicted! */
+    rq.flags = MCSP_FLAG_ZONE_DM; rq.ch_cnt = 0u; rq.sess_id = 10u;
+    rql = mc_mcsp_encode_req(&rq, req_p, sizeof(req_p));
+    rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765585000u, 2u, 2000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6], MCSP_STATUS_OK_DATA, "t04_dm_clean_no_gap");
+
+    /* Missing #2 when client heard #1, #3, #4 live: cursor starts at 0 -> #2 is delivered! */
+    CHECK_EQ(mount_fresh_spooler(0x4100u, 1u), 1u, "t04_mount2");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    Packet dms[4];
+    for (u32 k = 0u; k < 4u; k++) {
+        u8 msg[6] = { 'h','o','l','e',(u8)('1' + k), 0 };
+        build_dm_pkt(&g_alice, &g_comp, 1765585100u + k, MC_TXT_TYPE_PLAIN, 0u, msg, 5u, &dms[k]);
+        mc_spool_archive_pkt(&g_spool_server, &dms[k], 1765585100u + k, 2u);
+        if (k != 1u) { /* client heard #1, #3, #4 live, missed #2! */
+            u8 push[64]; Packet ack;
+            mc_companion_rx_packet(&g_comp, &dms[k], push, &ack);
+        }
+    }
+    CHECK_EQ(g_msgq_count, 3u, "t04_live_134");
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0011u);
+    for (u32 step = 0u; step < 3u && g_mcsp_client.active; step++) {
+        rql = mc_mcsp_client_build_next_req(&g_mcsp_client, 0x4400u + step, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+        rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765585200u, 2u, 3000u + step, resp_p, sizeof(resp_p));
+        mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 3000u + step);
+    }
+    /* Exactly 1 new message (#2) added; #1,#3,#4 deduplicated via DeliveredRing! */
+    CHECK_EQ(g_msgq_count, 4u, "t04_hole2_recovered_no_dups");
+    t_pass("T04_two_zone_history_gap_and_hole2");
+}
+
+/* ============================================================================
+ * T05: The 33rd DM Bug Fix & Live Priority Over Archived Slots in msgq[32]
+ * ============================================================================ */
+static void test_t05_33rd_dm_and_live_priority(void) {
+    CHECK_EQ(mount_fresh_spooler(0x5000u, 1u), 1u, "t05_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+
+    /* Part A: 33rd DM bug (Review Item 1) */
+    for (u32 i = 0u; i < 33u; i++) {
+        u32 rem = 0u, tens = mc_udivmod32(i, 10u, &rem);
+        u8 msg[8] = { 'd','m','_',(u8)('0' + tens),(u8)('0' + rem), 0 };
+        Packet dm;
+        build_dm_pkt(&g_alice, &g_comp, 1765586000u + i, MC_TXT_TYPE_PLAIN, 0u, msg, 5u, &dm);
+        mc_spool_archive_pkt(&g_spool_server, &dm, 1765586000u + i, 2u);
+        /* Router adds hash to SeenTable BEFORE companion RX! */
+        mc_mesh_route_rx(&g_comp, &dm);
+        u8 push[64]; Packet ack;
+        u32 ok = mc_companion_rx_packet(&g_comp, &dm, push, &ack);
+        if (i < 32u) CHECK_EQ(ok > 0u, 1u, "t05_dm_1_32_ok");
+        else         CHECK_EQ(ok, 0u, "t05_dm_33_rejected_full");
+    }
+    CHECK_EQ(g_msgq_count, 32u, "t05_q_full_32");
+
+    /* Phone drains 8 slots -> now 8 free (> LIVE_RESERVE=6), catch-up delivers #33 ONCE! */
+    u8 pop_buf[COMP_MAX_FRAME_SIZE];
+    for (u32 i = 0u; i < 8u; i++) CHECK_EQ(mc_companion_pop_msg(pop_buf) > 0u, 1u, "t05_drain8");
+    CHECK_EQ(g_msgq_count, 24u, "t05_q_24");
+
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0050u);
+    u8 req_p[64], resp_p[MCSP_PLAIN_MAX];
+    for (u32 step = 0u; step < 25u && g_mcsp_client.active; step++) {
+        u32 rql = mc_mcsp_client_build_next_req(&g_mcsp_client, 0x5500u + step, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+        if (rql == 0u) break;
+        u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765586100u, 2u, 1000u + step, resp_p, sizeof(resp_p));
+        mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 1000u + step);
+    }
+    CHECK_EQ(g_msgq_count, 25u, "t05_dm33_delivered_once");
+
+    /* Part B: Live channel + 6 live DM after 26 archived DM -> evicts ARCHIVE, NOT live channel! */
+    CHECK_EQ(mount_fresh_spooler(0x5100u, 1u), 1u, "t05b_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    for (u32 i = 0u; i < 30u; i++) {
+        u32 rem = 0u, tens = mc_udivmod32(i, 10u, &rem);
+        u8 msg[8] = { 'a','r','c',(u8)('0' + tens),(u8)('0' + rem), 0 };
+        Packet dm;
+        build_dm_pkt(&g_alice, &g_comp, 1765587000u + i, MC_TXT_TYPE_PLAIN, 0u, msg, 5u, &dm);
+        mc_spool_archive_pkt(&g_spool_server, &dm, 1765587000u + i, 2u);
+    }
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0051u);
+    for (u32 step = 0u; step < 20u && g_mcsp_client.active; step++) {
+        u32 rql = mc_mcsp_client_build_next_req(&g_mcsp_client, 0x5600u + step, mc_companion_msgq_free_slots(), 0u, req_p, sizeof(req_p));
+        if (rql == 0u) break;
+        u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765587100u, 2u, 2000u + step, resp_p, sizeof(resp_p));
+        mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 2000u + step);
+    }
+    CHECK_EQ(g_msgq_count, 26u, "t05b_stopped_at_26_reserve");
+    CHECK_EQ(g_mcsp_client.paused_queue, 1u, "t05b_paused_queue");
+
+    /* Now 1 live channel + 6 live DM arrive (33rd total -> must evict archive slot #26, NOT live channel!) */
+    Packet lgrp;
+    build_grp_pkt(0u, 1765587200u, (const u8 *)"LIVE_CH", 7u, &lgrp);
+    u8 push[64]; Packet ack;
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &lgrp, push, &ack) > 0u, 1u, "t05b_live_ch_in");
+    for (u32 i = 0u; i < 6u; i++) {
+        u8 msg[8] = { 'L','I','V','E',(u8)('0' + i), 0 };
+        Packet ldm;
+        build_dm_pkt(&g_alice, &g_comp, 1765587210u + i, MC_TXT_TYPE_PLAIN, 0u, msg, 5u, &ldm);
+        CHECK_EQ(mc_companion_rx_packet(&g_comp, &ldm, push, &ack) > 0u, 1u, "t05b_live_dm_in");
+    }
+    /* Verify live channel is STILL in msgq, and cursor_ram rolled back from 26 -> 25! */
+    u32 found_live_ch = 0u;
+    for (u32 i = 0u; i < g_msgq_count; i++) {
+        u32 s = (g_msgq_head + i) & (COMP_MSGQ_SLOTS - 1u);
+        if (g_msgq_meta[s].is_archive == 0u && g_msgq_slots[s].data[0] == RESP_CODE_CHANNEL_MSG_V3) {
+            found_live_ch = 1u;
+        }
+    }
+    CHECK_EQ(found_live_ch, 1u, "t05b_live_ch_survived");
+    McspCursorSlot *cs = mc_mcsp_client_get_cursor(&g_mcsp_client, g_spooler.pub_key, 0x5100u, MCSP_FLAG_ZONE_DM, 0u, 0u);
+    CHECK_EQ(cs != NULL && cs->cursor_ram == 25u, 1u, "t05b_cursor_rolled_back_to_25");
+    t_pass("T05_33rd_dm_and_msgq_live_priority");
+}
+
+/* ============================================================================
+ * T06: Power-Fail Torn Write & Persistent Cursor Commit on Drain
+ * ============================================================================ */
+static void test_t06_power_fail_and_cursor_commit(void) {
+    CHECK_EQ(mount_fresh_spooler(0x6000u, 1u), 1u, "t06_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+
+    Packet dm1, dm2;
+    build_dm_pkt(&g_alice, &g_comp, 1765588000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"safe1", 5u, &dm1);
+    build_dm_pkt(&g_alice, &g_comp, 1765588001u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"torn2", 5u, &dm2);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm1, 1765588000u, 2u), 1u, "t06_write1");
+
+    /* Fault inject on the 3rd flash write (magic commit of dm2!) */
+    g_mflash.fail_write_countdown = 3u;
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm2, 1765588001u, 2u), 0u, "t06_torn_write_fails");
+
+    /* Remount from Flash -> dm1 intact, torn dm2 completely ignored! */
+    SpoolServer remount;
+    mc_spool_server_init(&remount);
+    SpoolFlashOps ops = mf_ops();
+    CHECK_EQ(mc_spool_server_mount(&remount, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x6000u, 2u), 1u, "t06_remount");
+    CHECK_EQ(remount.zones[SPOOL_ZONE_DM].live_count, 1u, "t06_only_safe1_survived");
+    CHECK_EQ(remount.next_seq, 2u, "t06_next_seq_2");
+
+    /* Verify cursor_flash stays 0 until phone drains archived msg via mc_companion_pop_msg */
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0060u);
+    u8 req_p[64], resp_p[MCSP_PLAIN_MAX];
+    u32 rql = mc_mcsp_client_build_next_req(&g_mcsp_client, 0x6601u, 20u, 0u, req_p, sizeof(req_p));
+    u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765588050u, 2u, 1000u, resp_p, sizeof(resp_p));
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 1000u);
+    McspCursorSlot *cs = mc_mcsp_client_get_cursor(&g_mcsp_client, g_spooler.pub_key, 0x6000u, MCSP_FLAG_ZONE_DM, 0u, 0u);
+    CHECK_EQ(cs->cursor_ram, 1u, "t06_ram_cursor_1");
+    CHECK_EQ(cs->cursor_flash, 0u, "t06_flash_cursor_still_0");
+    u8 pop_buf[COMP_MAX_FRAME_SIZE];
+    CHECK_EQ(mc_companion_pop_msg(pop_buf) > 0u, 1u, "t06_phone_drain");
+    CHECK_EQ(cs->cursor_flash, 1u, "t06_flash_cursor_committed_1");
+    t_pass("T06_power_fail_commit_and_drain_cursor");
+}
+
+/* ============================================================================
+ * T07: NO_KEY Deferred Recovery, Read-Only spooler_acl & Strict 72h TTL
+ * ============================================================================ */
+static void test_t07_deferred_acl_and_ttl(void) {
+    CHECK_EQ(mount_fresh_spooler(0x7000u, 1u), 1u, "t07_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    /* Notice: Bob is NOT in contacts yet! */
+
+    Packet dm_bob, dm_alice;
+    build_dm_pkt(&g_bob,   &g_comp, 1765589000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"from_bob", 8u, &dm_bob);
+    build_dm_pkt(&g_alice, &g_comp, 1765589001u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"from_alice", 10u, &dm_alice);
+    mc_spool_archive_pkt(&g_spool_server, &dm_bob,   1765589000u, 2u);
+    mc_spool_archive_pkt(&g_spool_server, &dm_alice, 1765589001u, 2u);
+
+    /* Pull page: Bob (#1) deferred as NO_KEY, Alice (#2) delivered immediately */
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0070u);
+    u8 req_p[64], resp_p[MCSP_PLAIN_MAX];
+    u32 rql = mc_mcsp_client_build_next_req(&g_mcsp_client, 0x7701u, 20u, 0u, req_p, sizeof(req_p));
+    u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765589100u, 2u, 1000u, resp_p, sizeof(resp_p));
+    mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 1000u);
+    CHECK_EQ(g_msgq_count, 1u, "t07_alice_only_before_bob_added");
+    CHECK_EQ(g_mcsp_client.deferred[0].used, 1u, "t07_bob_deferred");
+
+    /* Now user adds Bob to contacts -> retry_deferred delivers Bob! */
+    add_contact(&g_bob, "Bob");
+    CHECK_EQ(mc_mcsp_client_retry_deferred(&g_mcsp_client, &g_comp), 1u, "t07_bob_recovered");
+    CHECK_EQ(g_msgq_count, 2u, "t07_both_in_msgq");
+
+    /* Verify read-only spooler_acl via mc_repeater_rx_admin_pkt:
+     * g_comp is in spooler_acl (NOT admin ACL) -> MCSP succeeds, GET_ACCESS_LIST denied! */
+    u8 sec[32];
+    mc_ed25519_key_exchange(g_comp.prv_key, g_spooler.pub_key, sec);
+    Packet wire_req, wire_rep, wire_ack;
+    memset(&wire_req, 0, sizeof(wire_req));
+    wire_req.header = (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    wire_req.payload[0] = g_spooler.pub_key[0];
+    wire_req.payload[1] = g_comp.pub_key[0];
+    u32 elen = mc_encrypt_then_mac(sec, wire_req.payload + 2u, req_p, rql);
+    wire_req.payload_len = (u16)(elen + 2u);
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &wire_req, &wire_rep, &wire_ack), 1u, "t07_spooler_acl_allows_mcsp");
+    CHECK_EQ(wire_rep.header, (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT), "t07_direct_1hop_resp");
+
+    u8 admin_req[7] = { 1,2,3,4, REQ_TYPE_GET_ACCESS_LIST, 0, 0 };
+    elen = mc_encrypt_then_mac(sec, wire_req.payload + 2u, admin_req, 7u);
+    wire_req.payload_len = (u16)(elen + 2u);
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &wire_req, &wire_rep, &wire_ack), 0u, "t07_spooler_acl_blocks_admin");
+
+    /* Strict TTL 72h: 1h visible, 73h expired; unverified clock after reboot -> BUSY (not fresh!) */
+    u32 t_1h  = 1765589000u + 3600u;
+    u32 t_73h = 1765589000u + 73u * 3600u;
+    McspReqPage trq;
+    memset(&trq, 0, sizeof(trq));
+    trq.req_tag = 0x7710u; trq.op = REQ_TYPE_MCSP_PAGE; trq.ver = 2u;
+    trq.flags = MCSP_FLAG_ZONE_DM; trq.max_items = 5u; trq.sess_id = 0x71u; trq.page_seq = 1u;
+    trq.epoch_id = 0x7000u; trq.after_seq = 0u;
+    rql = mc_mcsp_encode_req(&trq, req_p, sizeof(req_p));
+    mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, t_1h, 2u, 2000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t07_ttl_1h_visible");
+    trq.sess_id = 0x72u; rql = mc_mcsp_encode_req(&trq, req_p, sizeof(req_p));
+    mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, t_73h, 2u, 3000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_EMPTY, "t07_ttl_73h_expired");
+    /* Simulate clock reset (now_clock_qual = 0) with strict_ttl = 1 -> BUSY (never treated as fresh!) */
+    trq.sess_id = 0x73u; rql = mc_mcsp_encode_req(&trq, req_p, sizeof(req_p));
+    mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 100u, 0u, 4000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(resp_p[6] & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_BUSY, "t07_strict_ttl_unsynced_busy");
+    t_pass("T07_deferred_nokey_acl_and_strict_ttl");
+}
+
+/* ============================================================================
+ * T08: Pure Ingest (No CLI/ACK/PATH), DM Repeat attempt Dedup & 2x Same Text
+ * ============================================================================ */
+static void test_t08_ingest_isolation_and_dm_repeat(void) {
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+
+    /* 1. CLI command inside archived TXT_MSG must be IGNORED */
+    Packet cli_dm;
+    build_dm_pkt(&g_alice, &g_comp, 1765590000u, MC_TXT_TYPE_CLI_COMMAND, 0u, (const u8 *)"reboot", 6u, &cli_dm);
+    CHECK_EQ(mc_companion_ingest_archived(&g_comp, 1u, MC_PT_TXT_MSG, cli_dm.payload, cli_dm.payload_len),
+             MCSP_INGEST_IGNORED, "t08_ignore_cli");
+    CHECK_EQ(g_msgq_count, 0u, "t08_cli_not_queued");
+
+    /* 2. Live DM attempt=0, then archived retry attempt=2 (different pkt_hash8!) -> DUP! */
+    Packet dm_a0, dm_a2, dm_second;
+    build_dm_pkt(&g_alice, &g_comp, 1765590010u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"ok", 2u, &dm_a0);
+    build_dm_pkt(&g_alice, &g_comp, 1765590010u, MC_TXT_TYPE_PLAIN, 2u, (const u8 *)"ok", 2u, &dm_a2);
+    build_dm_pkt(&g_alice, &g_comp, 1765590011u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"ok", 2u, &dm_second);
+
+    u8 push[64]; Packet ack;
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &dm_a0, push, &ack) > 0u, 1u, "t08_live_a0_ok");
+    CHECK_EQ(mc_companion_ingest_archived(&g_comp, 2u, MC_PT_TXT_MSG, dm_a2.payload, dm_a2.payload_len),
+             MCSP_INGEST_DUP, "t08_retry_a2_deduped");
+    /* 3. Intentional second "ok" at ts+1 -> ACCEPTED! */
+    CHECK_EQ(mc_companion_ingest_archived(&g_comp, 3u, MC_PT_TXT_MSG, dm_second.payload, dm_second.payload_len),
+             MCSP_INGEST_ACCEPTED, "t08_second_same_text_accepted");
+    CHECK_EQ(g_msgq_count, 2u, "t08_two_messages_total");
+
+    /* 4. Own outgoing channel message must NEVER echo back as incoming (even with empty DeliveredRing) */
+    memcpy(g_comp.node_name, "PKIO", 5u);
+    u8 ch_key[16];
+    memset(ch_key, 0x5Au, sizeof(ch_key));
+    u8 ch_hash = 0u;
+    {
+        u8 d[32];
+        mc_sha256(ch_key, 16u, d);
+        ch_hash = d[0];
+    }
+    memset(&g_comp_channels[0], 0, sizeof(g_comp_channels[0]));
+    g_comp_channels[0].used = 1u;
+    g_comp_channels[0].hash = ch_hash;
+    memcpy(g_comp_channels[0].secret, ch_key, 16u);
+    Packet own_grp, peer_grp;
+    build_grp_pkt(0u, 1765590020u, (const u8 *)"PKIO: my own msg", 16u, &own_grp);
+    build_grp_pkt(0u, 1765590021u, (const u8 *)"Wan11: peer msg", 15u, &peer_grp);
+    CHECK_EQ(mc_companion_ingest_archived(&g_comp, 4u, MC_PT_GRP_TXT, own_grp.payload, own_grp.payload_len),
+             MCSP_INGEST_DUP, "t08_own_grp_msg_filtered");
+    CHECK_EQ(mc_companion_ingest_archived(&g_comp, 5u, MC_PT_GRP_TXT, peer_grp.payload, peer_grp.payload_len),
+             MCSP_INGEST_ACCEPTED, "t08_peer_grp_msg_accepted");
+    g_comp.node_name[0] = 0u;
+    t_pass("T08_ingest_isolation_and_dm_repeat");
+}
+
+/* ============================================================================
+ * T09: Partition Guard, CLI Commands & Exact Semtech SX1262 Airtime Parity
+ * ============================================================================ */
+static void test_t09_cli_partition_guard_and_airtime(void) {
+    mc_spool_server_init(&g_spool_server); /* partition_valid == 0 */
+    u8 resp[128];
+    u32 n = mc_cli_ext(&g_spooler, (const u8 *)"set spooler on", 14u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == 'E', 1u, "t09_refuse_unmounted");
+    CHECK_EQ(g_spool_server.enabled, 0u, "t09_still_disabled");
+
+    SpoolFlashOps ops = mf_ops();
+    mf_reset();
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 1u, 1u), 1u, "t09_mount");
+    n = mc_cli_ext(&g_spooler, (const u8 *)"set spooler on", 14u, resp, sizeof(resp));
+    CHECK_MEM(resp, "OK", 2u, "t09_cli_enable_ok");
+    CHECK_EQ(g_spool_server.enabled, 1u, "t09_enabled");
+
+    n = mc_cli_ext(&g_spooler, (const u8 *)"spooler ttl 48", 14u, resp, sizeof(resp));
+    CHECK_MEM(resp, "OK", 2u, "t09_cli_ttl_ok");
+    CHECK_EQ(g_spool_server.ttl_secs, 48u * 3600u, "t09_ttl_48h");
+
+    /* Exact Semtech SX1262 airtime parity against audit model (SF8/BW62.5k/CR5/pre32) */
+    RadioParams rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.freq_hz = 869618000u; rcfg.bw_hz = 62500u; rcfg.sf = 8u; rcfg.cr = 5u; rcfg.preamble_len = 32u;
+    CHECK_EQ(mc_radio_airtime_ms(&rcfg, 22u),  304u,  "t09_air_22b");
+    CHECK_EQ(mc_radio_airtime_ms(&rcfg, 38u),  386u,  "t09_air_38b");
+    CHECK_EQ(mc_radio_airtime_ms(&rcfg, 54u),  467u,  "t09_air_54b");
+    CHECK_EQ(mc_radio_airtime_ms(&rcfg, 118u), 795u,  "t09_air_118b");
+    CHECK_EQ(mc_radio_airtime_ms(&rcfg, 150u), 959u,  "t09_air_150b");
+    CHECK_EQ(mc_radio_airtime_ms(&rcfg, 166u), 1041u, "t09_air_166b");
+    CHECK_EQ(mc_radio_airtime_ms(&rcfg, 182u), 1123u, "t09_air_182b");
+
+    /* ESP32 safe partition overlap guard + foreign data protection + deferred RX flush */
+    /* 1. Overlap with ota_1 MUST be rejected */
+    SpoolServer sp_ov;
+    mc_spool_server_init(&sp_ov);
+    CHECK_EQ(mc_spool_esp_mount_safe(&sp_ov, &ops,
+                                     0x700000u, 0x100000u, /* companion 1 MiB */
+                                     0x010000u, 0x370000u, /* ota_0 */
+                                     0x390000u, 0x400000u, /* ota_1 overlaps 0x780000! */
+                                     0x380000u, 0x010000u, 1u, 1u), 0u, "t09_reject_ota_overlap");
+    /* 2. Foreign data in mock flash is wiped cleanly by spooler format, then deferred RX + E2E catchup */
+    mf_reset();
+    g_mflash.mem[0] = 'M'; g_mflash.mem[1] = 'C'; g_mflash.mem[2] = 'R'; g_mflash.mem[3] = 'S';
+    mc_spool_server_init(&g_spool_server);
+    g_spool_server.fl = ops;
+    g_spool_server.pending_base = MOCK_FLASH_BASE;
+    g_spool_server.pending_size = MOCK_FLASH_SIZE;
+    g_spool_server.pending_dm_pct = 30u;
+    g_spool_server.needs_format = 1u;
+    n = mc_cli_ext(&g_spooler, (const u8 *)"set spooler on", 14u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == 'E', 1u, "t09_needs_format_blocks_enable");
+    n = mc_cli_ext(&g_spooler, (const u8 *)"spooler format", 14u, resp, sizeof(resp));
+    CHECK_MEM(resp, "OK", 2u, "t09_cli_format_ok");
+    g_spool_server.enabled = 1u;
+    g_spooler.rtc_sec = 1765591005u;
+    Packet dm_def;
+    build_dm_pkt(&g_alice, &g_comp, 1765591000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"deferred", 8u, &dm_def);
+    CHECK_EQ(mc_spool_enqueue_rx(&g_spool_server, &dm_def, 1765591000u, 2u), 1u, "t09_enqueue_rx");
+    CHECK_EQ(mc_spool_enqueue_rx(&g_spool_server, &dm_def, 1765591000u, 2u), 0u, "t09_enqueue_dedup");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 0u, "t09_zero_flash_io_in_rx");
+    CHECK_EQ(mc_spool_poll_flush(&g_spool_server) > 0u, 1u, "t09_main_loop_flush");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 1u, "t09_archived_after_flush");
+
+    /* End-to-end Companion CLI 'catchup' -> poll_tx -> repeater -> comp_rx -> MSG_WAITING -> final ACK */
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    add_contact(&g_spooler, "Spooler");
+    mc_spool_acl_add(&g_spool_server, g_comp.pub_key);
+    n = mc_mcsp_client_cli(&g_comp, (const u8 *)"catchup", 7u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == '>', 1u, "t09_comp_catchup_cli");
+    Packet tx_req, rx_rep, rx_ack;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 1000u, &tx_req), 1u, "t09_poll_tx_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t09_rptr_serves_req");
+    u8 push_f[32];
+    u32 push_len = mc_companion_rx_packet(&g_comp, &rx_rep, push_f, &rx_ack);
+    CHECK_EQ(push_len, 4u, "t09_comp_emits_msg_waiting");
+    CHECK_EQ(push_f[3], PUSH_CODE_MSG_WAITING, "t09_push_code_msg_waiting");
+    CHECK_EQ(g_msgq_count, 1u, "t09_e2e_msg_in_msgq");
+    /* Next poll_tx emits final MCSP_PAGE_ACK (DONE) */
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 1200u, &tx_req), 1u, "t09_poll_tx_final_ack");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t09_rptr_accepts_ack");
+    CHECK_EQ(g_mcsp_client.tx_state, MCSP_TX_IDLE, "t09_client_idle_done");
+
+    /* Verify dup-only tail advances cursor_flash once inbox has 0 pending archive slots */
+    u8 pop_tmp[COMP_MAX_FRAME_SIZE];
+    CHECK_EQ(mc_companion_pop_msg(pop_tmp) > 0u, 1u, "t09_pop_first_msg");
+    Packet dm_dup;
+    build_dm_pkt(&g_alice, &g_comp, 1765591005u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"already_live", 12u, &dm_dup);
+    /* Companion receives dm_dup live first, then drains inbox, while Spooler also archives dm_dup */
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &dm_dup, push_f, &rx_ack) > 0u, 1u, "t09_live_rx_dup");
+    CHECK_EQ(mc_companion_pop_msg(pop_tmp) > 0u, 1u, "t09_pop_live_dup");
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_dup, 1765591005u, 2u), 2u, "t09_archive_dup");
+    n = mc_mcsp_client_cli(&g_comp, (const u8 *)"catchup", 7u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == '>', 1u, "t09_catchup_dup_tail");
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 2000u, &tx_req), 1u, "t09_poll_dup_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t09_rptr_dup_resp");
+    mc_companion_rx_packet(&g_comp, &rx_rep, push_f, &rx_ack);
+    CHECK_EQ(g_msgq_count, 0u, "t09_dup_not_enqueued");
+    McspCursorSlot *c9 = mc_mcsp_client_get_cursor(&g_mcsp_client, g_spooler.pub_key,
+                                                   g_spool_server.epoch_id,
+                                                   (u8)(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP), 0u, 0u);
+    CHECK_EQ(c9 != NULL && c9->cursor_ram == 2u && c9->cursor_flash == 2u, 1u, "t09_dup_tail_commits_flash_cursor");
+    t_pass("T09_cli_partition_guard_and_semtech_airtime");
+}
+
+/* ============================================================================
+ * T10: Public ANON_REQ Mode (No ACL), Rate-Limit & ACL-Only Restriction
+ * ============================================================================ */
+static void test_t10_public_anon_and_acl_mode(void) {
+    CHECK_EQ(mount_fresh_spooler(0xA000u, 1u), 1u, "t10_mount");
+    /* Notice: clear ACL completely; default mode is PUBLIC (public_mode == 1) */
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl));
+    CHECK_EQ(g_spool_server.public_mode, 1u, "t10_default_public_mode");
+    g_spooler.uptime_ms = 5000u;
+    g_spooler.rtc_sec   = 1765592000u;
+
+    /* Archive a DM for g_bob (who is NOT in spooler_acl and NOT in admin_acl!) */
+    Packet dm_for_bob;
+    build_dm_pkt(&g_alice, &g_bob, 1765592000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"public_ok", 9u, &dm_for_bob);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_for_bob, 1765592000u, 2u), 1u, "t10_archive_bob_dm");
+
+    /* g_bob has g_alice in contacts, but does NOT even have g_spooler in contacts! */
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    char cmd_buf[80];
+    static const char hx[] = "0123456789abcdef";
+    memcpy(cmd_buf, "catchup ", 8u);
+    for (u32 i = 0u; i < 32u; i++) {
+        cmd_buf[8u + i * 2u]      = hx[g_spooler.pub_key[i] >> 4];
+        cmd_buf[8u + i * 2u + 1u] = hx[g_spooler.pub_key[i] & 0x0Fu];
+    }
+    u8 resp[128];
+    u32 n = mc_mcsp_client_cli(&g_bob, (const u8 *)cmd_buf, 72u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == '>', 1u, "t10_bob_catchup_hex64_cli");
+
+    /* Page 0 goes out as MC_PT_ANON_REQ (0x1F), works with ZERO ACL! */
+    Packet tx_req, rx_rep, rx_ack;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_bob, 5000u, &tx_req), 1u, "t10_poll_tx_anon");
+    CHECK_EQ((tx_req.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK, MC_PT_ANON_REQ, "t10_is_anon_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t10_public_spooler_accepts_anon");
+
+    /* Rate-limit check: immediate burst within 50ms from non-ACL peer is rejected */
+    u32 rej_before = g_spool_server.stat_rejected;
+    g_spooler.uptime_ms = 5050u;
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_ack, &rx_ack), 0u, "t10_public_rate_limited");
+    CHECK_EQ(g_spool_server.stat_rejected > rej_before, 1u, "t10_rate_reject_counted");
+
+    /* g_bob decrypts MC_PT_RESPONSE even without g_spooler in contacts -> gets message! */
+    u8 push_f[32];
+    u32 plen = mc_companion_rx_packet(&g_bob, &rx_rep, push_f, &rx_ack);
+    CHECK_EQ(plen, 4u, "t10_bob_got_msg_waiting");
+    CHECK_EQ(g_msgq_count, 1u, "t10_bob_msg_in_inbox");
+
+    /* Final ACK goes out as compact MC_PT_REQ and is matched via ephemeral session */
+    g_spooler.uptime_ms = 6000u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_bob, 6000u, &tx_req), 1u, "t10_poll_final_ack");
+    CHECK_EQ((tx_req.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK, MC_PT_REQ, "t10_ack_is_compact_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t10_ephemeral_session_accepts_ack");
+
+    /* Ephemeral public session must STILL block admin REQ_TYPE_GET_ACCESS_LIST! */
+    u8 sec[32];
+    mc_ed25519_key_exchange(g_bob.prv_key, g_spooler.pub_key, sec);
+    Packet adm_pkt;
+    memset(&adm_pkt, 0, sizeof(adm_pkt));
+    adm_pkt.header = (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    adm_pkt.payload[0] = g_spooler.pub_key[0];
+    adm_pkt.payload[1] = g_bob.pub_key[0];
+    u8 adm_p[7] = { 1,2,3,4, REQ_TYPE_GET_ACCESS_LIST, 0, 0 };
+    u32 elen = mc_encrypt_then_mac(sec, adm_pkt.payload + 2u, adm_p, 7u);
+    adm_pkt.payload_len = (u16)(elen + 2u);
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &adm_pkt, &rx_rep, &rx_ack), 0u, "t10_public_blocks_admin");
+
+    /* Switch to ACL-only mode -> g_bob rejected, g_comp (in ACL) allowed */
+    n = mc_cli_ext(&g_spooler, (const u8 *)"set spooler mode acl", 20u, resp, sizeof(resp));
+    CHECK_MEM(resp, "OK", 2u, "t10_cli_mode_acl");
+    CHECK_EQ(g_spool_server.public_mode, 0u, "t10_public_mode_0");
+    g_spooler.uptime_ms = 8000u;
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0A02u);
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_bob, 8000u, &tx_req), 1u, "t10_bob_req_in_acl_mode");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 0u, "t10_acl_mode_rejects_bob");
+
+    mc_spool_acl_add(&g_spool_server, g_comp.pub_key);
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0A03u);
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 9000u, &tx_req), 1u, "t10_comp_req_in_acl_mode");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t10_acl_mode_allows_comp");
+    t_pass("T10_public_anon_req_rate_limit_and_acl_mode");
+}
+
+/* ============================================================================
+ * T11: Multi-Hop Catch-Up Through Standard Intermediate Repeaters (R1 -> R2)
+ * ============================================================================ */
+static void test_t11_multihop_standard_repeaters(void) {
+    CHECK_EQ(mount_fresh_spooler(0xB000u, 1u), 1u, "t11_mount");
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl)); /* public mode! */
+    g_spooler.uptime_ms = 10000u;
+    g_spooler.rtc_sec   = 1765593010u;
+
+    /* Two standard unmodified repeaters R1 and R2 (2-byte path hash mode) */
+    NodeState r1, r2;
+    make_node(&r1, 0x31u, MC_ADV_TYPE_REPEATER);
+    make_node(&r2, 0x32u, MC_ADV_TYPE_REPEATER);
+    r1.flags |= 1u; /* repeat=on */
+    r2.flags |= 1u;
+
+    /* Archive 3 long DMs so catchup spans >= 2 pages */
+    for (u32 i = 0u; i < 3u; i++) {
+        u8 txt[90];
+        memset(txt, (int)('A' + i), sizeof(txt));
+        Packet dm;
+        build_dm_pkt(&g_alice, &g_comp, 1765593000u + i, MC_TXT_TYPE_PLAIN, 0u, txt, sizeof(txt), &dm);
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm, 1765593000u + i, 2u), i + 1u, "t11_arch_dm");
+    }
+
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    add_contact(&g_spooler, "Spooler");
+    g_comp_contacts[1].out_path_len = 0xFFu; /* unknown path -> forces multi-hop FLOOD discovery */
+
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0B01u);
+
+    /* Page 0: Companion -> FLOOD ANON_REQ -> R1 -> R2 -> Spooler */
+    Packet pkt, rep, dummy_ack;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 10000u, &pkt), 1u, "t11_p0_tx");
+    CHECK_EQ(pkt.header & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t11_p0_is_flood");
+    pkt.path_len = 0x40u; /* 2-byte hash mode, 0 hops */
+    CHECK_EQ(mc_mesh_route_rx(&r1, &pkt), ROUTE_FORWARD_FLOOD, "t11_p0_r1_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r2, &pkt), ROUTE_FORWARD_FLOOD, "t11_p0_r2_fwd");
+    CHECK_EQ(pkt.path_len, 0x42u, "t11_p0_2hops_stamped");
+
+    /* Spooler handles FLOOD ANON_REQ -> learns [R2, R1] and replies FLOOD once */
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &pkt, &rep, &dummy_ack), 1u, "t11_p0_spooler_rx");
+    CHECK_EQ(rep.header & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t11_p0_rep_flood");
+    rep.path_len = 0x40u;
+    CHECK_EQ(mc_mesh_route_rx(&r2, &rep), ROUTE_FORWARD_FLOOD, "t11_p0_rep_r2_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r1, &rep), ROUTE_FORWARD_FLOOD, "t11_p0_rep_r1_fwd");
+
+    /* Companion receives FLOOD response -> learns forward path [R1, R2]! */
+    u8 push_f[32];
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &rep, push_f, &dummy_ack), 4u, "t11_p0_comp_rx");
+    CHECK_EQ(g_mcsp_client.peer_path_valid, 1u, "t11_comp_learned_path");
+    CHECK_EQ(g_mcsp_client.peer_path_len, 0x42u, "t11_comp_path_2hops");
+    CHECK_MEM(g_mcsp_client.peer_path, r1.pub_key, 2u, "t11_comp_hop0_r1");
+    CHECK_MEM(g_mcsp_client.peer_path + 2u, r2.pub_key, 2u, "t11_comp_hop1_r2");
+
+    /* Page 1: Companion -> DIRECT MC_PT_REQ [R1, R2] -> R1 -> R2 -> Spooler -> DIRECT [R2, R1] -> R2 -> R1 -> Companion! */
+    g_spooler.uptime_ms = 11000u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 11000u, &pkt), 1u, "t11_p1_tx");
+    CHECK_EQ(pkt.header, (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT), "t11_p1_direct_req");
+    CHECK_EQ(pkt.path_len, 0x42u, "t11_p1_direct_2hops");
+    CHECK_EQ(mc_mesh_route_rx(&r1, &pkt), ROUTE_FORWARD_DIRECT, "t11_p1_r1_direct_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r2, &pkt), ROUTE_FORWARD_DIRECT, "t11_p1_r2_direct_fwd");
+    CHECK_EQ(pkt.path_len, 0x40u, "t11_p1_arrived_0hops");
+
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &pkt, &rep, &dummy_ack), 1u, "t11_p1_spooler_rx");
+    CHECK_EQ(rep.header, (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT), "t11_p1_rep_direct");
+    CHECK_EQ(rep.path_len, 0x42u, "t11_p1_rep_2hops");
+    CHECK_EQ(mc_mesh_route_rx(&r2, &rep), ROUTE_FORWARD_DIRECT, "t11_p1_rep_r2_direct_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r1, &rep), ROUTE_FORWARD_DIRECT, "t11_p1_rep_r1_direct_fwd");
+    CHECK_EQ(rep.path_len, 0x40u, "t11_p1_rep_arrived_0hops");
+
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &rep, push_f, &dummy_ack), 4u, "t11_p1_comp_rx");
+    CHECK_EQ(g_msgq_count >= 2u, 1u, "t11_msgs_delivered_multihop");
+
+    /* Simulate broken link timeout -> retry falls back to FLOOD ANON_REQ! */
+    g_mcsp_client.tx_state = MCSP_TX_WAIT_RESP;
+    g_mcsp_client.tx_deadline_ms = 12000u;
+    g_mcsp_client.active = 1u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 20000u, &pkt), 1u, "t11_retry_fallback_tx");
+    CHECK_EQ(pkt.header, (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD), "t11_retry_is_flood_anon");
+    t_pass("T11_multihop_standard_repeaters_and_self_heal");
+}
+
+static u32 t12_foreign_read(void *ctx, u32 addr, u8 *out, u32 len) {
+    (void)ctx;
+    if (addr == 0x780000u && len >= 4u) {
+        out[0] = 'M'; out[1] = 'C'; out[2] = 'R'; out[3] = 'S';
+        return 1u;
+    }
+    memset(out, 0xFF, len);
+    return 1u;
+}
+
+/* ============================================================================
+ * T12: Spooler Prefs Persistence (enabled, mode, ttl, acl) Across Reboot
+ * ============================================================================ */
+static void test_t12_prefs_persistence(void) {
+    CHECK_EQ(mount_fresh_spooler(0xC000u, 1u), 1u, "t12_mount");
+    u8 resp[128];
+    CHECK_EQ(mc_cli_ext(&g_spooler, (const u8 *)"set spooler on", 14u, resp, sizeof(resp)) > 0u, 1u, "t12_en_on");
+    CHECK_EQ(mc_cli_ext(&g_spooler, (const u8 *)"set spooler mode acl", 20u, resp, sizeof(resp)) > 0u, 1u, "t12_mode_acl");
+    CHECK_EQ(mc_cli_ext(&g_spooler, (const u8 *)"spooler ttl 48", 14u, resp, sizeof(resp)) > 0u, 1u, "t12_ttl_48");
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl));
+    CHECK_EQ(mc_spool_acl_add(&g_spool_server, g_comp.pub_key), 1u, "t12_add_comp");
+    CHECK_EQ(mc_spool_acl_add(&g_spool_server, g_bob.pub_key), 1u, "t12_add_bob");
+    u32 n = mc_cli_ext(&g_spooler, (const u8 *)"spooler acl list", 16u, resp, sizeof(resp));
+    CHECK_EQ(n > 6u && memcmp(resp, "> acl=2", 7u) == 0, 1u, "t12_acl_list_cli");
+
+    u8 kv_buf[512];
+    u32 kv_pos = 0u;
+    mc_spool_prefs_save_kv(kv_buf, sizeof(kv_buf), &kv_pos);
+    CHECK_EQ(kv_pos > 150u && kv_pos < sizeof(kv_buf), 1u, "t12_save_kv_len");
+    kv_buf[kv_pos] = 0u;
+
+    /* Simulate reboot: fresh init -> load KV lines -> safe mount on formatted flash */
+    mc_spool_server_init(&g_spool_server);
+    u32 p = 0u;
+    while (p < kv_pos) {
+        u32 start = p;
+        while (p < kv_pos && kv_buf[p] != '\n') p++;
+        kv_buf[p] = 0u;
+        mc_spool_prefs_load_kv(kv_buf + start);
+        p++;
+    }
+    CHECK_EQ(g_spool_server.enabled, 1u, "t12_reloaded_enabled");
+    CHECK_EQ(g_spool_server.public_mode, 0u, "t12_reloaded_mode_acl");
+    CHECK_EQ(g_spool_server.ttl_secs, 48u * 3600u, "t12_reloaded_ttl");
+    CHECK_EQ(mc_spool_acl_find(&g_spool_server, g_comp.pub_key[0], 0u) < MCSP_ACL_MAX, 1u, "t12_reloaded_acl_comp");
+    CHECK_EQ(mc_spool_acl_find(&g_spool_server, g_bob.pub_key[0], 0u) < MCSP_ACL_MAX, 1u, "t12_reloaded_acl_bob");
+
+    /* Foreign data on flash MUST still force enabled=0 on safe mount */
+    SpoolFlashOps fops = { t12_foreign_read, mf_write, mf_erase, &g_mflash };
+    CHECK_EQ(mc_spool_esp_mount_safe(&g_spool_server, &fops,
+                                     0x700000u, 0x100000u,
+                                     0x10000u, 0x370000u, 0x390000u, 0x370000u,
+                                     0x380000u, 0x10000u, 1u, 1u), 0u, "t12_foreign_blocks_mount");
+    CHECK_EQ(g_spool_server.needs_format, 1u, "t12_foreign_needs_format");
+    CHECK_EQ(g_spool_server.enabled, 0u, "t12_foreign_forces_disabled");
+    t_pass("T12_spooler_prefs_persistence_and_foreign_guard");
+}
+
+/* ============================================================================
+ * T13: B1 Audit — Auto boot_gen, Same-Boot UTC Anchor & Skewed Clock Guard
+ * ============================================================================ */
+static void test_t13_b1_ttl_boot_gen_and_clock_anchor(void) {
+    CHECK_EQ(mount_fresh_spooler(0xD000u, 0u), 1u, "t13_mount_bootgen0");
+    CHECK_EQ(g_spool_server.boot_gen, 1u, "t13_auto_bootgen_1");
+    g_spool_server.ttl_secs = 300u;
+    g_spool_server.strict_ttl = 1u;
+
+    /* 1) Archive a pre-sync DM (cq=0, rx_ts=100s uptime, boot_gen=1) */
+    Packet dm_pre;
+    build_dm_pkt(&g_alice, &g_comp, 1770000100u, MC_TXT_TYPE_PLAIN, 0u,
+                 (const u8 *)"PreSync", 7u, &dm_pre);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_pre, 100u, 0u), 1u, "t13_arch_presync");
+
+    /* Establish trusted UTC anchor at uptime=200s -> UTC=1770000200s (dm_pre -> UTC 1770000100s) */
+    u8 cq = 99u;
+    g_spooler.rtc_sec = 1770000200u;
+    mc_timesync_note_set(&g_spooler, TIME_CLOCK_UNKNOWN);
+    CHECK_EQ(mc_spool_clock_sample(&g_spool_server, &g_spooler, 150000u, &cq), 150u, "t13_unsynced_uptime");
+    CHECK_EQ(cq, 0u, "t13_unsynced_cq0");
+    CHECK_EQ(g_spool_server.sync_anchored, 0u, "t13_unsynced_no_anchor");
+    mc_timesync_note_set(&g_spooler, TIME_CLOCK_TRUSTED);
+    u32 sample_ts = mc_spool_clock_sample(&g_spool_server, &g_spooler, 200000u, &cq);
+    CHECK_EQ(cq, 2u, "t13_anchor_cq2");
+    CHECK_EQ(sample_ts, 1770000200u, "t13_anchor_ts");
+    CHECK_EQ(g_spool_server.sync_anchored, 1u, "t13_sync_anchored");
+
+    /* At UTC=1770000300 (age 200s <= 300s): pre-sync record MUST be visible! */
+    McspReqPage req;
+    memset(&req, 0, sizeof(req));
+    req.req_tag = 0x1301u; req.op = REQ_TYPE_MCSP_PAGE; req.ver = MCSP_PROTO_VER;
+    req.flags = MCSP_FLAG_ZONE_DM; req.max_items = 4u; req.sess_id = 0x13u;
+    req.page_seq = 1u; req.epoch_id = 0xD000u; req.after_seq = 0u;
+    u8 req_plain[64], resp_plain[256];
+    u32 rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    u32 olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                         1770000300u, 2u, 300000u, resp_plain, sizeof(resp_plain));
+    McspRespHdr rh;
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_vis_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t13_vis_ok_data");
+    CHECK_EQ(rh.item_cnt, 1u, "t13_presync_visible_via_anchor");
+
+    /* At UTC=1770000450 (age 350s > 300s): pre-sync record MUST expire cleanly! */
+    req.req_tag = 0x1302u; req.sess_id = 0x14u;
+    rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                     1770000450u, 2u, 450000u, resp_plain, sizeof(resp_plain));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_exp_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_EMPTY, "t13_exp_empty");
+    CHECK_EQ(rh.item_cnt, 0u, "t13_presync_expired_via_anchor");
+
+    /* 2) Lagging/skewed clock (now_ts < h.rx_ts) under strict_ttl -> BUSY, no cursor skip */
+    Packet dm_future;
+    build_dm_pkt(&g_alice, &g_comp, 1770005000u, MC_TXT_TYPE_PLAIN, 0u,
+                 (const u8 *)"FutureTs", 8u, &dm_future);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_future, 1770005000u, 2u), 2u, "t13_arch_future");
+
+    req.req_tag = 0x1303u; req.sess_id = 0x15u; req.after_seq = 1u;
+    rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                     1770004000u, 2u, 500000u, resp_plain, sizeof(resp_plain));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_skew_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_BUSY, "t13_skew_returns_busy");
+    CHECK_EQ(rh.scan_end_seq, 1u, "t13_skew_keeps_cursor");
+
+    /* Once clock catches up (now_ts >= h.rx_ts), record is delivered */
+    req.req_tag = 0x1304u; req.sess_id = 0x16u; req.after_seq = 1u;
+    rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                     1770005010u, 2u, 510000u, resp_plain, sizeof(resp_plain));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_catchup_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t13_catchup_ok");
+    CHECK_EQ(rh.item_cnt, 1u, "t13_catchup_delivers");
+
+    /* 3) Reboot remount with boot_gen=0 MUST auto-increment to boot_gen=2 and reset anchor */
+    SpoolFlashOps fops = mf_ops();
+    mc_spool_server_init(&g_spool_server);
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &fops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE,
+                                   30u, 0xD000u, 0u), 1u, "t13_remount_bootgen0");
+    CHECK_EQ(g_spool_server.boot_gen, 2u, "t13_auto_bootgen_2");
+    CHECK_EQ(g_spool_server.sync_anchored, 0u, "t13_anchor_reset_on_reboot");
+    t_pass("T13_b1_auto_bootgen_utc_anchor_and_skew_guard");
+}
+
+int test_main(void) {
+    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T13) ===\n");
+    make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
+    make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
+    make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);
+    mc_timesync_note_set(&g_spooler, TIME_CLOCK_TRUSTED);
+    make_node(&g_comp,    0xA5u, MC_ADV_TYPE_CHAT);
+
+    test_t01_codec_and_vectors();
+    test_t02_long_dm_fragmentation();
+    test_t03_retry_snapshot_and_late_resp();
+    test_t04_two_zone_history_gap_and_hole();
+    test_t05_33rd_dm_and_live_priority();
+    test_t06_power_fail_and_cursor_commit();
+    test_t07_deferred_acl_and_ttl();
+    test_t08_ingest_isolation_and_dm_repeat();
+    test_t09_cli_partition_guard_and_airtime();
+    test_t10_public_anon_and_acl_mode();
+    test_t11_multihop_standard_repeaters();
+    test_t12_prefs_persistence();
+    test_t13_b1_ttl_boot_gen_and_clock_anchor();
+
+    t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
+    return 0;
+}

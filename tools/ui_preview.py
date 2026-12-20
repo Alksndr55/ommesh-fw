@@ -91,37 +91,37 @@ ALL_SCREENS = COMP_SCREENS + RPTR_SCREENS + EXTRA_OTA_SCREENS
 # ---------------------------------------------------------------------------
 # Contiguous `.bss` RAM State Block (exact struct offsets from meshcore_consts.inc)
 # ---------------------------------------------------------------------------
-# Offsets inside `h_ram_state` (total 3896 bytes, 8-byte aligned):
+# Offsets inside `h_ram_state` (total 4520 bytes, 8-byte aligned):
 RAM_OFF_NODE          = 0       # 2048B NodeState
 RAM_OFF_MSG_COUNT     = 2048    # u32 g_ui_msg_count
-RAM_OFF_MSG_RING      = 2052    # 4 * 104B = 416B g_ui_msg_ring
-RAM_OFF_LAST_MSG_TS   = 2468    # u32 g_last_msg_ts
-RAM_OFF_LAST_MSG_FROM = 2472    # 32B g_last_msg_from
-RAM_OFF_LAST_MSG_TEXT = 2504    # 68B g_last_msg_text
-RAM_OFF_OTA_STATE     = 2572    # u32 (u8 at +0) g_ui_ota_state
-RAM_OFF_OTA_DECISION  = 2576    # u32 (u8 at +0) g_ui_ota_decision
-RAM_OFF_OTA_ERR       = 2580    # u32 (u8 at +0) g_ui_ota_err
-RAM_OFF_OTA_VER       = 2584    # 16B g_ui_ota_ver
-RAM_OFF_OTA_SRC       = 2600    # 16B g_ui_ota_src
-RAM_OFF_OTA_DONE      = 2616    # u32 g_ui_ota_done
-RAM_OFF_OTA_TOTAL     = 2620    # u32 g_ui_ota_total
-RAM_OFF_BLE_CONN      = 2624    # u32 g_ui_ble_connected
-RAM_OFF_BLE_PIN_ACT   = 2628    # u32 g_ui_ble_pin_active
-RAM_OFF_BLE_PIN       = 2632    # u32 g_ui_ble_pin
-RAM_OFF_GPS_VALID     = 2636    # u32 g_ui_gps_valid
-RAM_OFF_GPS_SATS      = 2640    # u32 g_ui_gps_sats
-RAM_OFF_NOISE_DBM     = 2644    # i32 g_ui_noise_dbm
-RAM_OFF_LAST_RSSI     = 2648    # i32 g_ui_last_rssi
-RAM_OFF_AIR_TX        = 2652    # u32 g_ui_air_tx_permille
-RAM_OFF_AIR_RX        = 2656    # u32 g_ui_air_rx_permille
-RAM_OFF_DUTY_PCT      = 2660    # u32 g_ui_duty_pct
-RAM_OFF_SLEEP_PCT     = 2664    # u32 g_ui_sleep_pct
-RAM_OFF_SHOW_CLK      = 2668    # u32 (u8 at +0) g_comp_ui_show_clock
-RAM_OFF_TZ_SEC        = 2672    # i32 g_comp_tz_sec
-RAM_OFF_CONTACT_CNT   = 2676    # u32 g_comp_contact_cnt
-RAM_OFF_CONTACTS      = 2680    # 8 * 152B = 1216B g_comp_contacts
-RAM_OFF_MSG_SEEN      = 3896    # u32 g_ui_msg_seen (+ 4B pad = 3904B)
-RAM_STATE_SIZE        = 3904
+RAM_OFF_MSG_RING      = 2052    # 4 * 228B = 912B g_ui_msg_ring
+RAM_OFF_LAST_MSG_TS   = 2964    # u32 g_last_msg_ts
+RAM_OFF_LAST_MSG_FROM = 2968    # 32B g_last_msg_from
+RAM_OFF_LAST_MSG_TEXT = 3000    # 192B g_last_msg_text
+RAM_OFF_OTA_STATE     = 3192    # u32 (u8 at +0) g_ui_ota_state
+RAM_OFF_OTA_DECISION  = 3196    # u32 (u8 at +0) g_ui_ota_decision
+RAM_OFF_OTA_ERR       = 3200    # u32 (u8 at +0) g_ui_ota_err
+RAM_OFF_OTA_VER       = 3204    # 16B g_ui_ota_ver
+RAM_OFF_OTA_SRC       = 3220    # 16B g_ui_ota_src
+RAM_OFF_OTA_DONE      = 3236    # u32 g_ui_ota_done
+RAM_OFF_OTA_TOTAL     = 3240    # u32 g_ui_ota_total
+RAM_OFF_BLE_CONN      = 3244    # u32 g_ui_ble_connected
+RAM_OFF_BLE_PIN_ACT   = 3248    # u32 g_ui_ble_pin_active
+RAM_OFF_BLE_PIN       = 3252    # u32 g_ui_ble_pin
+RAM_OFF_GPS_VALID     = 3256    # u32 g_ui_gps_valid
+RAM_OFF_GPS_SATS      = 3260    # u32 g_ui_gps_sats
+RAM_OFF_NOISE_DBM     = 3264    # i32 g_ui_noise_dbm
+RAM_OFF_LAST_RSSI     = 3268    # i32 g_ui_last_rssi
+RAM_OFF_AIR_TX        = 3272    # u32 g_ui_air_tx_permille
+RAM_OFF_AIR_RX        = 3276    # u32 g_ui_air_rx_permille
+RAM_OFF_DUTY_PCT      = 3280    # u32 g_ui_duty_pct
+RAM_OFF_SLEEP_PCT     = 3284    # u32 g_ui_sleep_pct
+RAM_OFF_SHOW_CLK      = 3288    # u32 (u8 at +0) g_comp_ui_show_clock
+RAM_OFF_TZ_SEC        = 3292    # i32 g_comp_tz_sec
+RAM_OFF_CONTACT_CNT   = 3296    # u32 g_comp_contact_cnt
+RAM_OFF_CONTACTS      = 3300    # 8 * 152B = 1216B g_comp_contacts
+RAM_OFF_MSG_SEEN      = 4516    # u32 g_ui_msg_seen (+ 4B pad = 4524 -> align 8 = 4528B)
+RAM_STATE_SIZE        = 4528
 
 
 def _put_cstr(buf: bytearray, off: int, max_len: int, text: str) -> None:
@@ -148,15 +148,15 @@ def _put_contact(buf: bytearray, idx: int, pub_prefix: bytes, name: str) -> None
 
 
 def _put_msg_slot(buf: bytearray, slot: int, ts_sec: int, sender: str, text: str) -> None:
-    base = RAM_OFF_MSG_RING + slot * 104
+    base = RAM_OFF_MSG_RING + slot * 228
     struct.pack_into("<I", buf, base + 0, ts_sec)
     _put_cstr(buf, base + 4, 32, sender)
-    _put_cstr(buf, base + 36, 68, text)
+    _put_cstr(buf, base + 36, 192, text)
 
 
 def build_scenarios() -> list[bytes]:
     """Construct the 8 deterministic runtime RAM snapshots for QEMU execution."""
-    rtc_now = 1700076480  # 14:08 UTC -> +6h tz = 20:08 local if clock enabled
+    rtc_now = 1797078840  # 2026-12-12 12:34 UTC -> +6h tz = 18:34 local
 
     def base_comp() -> bytearray:
         b = bytearray(RAM_STATE_SIZE)
@@ -186,6 +186,7 @@ def build_scenarios() -> list[bytes]:
         struct.pack_into("<II", b, RAM_OFF_GPS_VALID, 1, 9)
         struct.pack_into("<ii", b, RAM_OFF_NOISE_DBM, -109, -74)
         struct.pack_into("<IIII", b, RAM_OFF_AIR_TX, 12, 41, 2, 88)
+        struct.pack_into("<i", b, RAM_OFF_TZ_SEC, 6 * 3600)
         _put_cstr(b, RAM_OFF_OTA_VER, 16, "0.4.2")
         _put_cstr(b, RAM_OFF_OTA_SRC, 16, "BLE")
         return b
@@ -214,11 +215,11 @@ def build_scenarios() -> list[bytes]:
     # 0: Companion with empty message queue ("Нет сообщений")
     s0 = base_comp()
 
-    # 1: Companion with 2 real messages in g_ui_msg_ring
+    # 1: Companion with 2 real messages in g_ui_msg_ring (#flood channel + DM)
     s1 = base_comp()
     struct.pack_into("<I", s1, RAM_OFF_MSG_COUNT, 2)
     _put_msg_slot(s1, 0, rtc_now - 840, "Анна", "База на связи, пакет принят чётко")
-    _put_msg_slot(s1, 1, rtc_now - 120, "Борис", "Привет всем! Связь отличная, приём 5/5")
+    _put_msg_slot(s1, 1, rtc_now - 120, "#flood", "Борис: Привет всем! Связь отличная, приём 5/5")
 
     # 2: Companion OTA live receiving (40 / 48 КиБ = 83%)
     s2 = bytearray(s1)
@@ -288,10 +289,10 @@ RAM_BSS_DECLARATIONS = """
 h_ram_state:
 h_node:               .space 2048
 g_ui_msg_count:       .space 4
-g_ui_msg_ring:        .space 416
+g_ui_msg_ring:        .space 912
 g_last_msg_ts:        .space 4
 g_last_msg_from:      .space 32
-g_last_msg_text:      .space 68
+g_last_msg_text:      .space 192
 g_ui_ota_state:       .space 4
 g_ui_ota_decision:    .space 4
 g_ui_ota_err:         .space 4
@@ -314,7 +315,7 @@ g_comp_ui_show_clock: .space 4
 g_comp_tz_sec:        .space 4
 g_comp_contact_cnt:   .space 4
 g_comp_contacts:      .space 1216
-g_ui_msg_seen:        .space 8
+g_ui_msg_seen:        .space 12
 h_ui:                 .space 64
 h_fb:                 .space 65536
 """
@@ -376,14 +377,14 @@ _start:
     cmp     r8, r9
     bhs     .Ljob_done
 
-    /* Copy 3904B scenario snapshot into writable .bss h_ram_state */
+    /* Copy 4528B scenario snapshot into writable .bss h_ram_state */
     ldrb    r0, [r8, #1]
-    movw    r1, #3904
+    movw    r1, #4528
     mul     r0, r0, r1
     ldr     r2, =h_scenarios
     add     r2, r2, r0
     ldr     r3, =h_ram_state
-    movw    r4, #(3904 / 4)
+    movw    r4, #(4528 / 4)
 1:  ldr     r0, [r2], #4
     str     r0, [r3], #4
     subs    r4, r4, #1
@@ -435,12 +436,12 @@ _start:
     bgeu    s0, s1, .Ljob_done
 
     lbu     t0, 1(s0)
-    li      t1, 3904
+    li      t1, 4528
     mul     t0, t0, t1
     la      t2, h_scenarios
     add     t2, t2, t0
     la      t3, h_ram_state
-    li      t4, (3904 / 4)
+    li      t4, (4528 / 4)
 1:  lw      t5, 0(t2)
     sw      t5, 0(t3)
     addi    t2, t2, 4
@@ -535,12 +536,12 @@ run_preview:
     bgeu    a2, a3, .Ljob_done
 
     l8ui    a8, a2, 1
-    movi    a9, 3904
+    movi    a9, 4528
     mull    a8, a8, a9
     movi    a10, h_scenarios
     add     a10, a10, a8
     movi    a11, h_ram_state
-    movi    a12, (3904 / 4)
+    movi    a12, (4528 / 4)
 1:  l32i    a13, a10, 0
     s32i    a13, a11, 0
     addi    a10, a10, 4

@@ -38,6 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import elf2uf2  # noqa: E402
+import gen_c_consts  # noqa: E402
 import toolchain  # noqa: E402
 
 
@@ -128,6 +129,14 @@ def _rel_mod(arch: str, sub: str, name: str) -> str:
     return str(toolchain.resolve_module_source(arch, sub, name).relative_to(ROOT).as_posix())
 
 
+VALID_ARCHES = ("arm", "rv32", "xtensa")
+BOARD_ALIASES = {
+    "heltec-t114": "t114",
+    "heltec-t096": "t096",
+    "heltec-mesh-pocket": "mesh-pocket",
+}
+
+
 def _parse_filter_list(values):
     if not values:
         return None
@@ -140,11 +149,62 @@ def _parse_filter_list(values):
     return set(out) if out else None
 
 
+def _resolve_arch_filter(arches):
+    if not arches:
+        return None
+    unknown = sorted(a for a in arches if a not in VALID_ARCHES)
+    if unknown:
+        print(
+            f"[ERROR] unknown --arch value(s): {', '.join(unknown)} "
+            f"(valid: {', '.join(VALID_ARCHES)})",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    return arches
+
+
+def _resolve_board_filter(board_filter):
+    if not board_filter:
+        return None
+    resolved = set()
+    unknown = []
+    for b in sorted(board_filter):
+        canon = BOARD_ALIASES.get(b, b)
+        if canon not in toolchain.BOARDS:
+            unknown.append(b)
+        else:
+            resolved.add(canon)
+    if unknown:
+        valid = ", ".join(sorted(toolchain.BOARDS.keys()))
+        print(
+            f"[ERROR] unknown --board value(s): {', '.join(unknown)} "
+            f"(valid: {valid}; public aliases: {', '.join(sorted(BOARD_ALIASES.keys()))})",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    return resolved
+
+
+def _count_qemu_pass_checks(stdout: str) -> int:
+    """Count individual passing test cases, excluding suite/report summary lines."""
+    count = 0
+    for line in stdout.splitlines():
+        s = line.strip()
+        if not s or "PASS" not in s:
+            continue
+        if "===" in s or "ALL " in s or "SUMMARY" in s or "checks PASS" in s:
+            continue
+        if re.match(r"^(?:\[PASS\]|PASS\b|.*\bPASS$)", s):
+            count += 1
+    return count
+
+
 def _run_one_qemu_suite(name: str, arch: str, srcs):
     t0 = time.monotonic()
     out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"
     try:
-        toolchain.build_qemu_elf(arch, srcs, out_elf)
+        defines = ["MC_HAS_WIFI=0", "MC_HAS_SW_BLE=0"] if name == "arm-flashops-error" else None
+        toolchain.build_qemu_elf(arch, srcs, out_elf, defines=defines)
     except SystemExit as exc:
         dt = time.monotonic() - t0
         raise RuntimeError(f"=== FAILED BUILD {name} (rc={exc.code}, {dt:.1f}s) ===") from exc
@@ -153,8 +213,12 @@ def _run_one_qemu_suite(name: str, arch: str, srcs):
     if res.returncode != 0:
         msg = f"=== FAILED {name} (rc={res.returncode}, {dt:.1f}s) ===\n{res.stdout}\n{res.stderr}"
         raise RuntimeError(msg)
-    pass_lines = [l for l in res.stdout.splitlines() if "PASS" in l and "===" not in l and "ALL " not in l]
-    return name, len(pass_lines), dt
+    n_pass = _count_qemu_pass_checks(res.stdout)
+    if n_pass <= 0:
+        raise RuntimeError(
+            f"=== FAILED {name} (0 PASS checks parsed, {dt:.1f}s) ===\n{res.stdout}\n{res.stderr}"
+        )
+    return name, n_pass, dt
 
 
 def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
@@ -179,7 +243,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
         arch_suites = [
             ("crypto", f"{arch}-crypto", arch, [*crypto, *crt, "tests/test_crypto.c"]),
             ("protocol", f"{arch}-protocol", arch, [
-                *crypto, *core, _rel_mod(arch, "proto", "mcrs_ext"), radio,
+                *crypto, *core, _rel_mod(arch, "proto", "mcep_ext"), radio,
                 *crt, "tests/mock_hal.c", "tests/test_protocol.c",
             ]),
             ("ota", f"{arch}-ota", arch, [*crypto, *xt_div, *ota, *crt, "tests/test_ota.c"]),
@@ -187,7 +251,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("rs-ext", f"{arch}-rs-ext", arch, [*crypto, *core, *proto_all, *crt, "tests/test_rs_ext.c"]),
             ("proto-parity", f"{arch}-proto-parity", arch, [
                 *crypto, *core, *proto_no_ui, *ota, radio,
-                *crt, "tests/mock_hal.c", "tests/test_proto_parity.c",
+                *crt, "tests/mock_hal.c", "tests/test_proto_parity.c", "tests/test_rs291_prefs.c",
             ]),
             ("console-api", f"{arch}-console-api", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net, radio,
@@ -203,11 +267,11 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 _rel_mod(arch, "proto", "bridge_net"),
                 _rel_mod(arch, "proto", "timesync"),
                 _rel_mod(arch, "proto", "timeserve"),
-                *net, *crt, "tests/test_wifi.c",
+                *ota, *net, *crt, "tests/test_wifi.c",
             ]),
             ("sensors", f"{arch}-sensors", arch, [
                 *crypto, *core,
-                _rel_mod(arch, "proto", "mcrs_ext"),
+                _rel_mod(arch, "proto", "mcep_ext"),
                 _rel_mod(arch, "proto", "lpp_sensors"),
                 _rel_mod(arch, "proto", "storage_fs"),
                 _rel_mod(arch, "hal", "i2c_sensors"),
@@ -218,10 +282,32 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 f"tests/ble_drv_{arch}_wrap.S",
                 *crt, "tests/test_ble_drv.c",
             ]),
+            ("spooler", f"{arch}-spooler", arch, [
+                *crypto, *core,
+                _rel_mod(arch, "proto", "mcep_ext"),
+                _rel_mod(arch, "proto", "timesync"),
+                _rel_mod(arch, "proto", "spooler"),
+                *crt, "tests/test_spooler.c",
+            ]),
         ]
+        if arch == "arm":
+            arch_suites.append(("promicro-identity", "arm-promicro-identity", arch, [
+                *crypto, *core, *proto_no_ui, *ota, *net, radio,
+                *crt, "tests/mock_hal.c", "tests/test_promicro_identity.c",
+            ]))
+            arch_suites.append(("flashops-error", "arm-flashops-error", arch, [
+                *crt, "src/proto/storage_fs.c", "src/app/app_common.c",
+                "arch/arm/hal/nvmc_rng.S", "tests/test_arm_flashops.c",
+            ]))
         if arch == "xtensa":
             arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [
-                *crt, "src/proto/storage_fs.c", "tests/test_comp_identity_reboot.c",
+                *crt, "src/proto/storage_fs.c",
+                "src/app/app_common.c", "src/app/app_runtime.c",
+                "tests/test_comp_identity_reboot.c",
+            ]))
+        if arch in ("rv32", "xtensa"):
+            arch_suites.append(("esp-ota", f"{arch}-esp-ota", arch, [
+                *crt, "tests/test_esp_ota_health.c",
             ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
@@ -281,6 +367,7 @@ def verify_uf2(uf2_path: Path, bin_path: Path):
     nblocks = len(data) // 512
     payload = bytearray()
     base_addr = None
+    expected_addr = None
     for idx in range(nblocks):
         blk = data[idx * 512 : (idx + 1) * 512]
         m0, m1, flags, addr, psz, bno, tot, fam = struct.unpack_from("<IIIIIIII", blk, 0)
@@ -288,15 +375,32 @@ def verify_uf2(uf2_path: Path, bin_path: Path):
         assert m0 == 0x0A324655 and m1 == 0x9E5D5157 and mend == 0x0AB16F30
         assert fam == 0xADA52840, f"{uf2_path}: wrong UF2 family 0x{fam:X}"
         assert bno == idx and tot == nblocks
-        assert addr < 0xEA000, f"{uf2_path}: block exceeds Adafruit UF2 limit 0xEA000"
+        assert 0 < psz <= 256, f"{uf2_path}: invalid block payload size {psz} at block {idx}"
+        assert addr + psz <= 0xEA000, f"{uf2_path}: block exceeds Adafruit UF2 limit 0xEA000"
         if base_addr is None:
             base_addr = addr
+            expected_addr = addr
+        else:
+            assert addr == expected_addr, (
+                f"{uf2_path}: non-contiguous UF2 block {idx}: expected 0x{expected_addr:X}, got 0x{addr:X}"
+            )
+        expected_addr += psz
         payload.extend(blk[32 : 32 + psz])
     assert base_addr == 0x26000, f"{uf2_path}: expected base 0x26000, got 0x{base_addr:X}"
+    bin_bytes = bin_path.read_bytes()
+    pad_len = len(payload) - len(bin_bytes)
+    assert 0 <= pad_len < 256, (
+        f"{uf2_path}: reconstructed payload ({len(payload)} B) does not match {bin_path.name} ({len(bin_bytes)} B)"
+    )
+    assert bytes(payload[: len(bin_bytes)]) == bin_bytes, (
+        f"{uf2_path}: reconstructed UF2 payload bytes differ from {bin_path.name}"
+    )
+    assert all(b in (0x00, 0xFF) for b in payload[len(bin_bytes) :]), (
+        f"{uf2_path}: unexpected non-pad trailing bytes after {bin_path.name} payload"
+    )
     init_sp, reset_vec = struct.unpack_from("<II", payload, 0)
     assert 0x20004000 <= init_sp <= 0x20040000 and (init_sp & 7) == 0, f"{uf2_path}: bad SP 0x{init_sp:X}"
     assert (reset_vec & 1) == 1 and 0x26000 <= reset_vec < 0x8F000, f"{uf2_path}: bad Reset_Handler 0x{reset_vec:X}"
-    bin_bytes = bin_path.read_bytes()
     assert elf2uf2.crc16(bin_bytes) == 0, f"{bin_path}: zero-CRC Nordic CRC-16 check failed"
     idx_magic = bin_bytes.rfind(b"MCRS-NRF")
     assert idx_magic > 0, f"{bin_path}: missing MCRS-NRF trailer"
@@ -304,7 +408,7 @@ def verify_uf2(uf2_path: Path, bin_path: Path):
     expected_sha = bin_bytes[idx_magic + 32 : idx_magic + 64]
     actual_sha = hashlib.sha256(bin_bytes[:app_len]).digest()
     assert load_addr == 0x26000 and chip == 0x52840 and actual_sha == expected_sha, f"{bin_path}: trailer SHA mismatch"
-    return nblocks, app_len
+    return nblocks, app_len, len(payload)
 
 
 def verify_esp_image(chip: str, bin_path: Path):
@@ -323,23 +427,36 @@ _XTENSA_DISASM_VERIFIED: set[tuple[int, int, int]] = set()
 
 def verify_xtensa_disasm(board: str, role: str):
     objdump = toolchain.XTENSA_OBJDUMP
-    obj_root = ROOT / "build" / f"{board}-{role}" / "obj"
+    build_dir = ROOT / "build" / f"{board}-{role}"
+    obj_root = build_dir / "obj"
+    ltrans_dir = build_dir / "ltrans"
     use_cache = toolchain.is_cache_enabled()
-    for obj in sorted(obj_root.rglob("*.o")):
+
+    objs = sorted(obj_root.rglob("*.o"))
+    if ltrans_dir.is_dir():
+        ltrans_objs = sorted(ltrans_dir.glob("*.ltrans*.o"))
+        assert ltrans_objs, f"{ltrans_dir}: expected Xtensa LTO .ltrans*.o artifacts for opcode verification"
+        objs.extend(ltrans_objs)
+
+    for obj in objs:
+        is_ltrans = obj.parent == ltrans_dir
         st = obj.stat()
         sig = (st.st_ino, st.st_size, st.st_mtime_ns)
-        if use_cache and sig in _XTENSA_DISASM_VERIFIED:
+        if use_cache and not is_ltrans and sig in _XTENSA_DISASM_VERIFIED:
             continue
         res = subprocess.run(
             [str(objdump), "-d", str(obj)],
             capture_output=True, text=True,
         )
-        bad = re.findall(r"\t(muluh|mulsh|quou|remu)\b", res.stdout)
+        assert res.returncode == 0, (
+            f"{obj}: objdump failed (rc={res.returncode}): {res.stderr.strip()}"
+        )
+        bad = re.findall(r"\t(muluh|mulsh|quou|remu|salt|saltu)\b", res.stdout)
         assert not bad, f"{obj}: forbidden Xtensa opcodes found: {set(bad)}"
         if obj.name == "mem.o":
             calls = re.findall(r"\t(call(?:0|4|8|12|x0|x4|x8|x12))\b", res.stdout)
             assert not calls, f"{obj}: unexpected call instruction in freestanding runtime primitive: {set(calls)}"
-        if use_cache:
+        if use_cache and not is_ltrans:
             _XTENSA_DISASM_VERIFIED.add(sig)
 
 
@@ -356,6 +473,11 @@ def verify_installer(board: str, expected_base: int, quiet: bool = False):
     return t, d, b, len(data), f"ARM @0x{expected_base:X} ({len(data)}B / 12KB OK)"
 
 
+# Core symbols guaranteed to survive full LTO on every board+role:
+# pure-ASM crypto primitives + multi-caller Phase 2 dispatch entry points.
+# Single-caller C helpers (mc_zlib_inflate_stream, mc_release_verify_envelope,
+# mc_inplace_build_plan, mc_gps_parse_nmea, mc_ui_render) are legally internalized
+# and inlined by LTO (and verified directly by all 33 QEMU suites).
 REQUIRED_LIVE_SYMBOLS = (
     "mc_sha256",
     "mc_aes128_encrypt_block",
@@ -363,20 +485,20 @@ REQUIRED_LIVE_SYMBOLS = (
     "mc_ed25519_verify",
     "mc_ed25519_key_exchange",
     "mc_ota_handle_req",
-    "mc_zlib_inflate_stream",
-    "mc_release_verify_envelope",
-    "mc_inplace_build_plan",
     "mc_p256_ecdh",
+    "mc_mcep_handle_cmd",
+    "mc_timesync_verify_token",
+)
+
+# ESP32-C6 / ESP32-S3 use our freestanding ATT/SMP stack called from ASM BLE HAL;
+# ARM nRF52840 firmware uses Nordic SoftDevice S140 for ATT/SMP instead.
+REQUIRED_ESP_BLE_SYMBOLS = (
     "mc_ble_handle_att",
     "mc_ble_handle_smp",
-    "mc_mcrs_handle_cmd",
-    "mc_timesync_verify_token",
-    "mc_gps_parse_nmea",
-    "mc_ui_render",
 )
 
 
-def verify_live_symbols(arch: str, elf_path: Path):
+def verify_live_symbols(arch: str, elf_path: Path, board: str = "", role: str = ""):
     nm_tool = toolchain.XTENSA_NM if arch == "xtensa" else toolchain.LLVM_NM
     res = subprocess.run([str(nm_tool), "--defined-only", str(elf_path)], capture_output=True, text=True, check=True)
     defined = set()
@@ -384,7 +506,10 @@ def verify_live_symbols(arch: str, elf_path: Path):
         parts = line.split()
         if len(parts) >= 3:
             defined.add(parts[2])
-    missing = [s for s in REQUIRED_LIVE_SYMBOLS if s not in defined]
+    expected = list(REQUIRED_LIVE_SYMBOLS)
+    if arch in ("rv32", "xtensa"):
+        expected.extend(REQUIRED_ESP_BLE_SYMBOLS)
+    missing = [s for s in expected if s not in defined]
     assert not missing, f"{elf_path}: missing live Phase 2 symbols (GC'd?): {missing}"
 
 
@@ -399,23 +524,32 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
     arch = cfg["arch"]
     toolchain.build_board(board, role, quiet=quiet)
     elf = ROOT / "dist" / f"{board}-{role}.elf"
-    verify_live_symbols(arch, elf)
+    verify_live_symbols(arch, elf, board=board, role=role)
     text_b, data_b, bss_b = parse_size(arch, elf)
     if cfg["pkg"] == "uf2":
         uf2 = ROOT / "dist" / f"{board}-{role}.uf2"
         binf = ROOT / "dist" / f"{board}-{role}.bin"
-        nblk, app_len = verify_uf2(uf2, binf)
+        nblk, app_len, uf2_payload_len = verify_uf2(uf2, binf)
         pkg_sz = binf.stat().st_size
         # Guard: internal-flash nRF52840 images must stay strictly below OTA_NRF_STAGE_BASE
-        # so OTA staging never erases running code and _sram_nvmc_apply_app src/dst stay disjoint.
+        # (after 256-byte UF2 block alignment) so OTA staging never erases running code and
+        # _sram_nvmc_apply_app src/dst stay disjoint.
+        headroom_str = ""
         if board != "t-echo":
-            stage_base = 0x60000 if role == "repeater" else 0x50000
+            stage_base = 0x60000 if role == "repeater" else 0x57000
             max_app = stage_base - 0x26000
-            assert pkg_sz <= max_app, (
-                f"{board}-{role}.bin ({pkg_sz} B) exceeds nRF52840 OTA_NRF_STAGE_BASE "
-                f"0x{stage_base:X} budget ({max_app} B)"
+            assert pkg_sz <= max_app and uf2_payload_len <= max_app, (
+                f"{board}-{role}.bin ({pkg_sz} B, UF2 aligned {uf2_payload_len} B) exceeds nRF52840 "
+                f"OTA_NRF_STAGE_BASE 0x{stage_base:X} budget ({max_app} B)"
             )
-        detail = f"UF2 {nblk} blks, CRC16=0, MCRS-NRF OK"
+            free_b = max_app - uf2_payload_len
+            headroom_str = f", +{free_b}B free"
+            if free_b < 4096:
+                print(
+                    f"[WARN] {board}-{role}: tight internal-flash UF2 headroom ({free_b} B left of {max_app} B)",
+                    file=sys.stderr,
+                )
+        detail = f"UF2 {nblk} blks{headroom_str}, CRC16=0, MCRS-NRF OK"
     else:
         binf = ROOT / "dist" / f"{board}-{role}.bin"
         entry = verify_esp_image(cfg["pkg"], binf)
@@ -450,14 +584,16 @@ def main():
         toolchain.set_cache_enabled(False)
     toolchain.reset_cache_stats()
 
-    arches = _parse_filter_list(args.arch)
+    arches = _resolve_arch_filter(_parse_filter_list(args.arch))
     suite_filter = _parse_filter_list(args.suite)
-    board_filter = _parse_filter_list(args.board)
+    board_filter = _resolve_board_filter(_parse_filter_list(args.board))
     t_start = time.monotonic()
     report = {"purity": None, "qemu": None, "binaries": [], "cache": None}
 
     if not args.skip_purity:
         report["purity"] = check_source_purity()
+        if gen_c_consts.check_consts() != 0:
+            raise SystemExit(1)
     if not args.only_build:
         report["qemu"] = run_qemu_suites(arches=arches, suite_filter=suite_filter, jobs=args.jobs)
     if args.only_qemu:
@@ -488,6 +624,16 @@ def main():
         for inst_board, base in (("promicro", 0xEA000), ("t-echo", 0xED000))
         if (not arches or "arm" in arches) and (not board_filter or inst_board in board_filter)
     ]
+
+    if not targets and not installers:
+        arch_str = ",".join(sorted(arches)) if arches else "all"
+        board_str = ",".join(sorted(board_filter)) if board_filter else "all"
+        print(
+            f"[ERROR] no firmware targets matched the filters (--arch {arch_str} --board {board_str}); "
+            "refusing to report a green build with zero targets",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     print(f"\n=== Building & validating {len(targets)} firmware images + {len(installers)} installers (jobs={args.jobs}) ===")
     rows = []

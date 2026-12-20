@@ -13,7 +13,6 @@
  *   ble_c6_host.inc — L2CAP <-> mc_ble_* bridge & public hal_ble_* API
  * ============================================================================ */
 
-#undef BOARD_XIAO_C6
 #include "ble_consts.inc"
 
 #include "ble/ble_c6_bb.inc"

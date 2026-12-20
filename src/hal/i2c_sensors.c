@@ -14,330 +14,24 @@
  *   9. DS3231 (0x68)           -> external UTC RTC sync on boot
  * ============================================================================ */
 #include "mc_core.h"
-
-extern void hal_delay_ms(u32 ms);
-extern u32  hal_read_batt_mv(void)  __attribute__((weak));
-extern i32  hal_read_temp_dC(void)  __attribute__((weak));
-
-/* ---- Per-ISA CayenneLPP & sensor decoder prototypes (src/proto/lpp_sensors.c) ---- */
-extern u32 mc_sensor_decode_sht3x_4x(const u8 *raw6, u32 is_sht4x, i32 *out2);
-extern u32 mc_sensor_decode_ds3231(const u8 *cal7, u8 ctrl, u8 status, u32 *out_epoch);
-
-#if defined(ARCH_ARM)
-extern u32 mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
-extern u32 mc_lpp_add_hum(u8 *b, u32 cap, u32 pos, u8 ch, u32 h2);
-extern u32 mc_lpp_add_baro(u8 *b, u32 cap, u32 pos, u8 ch, u32 p10);
-extern u32 mc_lpp_add_volt(u8 *b, u32 cap, u32 pos, u8 ch, i32 mv);
-extern u32 mc_lpp_add_curr(u8 *b, u32 cap, u32 pos, u8 ch, i32 ma);
-extern u32 mc_lpp_add_power(u8 *b, u32 cap, u32 pos, u8 ch, i32 w);
-extern u32 mc_sensor_decode_ina219(const u8 *regs6, u16 cfg, i32 *out3);
-extern u32 mc_sensor_decode_ina226(const u8 *regs6, u16 die_id, u16 cfg, i32 *out3);
-extern u32 mc_sensor_decode_bme280(const u8 *cal33, const u8 *d8, i32 *out4);
-#elif defined(ARCH_RV32)
-extern u32 mc_lpp_add_temp(u8 *b, u32 cap, u8 ch, i32 t10);
-extern u32 mc_lpp_add_hum(u8 *b, u32 cap, u8 ch, u32 h2);
-extern u32 mc_lpp_add_baro(u8 *b, u32 cap, u8 ch, u32 p10);
-extern u32 mc_lpp_add_volt(u8 *b, u32 cap, u8 ch, i32 cv);
-extern u32 mc_lpp_add_curr(u8 *b, u32 cap, u8 ch, i32 ma);
-extern u32 mc_lpp_add_power(u8 *b, u32 cap, u8 ch, u32 w);
-extern u32 mc_sensor_decode_ina219(u16 bus, i16 cur, u16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, i32 *out3);
-#else /* ARCH_XTENSA */
-extern u32 mc_lpp_add_temp(u8 *b, u32 pos, u32 cap, u8 ch, i32 t10);
-extern u32 mc_lpp_add_hum(u8 *b, u32 pos, u32 cap, u8 ch, u32 h2);
-extern u32 mc_lpp_add_baro(u8 *b, u32 pos, u32 cap, u8 ch, u32 p10);
-extern u32 mc_lpp_add_volt(u8 *b, u32 pos, u32 cap, u8 ch, i32 cv);
-extern u32 mc_lpp_add_curr(u8 *b, u32 pos, u32 cap, u8 ch, i32 ma);
-extern u32 mc_lpp_add_power(u8 *b, u32 pos, u32 cap, u8 ch, u32 w);
-extern u32 mc_sensor_decode_ina219(u16 bus, i16 cur, i16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, i32 *out3);
-#endif
+#include "mc_board.h"
+#include "mc_hal.h"
 
 /* ============================================================================
- * Per-ISA Low-Level I2C Transport (weak on RV32/Xtensa so tests/emu override)
+ * Unified Low-Level I2C Transport (implemented in arch/<isa>/hal/ ASM)
  * ============================================================================ */
-#if defined(ARCH_ARM)
-extern u8   board_config[];
-extern void hal_twim_init(void);
-extern u32  hal_twim_probe(u32 addr);
-extern u32  hal_twim_write(u32 addr, const u8 *tx, u32 len);
-extern u32  hal_twim_read(u32 addr, u8 *rx, u32 len);
-extern u32  hal_twim_write_read(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len);
-
-static u32 i2c_has_bus(void) { return board_config[26] != 0xFFu; }
-static void i2c_bus_init(void) { hal_twim_init(); }
-static u32 i2c_probe(u32 addr) { return hal_twim_probe(addr); } /* 0=ACK, 1=NACK, 2=stuck */
-static u32 i2c_write(u32 addr, const u8 *tx, u32 len) { return hal_twim_write(addr, tx, len); }
-static u32 i2c_read(u32 addr, u8 *rx, u32 len) { return hal_twim_read(addr, rx, len); }
-static u32 i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
-    return hal_twim_write_read(addr, tx, tl, rx, rl);
-}
-
-#elif defined(ARCH_RV32)
-extern u32 g_esp_sim_flash_ptr __attribute__((weak));
-
-#define RV_IOMUX_BASE         0x60090000u
-#define RV_GPIO_BASE          0x60091000u
-#define RV_PIN_SDA            22u
-#define RV_PIN_SCL            23u
-#define RV_SDA_MASK           (1u << RV_PIN_SDA)
-#define RV_SCL_MASK           (1u << RV_PIN_SCL)
-#define RV_IOMUX_I2C_OD_PU    ((1u << 12) | (2u << 10) | (1u << 9) | (1u << 8))
-
-static inline volatile u32 *rv_reg(u32 addr) { return (volatile u32 *)(uintptr_t)addr; }
-static void rv_half(void) {
-    for (volatile u32 i = 0; i < 240u; i++) __asm__ volatile("");
-}
-static void rv_sda_lo(void) { *rv_reg(RV_GPIO_BASE + 0x0Cu) = RV_SDA_MASK; *rv_reg(RV_GPIO_BASE + 0x24u) = RV_SDA_MASK; }
-static void rv_sda_hi(void) { *rv_reg(RV_GPIO_BASE + 0x28u) = RV_SDA_MASK; }
-static void rv_scl_lo(void) { *rv_reg(RV_GPIO_BASE + 0x0Cu) = RV_SCL_MASK; *rv_reg(RV_GPIO_BASE + 0x24u) = RV_SCL_MASK; }
-static void rv_scl_hi(void) {
-    *rv_reg(RV_GPIO_BASE + 0x28u) = RV_SCL_MASK;
-    for (u32 i = 0; i < 5000u; i++) {
-        if ((*rv_reg(RV_GPIO_BASE + 0x3Cu) & RV_SCL_MASK) != 0u) break;
-    }
-}
-static void rv_start(void) { rv_sda_hi(); rv_scl_hi(); rv_half(); rv_sda_lo(); rv_half(); rv_scl_lo(); rv_half(); }
-static void rv_stop(void)  { rv_sda_lo(); rv_half(); rv_scl_hi(); rv_half(); rv_sda_hi(); rv_half(); }
-static u32 rv_tx_byte(u8 b) {
-    for (u32 i = 0; i < 8u; i++) {
-        if (b & 0x80u) rv_sda_hi(); else rv_sda_lo();
-        rv_half(); rv_scl_hi(); rv_half(); rv_scl_lo();
-        b <<= 1;
-    }
-    rv_sda_hi(); rv_half(); rv_scl_hi(); rv_half();
-    u32 ack = ((*rv_reg(RV_GPIO_BASE + 0x3Cu) & RV_SDA_MASK) == 0u) ? 1u : 0u;
-    rv_scl_lo(); rv_half();
-    return ack;
-}
-static u8 rv_rx_byte(u32 send_ack) {
-    u8 acc = 0u;
-    rv_sda_hi();
-    for (u32 i = 0; i < 8u; i++) {
-        rv_half(); rv_scl_hi(); rv_half();
-        acc = (u8)((acc << 1) | (((*rv_reg(RV_GPIO_BASE + 0x3Cu) & RV_SDA_MASK) != 0u) ? 1u : 0u));
-        rv_scl_lo();
-    }
-    if (send_ack) rv_sda_lo(); else rv_sda_hi();
-    rv_half(); rv_scl_hi(); rv_half(); rv_scl_lo(); rv_sda_hi(); rv_half();
-    return acc;
-}
-
-__attribute__((weak)) void _rv_i2c_bus_init(void) {
-    *rv_reg(RV_IOMUX_BASE + 0x04u + RV_PIN_SDA * 4u) = RV_IOMUX_I2C_OD_PU;
-    *rv_reg(RV_IOMUX_BASE + 0x04u + RV_PIN_SCL * 4u) = RV_IOMUX_I2C_OD_PU;
-    *rv_reg(RV_GPIO_BASE + 0x554u + RV_PIN_SDA * 4u) = 128u;
-    *rv_reg(RV_GPIO_BASE + 0x554u + RV_PIN_SCL * 4u) = 128u;
-    *rv_reg(RV_GPIO_BASE + 0x74u  + RV_PIN_SDA * 4u) = 4u;
-    *rv_reg(RV_GPIO_BASE + 0x74u  + RV_PIN_SCL * 4u) = 4u;
-    *rv_reg(RV_GPIO_BASE + 0x0Cu) = RV_SDA_MASK | RV_SCL_MASK;
-    *rv_reg(RV_GPIO_BASE + 0x28u) = RV_SDA_MASK | RV_SCL_MASK;
-    rv_half();
-    if ((*rv_reg(RV_GPIO_BASE + 0x3Cu) & RV_SDA_MASK) == 0u) {
-        for (u32 i = 0; i < 9u; i++) { rv_scl_lo(); rv_half(); rv_scl_hi(); rv_half(); }
-        rv_stop();
-    }
-}
-__attribute__((weak)) u32 _rv_i2c_probe(u32 addr) {
-    rv_start();
-    u32 ack = rv_tx_byte((u8)(addr << 1));
-    rv_stop();
-    return ack; /* 1=ACK, 0=NACK */
-}
-__attribute__((weak)) u32 _rv_i2c_write(u32 addr, const u8 *tx, u32 len) {
-    rv_start();
-    if (!rv_tx_byte((u8)(addr << 1))) { rv_stop(); return 1u; }
-    for (u32 i = 0; i < len; i++) {
-        if (!rv_tx_byte(tx[i])) { rv_stop(); return 1u; }
-    }
-    rv_stop();
-    return 0u;
-}
-__attribute__((weak)) u32 _rv_i2c_read(u32 addr, u8 *rx, u32 len) {
-    if (len == 0u) return 1u;
-    rv_start();
-    if (!rv_tx_byte((u8)((addr << 1) | 1u))) { rv_stop(); return 1u; }
-    for (u32 i = 0; i < len; i++) rx[i] = rv_rx_byte(i + 1u < len);
-    rv_stop();
-    return 0u;
-}
-__attribute__((weak)) u32 _rv_i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
-    if (tl == 0u || rl == 0u) return 1u;
-    rv_start();
-    if (!rv_tx_byte((u8)(addr << 1))) { rv_stop(); return 1u; }
-    for (u32 i = 0; i < tl; i++) {
-        if (!rv_tx_byte(tx[i])) { rv_stop(); return 1u; }
-    }
-    rv_start();
-    if (!rv_tx_byte((u8)((addr << 1) | 1u))) { rv_stop(); return 1u; }
-    for (u32 i = 0; i < rl; i++) rx[i] = rv_rx_byte(i + 1u < rl);
-    rv_stop();
-    return 0u;
-}
-
 static u32 i2c_has_bus(void) {
-    const u32 *sim = (const u32 *)mc_weak_ptr(&g_esp_sim_flash_ptr);
-    return (sim && *sim != 0u) ? 0u : 1u;
+    if (hal_is_sim() != 0u) return 0u;
+    const McBoardDesc *bd = mc_board_desc();
+    return (bd && bd->i2c_sda != BDESC_PIN_NONE) ? 1u : 0u;
 }
-static void i2c_bus_init(void) { _rv_i2c_bus_init(); }
-static u32 i2c_probe(u32 addr) { return _rv_i2c_probe(addr) ? 0u : 1u; }
-static u32 i2c_write(u32 addr, const u8 *tx, u32 len) { return _rv_i2c_write(addr, tx, len); }
-static u32 i2c_read(u32 addr, u8 *rx, u32 len) { return _rv_i2c_read(addr, rx, len); }
-static u32 i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
-    return _rv_i2c_wr_rd(addr, tx, tl, rx, rl);
+static void i2c_bus_init(void) { hal_i2c_init(); }
+static u32  i2c_probe(u32 addr) { return hal_i2c_probe(addr); } /* 0=ACK, 1=NACK, 2=stuck */
+static u32  i2c_write(u32 addr, const u8 *tx, u32 len) { return hal_i2c_write(addr, tx, len); }
+static u32  i2c_read(u32 addr, u8 *rx, u32 len) { return hal_i2c_read(addr, rx, len); }
+static u32  i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
+    return hal_i2c_write_read(addr, tx, tl, rx, rl);
 }
-
-#else /* ARCH_XTENSA (ESP32-S3 I2C0 MMIO) */
-extern u32  g_esp_sim_flash_ptr __attribute__((weak));
-extern void hal_i2c0_hw_reset(void) __attribute__((weak));
-extern u8   g_board_cfg[];
-
-#define XTS_I2C0_BASE      0x60013000u
-#define XTS_SYSTEM_BASE    0x600C0000u
-#define XTS_CTR_MASTER     0x0318u
-#define XTS_CMD_RSTART     0x3000u
-#define XTS_CMD_WR_ACK     0x0900u
-#define XTS_CMD_STOP       0x1000u
-#define XTS_CMD_RD_ACK     0x1800u
-#define XTS_CMD_RD_NACK    0x1C01u
-#define XTS_INT_DONE       0x65A0u
-#define XTS_INT_ERR        0x6520u
-
-static inline volatile u32 *xts_i2c(u32 off) { return (volatile u32 *)(uintptr_t)(XTS_I2C0_BASE + off); }
-
-static void xts_i2c_hw_reset_fallback(void) {
-    /* ESP32-S3 silicon lacks reliable I2C_CTR.FSM_RST (esp-hal has_reliable_fsm_reset=false).
-     * Pulse SYSTEM_PERIP_RST_EN0 bit 7 (I2C_EXT0_RST) and restore 400 kHz XTAL master config. */
-    volatile u32 *sys = (volatile u32 *)(uintptr_t)XTS_SYSTEM_BASE;
-    sys[0x18u / 4u] |= (1u << 7);
-    sys[0x20u / 4u] |= (1u << 7);
-    __asm__ volatile("memw" ::: "memory");
-    sys[0x20u / 4u] &= ~(1u << 7);
-    __asm__ volatile("memw" ::: "memory");
-
-    *xts_i2c(0x04u) = XTS_CTR_MASTER;
-    *xts_i2c(0x50u) = 0x0377u;
-    *xts_i2c(0x54u) = 0x00200000u;
-    *xts_i2c(0x00u) = 49u;
-    *xts_i2c(0x38u) = (23u << 9) | 27u;
-    *xts_i2c(0x30u) = 11u;
-    *xts_i2c(0x34u) = 24u;
-    *xts_i2c(0x40u) = 49u;
-    *xts_i2c(0x44u) = 49u;
-    *xts_i2c(0x48u) = 49u;
-    *xts_i2c(0x4Cu) = 49u;
-    *xts_i2c(0x0Cu) = 0x3Fu;
-    *xts_i2c(0x78u) = 23u;
-    *xts_i2c(0x7Cu) = 23u;
-    *xts_i2c(0x18u) = 0x4101u;
-    *xts_i2c(0x24u) = 0xFFFFFFFFu;
-    *xts_i2c(0x04u) = XTS_CTR_MASTER | (1u << 11);
-    __asm__ volatile("memw" ::: "memory");
-}
-
-static void xts_i2c_prep(void) {
-    *xts_i2c(0x24u) = 0xFFFFFFFFu;
-    *xts_i2c(0x18u) = 0x7101u;
-    __asm__ volatile("memw" ::: "memory");
-    *xts_i2c(0x18u) = 0x4101u;
-    *xts_i2c(0x04u) = XTS_CTR_MASTER | (1u << 11);
-    __asm__ volatile("memw" ::: "memory");
-    for (u32 i = 0; i < 8u; i++) *xts_i2c(0x58u + i * 4u) = 0u;
-}
-
-static u32 xts_i2c_run(void) {
-    *xts_i2c(0x24u) = 0xFFFFFFFFu;
-    *xts_i2c(0x04u) = XTS_CTR_MASTER | (1u << 11);
-    __asm__ volatile("memw" ::: "memory");
-    *xts_i2c(0x04u) = XTS_CTR_MASTER | (1u << 5);
-    __asm__ volatile("memw" ::: "memory");
-    for (u32 i = 0; i < 200000u; i++) {
-        u32 raw = *xts_i2c(0x20u);
-        if (raw & XTS_INT_DONE) {
-            if ((raw & XTS_INT_ERR) == 0u) return 0u;
-            break;
-        }
-    }
-    void (*rst_fn)(void) = (void (*)(void))mc_weak_ptr((void *)hal_i2c0_hw_reset);
-    if (rst_fn) {
-        rst_fn();
-    } else {
-        xts_i2c_hw_reset_fallback();
-    }
-    return 1u;
-}
-
-__attribute__((weak)) u32 _xts_i2c_write(u32 addr, const u8 *tx, u32 len) {
-    if (len > 30u) return 1u;
-    xts_i2c_prep();
-    *xts_i2c(0x1Cu) = addr << 1;
-    for (u32 i = 0; i < len; i++) *xts_i2c(0x1Cu) = tx[i];
-    *xts_i2c(0x58u) = XTS_CMD_RSTART;
-    *xts_i2c(0x5Cu) = XTS_CMD_WR_ACK | (len + 1u);
-    *xts_i2c(0x60u) = XTS_CMD_STOP;
-    return xts_i2c_run();
-}
-
-__attribute__((weak)) u32 _xts_i2c_read(u32 addr, u8 *rx, u32 len) {
-    if (len == 0u || len > 30u) return 1u;
-    xts_i2c_prep();
-    *xts_i2c(0x1Cu) = (addr << 1) | 1u;
-    *xts_i2c(0x58u) = XTS_CMD_RSTART;
-    *xts_i2c(0x5Cu) = XTS_CMD_WR_ACK | 1u;
-    if (len > 1u) {
-        *xts_i2c(0x60u) = XTS_CMD_RD_ACK | (len - 1u);
-        *xts_i2c(0x64u) = XTS_CMD_RD_NACK;
-        *xts_i2c(0x68u) = XTS_CMD_STOP;
-    } else {
-        *xts_i2c(0x60u) = XTS_CMD_RD_NACK;
-        *xts_i2c(0x64u) = XTS_CMD_STOP;
-    }
-    if (xts_i2c_run() != 0u) return 1u;
-    for (u32 i = 0; i < len; i++) rx[i] = (u8)*xts_i2c(0x1Cu);
-    return 0u;
-}
-
-__attribute__((weak)) u32 _xts_i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
-    if (tl == 0u || rl == 0u || tl > 28u || rl > 28u) return 1u;
-    xts_i2c_prep();
-    *xts_i2c(0x1Cu) = addr << 1;
-    for (u32 i = 0; i < tl; i++) *xts_i2c(0x1Cu) = tx[i];
-    *xts_i2c(0x1Cu) = (addr << 1) | 1u;
-    *xts_i2c(0x58u) = XTS_CMD_RSTART;
-    *xts_i2c(0x5Cu) = XTS_CMD_WR_ACK | (tl + 1u);
-    *xts_i2c(0x60u) = XTS_CMD_RSTART;
-    *xts_i2c(0x64u) = XTS_CMD_WR_ACK | 1u;
-    if (rl > 1u) {
-        *xts_i2c(0x68u) = XTS_CMD_RD_ACK | (rl - 1u);
-        *xts_i2c(0x6Cu) = XTS_CMD_RD_NACK;
-        *xts_i2c(0x70u) = XTS_CMD_STOP;
-    } else {
-        *xts_i2c(0x68u) = XTS_CMD_RD_NACK;
-        *xts_i2c(0x6Cu) = XTS_CMD_STOP;
-    }
-    if (xts_i2c_run() != 0u) return 1u;
-    for (u32 i = 0; i < rl; i++) rx[i] = (u8)*xts_i2c(0x1Cu);
-    return 0u;
-}
-
-static u32 i2c_has_bus(void) {
-    const u32 *sim = (const u32 *)mc_weak_ptr(&g_esp_sim_flash_ptr);
-    if (sim && *sim != 0u) return 0u;
-    return (g_board_cfg[2] == 1u) ? 1u : 0u;
-}
-static void i2c_bus_init(void) {}
-static u32 i2c_probe(u32 addr) {
-    u8 z = 0u;
-    return _xts_i2c_write(addr, &z, 1u);
-}
-static u32 i2c_write(u32 addr, const u8 *tx, u32 len) { return _xts_i2c_write(addr, tx, len); }
-static u32 i2c_read(u32 addr, u8 *rx, u32 len) { return _xts_i2c_read(addr, rx, len); }
-static u32 i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
-    return _xts_i2c_wr_rd(addr, tx, tl, rx, rl);
-}
-#endif
 
 /* ============================================================================
  * Sensor State & Register Helpers
@@ -380,128 +74,50 @@ static u32 i2c_rd_be16(u32 addr, u8 reg, u16 *out) {
     return 0u;
 }
 
-/* ---- Cross-ISA LPP & Decoder Adapters ---- */
+/* ---- Canonical LPP & Decoder Helpers ---- */
 static u32 lpp_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_temp(b, cap, pos, ch, t10);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_temp(b + pos, cap - pos, ch, t10);
-#else
-    u32 r = mc_lpp_add_temp(b, pos, cap, ch, t10);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_hum(u8 *b, u32 cap, u32 pos, u8 ch, u32 h2) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_hum(b, cap, pos, ch, h2);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_hum(b + pos, cap - pos, ch, h2);
-#else
-    u32 r = mc_lpp_add_hum(b, pos, cap, ch, h2);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_baro(u8 *b, u32 cap, u32 pos, u8 ch, u32 p10) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_baro(b, cap, pos, ch, p10);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_baro(b + pos, cap - pos, ch, p10);
-#else
-    u32 r = mc_lpp_add_baro(b, pos, cap, ch, p10);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_volt_mv(u8 *b, u32 cap, u32 pos, u8 ch, i32 mv) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_volt(b, cap, pos, ch, mv);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_volt(b + pos, cap - pos, ch, mc_sdiv32(mv, 10));
-#else
-    u32 r = mc_lpp_add_volt(b, pos, cap, ch, mc_sdiv32(mv, 10));
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_curr_ma(u8 *b, u32 cap, u32 pos, u8 ch, i32 ma) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_curr(b, cap, pos, ch, ma);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_curr(b + pos, cap - pos, ch, ma);
-#else
-    u32 r = mc_lpp_add_curr(b, pos, cap, ch, ma);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_power_w(u8 *b, u32 cap, u32 pos, u8 ch, i32 w) {
-    if (w < 0) w = -w;
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_power(b, cap, pos, ch, w);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_power(b + pos, cap - pos, ch, (u32)w);
-#else
-    u32 r = mc_lpp_add_power(b, pos, cap, ch, (u32)w);
-    return r ? r : pos;
-#endif
 }
 
 static u32 decode_bme_unified(const u8 *cal33, const u8 *d8, i32 out3[3]) {
     i32 tmp[4] = { 0, 0, 0, 0 };
-#if defined(ARCH_ARM)
     if (!mc_sensor_decode_bme280(cal33, d8, tmp)) return 0u;
     out3[0] = tmp[0]; out3[1] = tmp[1]; out3[2] = tmp[2];
-#elif defined(ARCH_RV32)
-    if (!mc_sensor_decode_bme280(cal33, cal33 + 26u, d8, tmp)) return 0u;
-    out3[0] = tmp[0]; out3[1] = tmp[1]; out3[2] = (i32)(((u32)tmp[2] * 100u) >> 10);
-#else
-    if (!mc_sensor_decode_bme280(cal33, cal33 + 26u, d8, tmp)) return 0u;
-    out3[0] = tmp[0]; out3[1] = tmp[1]; out3[2] = tmp[2];
-#endif
     return 1u;
 }
 
 static u32 decode_ina219_unified(const u8 *regs6, i32 out3[3]) {
-    /* Standardized output: out3 = { bus_mv, cur_uA, pow_mW } */
-#if defined(ARCH_ARM)
     return mc_sensor_decode_ina219(regs6, 0x399Bu, out3);
-#elif defined(ARCH_RV32)
-    u16 bus = mc_rd_be16(regs6 + 0u);
-    i16 cur = (i16)mc_rd_be16(regs6 + 2u);
-    u16 pwr = mc_rd_be16(regs6 + 4u);
-    if (!mc_sensor_decode_ina219(bus, cur, pwr, out3)) return 0u;
-    out3[1] *= 100;
-    return 1u;
-#else
-    u16 bus = mc_rd_be16(regs6 + 0u);
-    i16 cur = (i16)mc_rd_be16(regs6 + 2u);
-    i16 pwr = (i16)mc_rd_be16(regs6 + 4u);
-    if (!mc_sensor_decode_ina219(bus, cur, pwr, out3)) return 0u;
-    out3[1] *= 1000;
-    return 1u;
-#endif
 }
 
 static u32 decode_ina226_unified(const u8 *regs6, u16 die_id, i32 out3[3]) {
-    /* Standardized output: out3 = { bus_mv, cur_uA, pow_mW } */
-#if defined(ARCH_ARM)
     return mc_sensor_decode_ina226(regs6, die_id, 0x4523u, out3);
-#else
-    u16 bus = mc_rd_be16(regs6 + 0u);
-    i16 cur = (i16)mc_rd_be16(regs6 + 2u);
-    u16 pwr = mc_rd_be16(regs6 + 4u);
-    if (!mc_sensor_decode_ina226(die_id, bus, cur, pwr, out3)) return 0u;
-    out3[1] *= 1000;
-    return 1u;
-#endif
 }
 
 /* ============================================================================
@@ -954,8 +570,8 @@ u32 hal_sensors_format_readings(void *node_ptr, u8 *out, u32 cap) {
 
     if (temp_fn) {
         i32 td = temp_fn();
-        if (td != (i32)(i16)MC_TEMP_INVALID) {
-            if (node) { node->temp_dc = (i16)td; node->temp_valid = 1u; }
+        mc_node_temp_sample(node, td);
+        if (td != (i32)MC_TEMP_INVALID) {
             sf_puts(&sb, " mcu=");
             sf_tenths(&sb, td);
             sf_putc(&sb, (u8)'C');

@@ -4,6 +4,10 @@
  * admission. The legacy software queue cannot tell whether a later HVX
  * call failed (e.g. unsubscribed CCCD). The caller retains the inbox slot
  * and retries a refused next-message reply separately. */
+    .global hal_ble_try_notify
+    .type hal_ble_try_notify, %function
+    .thumb_func
+hal_ble_try_notify:
     .global sd_ble_try_notify
     .type sd_ble_try_notify, %function
     .thumb_func
@@ -52,8 +56,16 @@ sd_ble_try_notify:
 2:  movs    r0, #0
     bx      lr
     .size sd_ble_try_notify, . - sd_ble_try_notify
+    .ltorg
+    .popsection
 
 /* An unauthenticated connection is still a live physical BLE link. */
+    .pushsection .text.sd_ble_alert_has_link, "ax", %progbits
+    .balign 4
+    .global hal_ble_alert_has_link
+    .type hal_ble_alert_has_link, %function
+    .thumb_func
+hal_ble_alert_has_link:
     .global sd_ble_alert_has_link
     .type sd_ble_alert_has_link, %function
     .thumb_func

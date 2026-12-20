@@ -53,11 +53,14 @@ hal_serial_init:
  * ---------------------------------------------------------------------------- */
 .section .text.hal_serial_write, "ax", @progbits
 .balign 4
+.globl hal_serial_try_write
+.type hal_serial_try_write, @function
+hal_serial_try_write:
 .globl hal_serial_write
 .type hal_serial_write, @function
 hal_serial_write:
-    beqz    a0, .Lusbw_ret
-    beqz    a1, .Lusbw_ret
+    beqz    a1, .Lusbw_ok
+    beqz    a0, .Lusbw_fail
 
     li      t0, USB_JTAG_BASE
     li      t4, 0                       /* bytes written in current 64B USB pkt */
@@ -72,7 +75,9 @@ hal_serial_write:
     bnez    t1, .Lusbw_send
     addi    t2, t2, -1
     bnez    t2, .Lusbw_wait
-    ret                                 /* USB host not draining; bail cleanly */
+.Lusbw_fail:
+    li      a0, 0
+    ret                                 /* USB host not draining; report failure */
 
 .Lusbw_send:
     lbu     t3, 0(a0)
@@ -89,10 +94,11 @@ hal_serial_write:
     j       .Lusbw_loop
 
 .Lusbw_flush:
-    beqz    t4, .Lusbw_ret
+    beqz    t4, .Lusbw_ok
     li      t1, USB_CONF_WR_DONE
     sw      t1, USB_EP1_CONF(t0)
-.Lusbw_ret:
+.Lusbw_ok:
+    li      a0, 1
     ret
 .size hal_serial_write, .-hal_serial_write
 
@@ -120,8 +126,19 @@ hal_serial_read_byte:
  * u32 hal_usb_host_active(void) -> 1 if USB host SOF seen within last 3000 ms
  *   Reads USB_DEVICE.FRAM_NUM (0x6000F024) & 0x7FF and updates g_ps_state.
  * ---------------------------------------------------------------------------- */
+.section .text.hal_serial_poll, "ax", @progbits
+.balign 4
+.globl hal_serial_poll
+.type hal_serial_poll, @function
+hal_serial_poll:
+    ret
+.size hal_serial_poll, .-hal_serial_poll
+
 .section .text.hal_usb_host_active, "ax", @progbits
 .balign 4
+.globl hal_is_ext_powered
+.type hal_is_ext_powered, @function
+hal_is_ext_powered:
 .globl hal_usb_host_active
 .type hal_usb_host_active, @function
 hal_usb_host_active:

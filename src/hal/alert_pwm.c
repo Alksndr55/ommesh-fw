@@ -14,9 +14,6 @@
 /* ============================================================================
  * ARM Cortex-M4F (nRF52840) — PWM1 / PWM2 EasyDMA
  * ============================================================================ */
-#define PIEZO_A MC_ALERT_PIEZO_A
-#define PIEZO_B MC_ALERT_PIEZO_B
-
 #ifdef MC_ALERT_TEST_REGS
 extern volatile u32 mc_alert_test_regs[];
 #define PWM1_REG(off) mc_alert_test_regs[(off)/4u]
@@ -31,12 +28,12 @@ extern void hal_gpio_cfg_out(u32 pin, u32 initial_level);
 #ifdef MC_ALERT_TEST_REGS
 extern volatile u32 mc_alert_test_ext_cnf;
 extern volatile u32 mc_alert_test_ext_regs[];
-#define EXT_PIN_CNF mc_alert_test_ext_cnf
+#define EXT_PIN_CNF(p) (*((void)(p), &mc_alert_test_ext_cnf))
 #define PWM2_REG(off) mc_alert_test_ext_regs[(off)/4u]
 #else
-#define EXT_PIN_CNF (*(volatile u32 *)(uintptr_t)( \
-    (((MC_ALERT_EXT_LED_PIN) >= 32u) ? 0x50000300u : 0x50000000u) + 0x700u + \
-    ((MC_ALERT_EXT_LED_PIN) & 31u) * 4u))
+#define EXT_PIN_CNF(p) (*(volatile u32 *)(uintptr_t)( \
+    (((p) >= 32u) ? 0x50000300u : 0x50000000u) + 0x700u + \
+    ((p) & 31u) * 4u))
 #define PWM2_REG(off) (*(volatile u32 *)(uintptr_t)(0x40022000u + (off)))
 #endif
 
@@ -47,8 +44,10 @@ static volatile u16 ext_samples[4] __attribute__((aligned(4))) = {
 u32 mc_alert_board_ext_stopped(void) { return PWM2_REG(0x104) != 0u; }
 
 void mc_alert_board_ext_led(u8 on) {
+    u32 ext_pin = mc_alert_ext_led_pin();
+    if (ext_pin == BDESC_PIN_NONE) return;
     if (!on) {
-        EXT_PIN_CNF = 2u;      /* High-Z immediately (DIR=input, INPUT=disconnect). */
+        EXT_PIN_CNF(ext_pin) = 2u; /* High-Z immediately (DIR=input, INPUT=disconnect). */
         if (!mc_alert_board_ext_stopped()) {
             PWM2_REG(0x004) = 1u; /* STOP completes after the <=1 ms current period. */
 #ifndef MC_ALERT_TEST_REGS
@@ -59,8 +58,8 @@ void mc_alert_board_ext_led(u8 on) {
         PWM2_REG(0x560) = DISCONNECTED;
         return;
     }
-    hal_gpio_cfg_out(MC_ALERT_EXT_LED_PIN, 0u);
-    PWM2_REG(0x560) = MC_ALERT_EXT_LED_PIN;
+    hal_gpio_cfg_out(ext_pin, 0u);
+    PWM2_REG(0x560) = ext_pin;
     PWM2_REG(0x564) = PWM2_REG(0x568) = PWM2_REG(0x56c) = DISCONNECTED;
     PWM2_REG(0x104) = 0u;     /* EVENTS_STOPPED */
     PWM2_REG(0x504) = 0u;     /* Up counter */
@@ -102,11 +101,13 @@ static void tone_stop(void) {
 }
 
 static void tone_pins(u8 mode) {
+    u32 pa = mc_alert_piezo_a_pin();
+    u32 pb = mc_alert_piezo_b_pin();
     /* Do not touch B in single-ended mode or claim any pins on quiet boot. */
-    hal_gpio_cfg_out(PIEZO_A, 0);
-    if (mode == 2u) hal_gpio_cfg_out(PIEZO_B, 0);
-    PWM1_REG(0x560) = PIEZO_A;
-    PWM1_REG(0x564) = (mode == 2u) ? PIEZO_B : DISCONNECTED;
+    hal_gpio_cfg_out(pa, 0);
+    if (mode == 2u) hal_gpio_cfg_out(pb, 0);
+    PWM1_REG(0x560) = pa;
+    PWM1_REG(0x564) = (mode == 2u) ? pb : DISCONNECTED;
     PWM1_REG(0x568) = DISCONNECTED;
     PWM1_REG(0x56c) = DISCONNECTED;
     PWM1_REG(0x104) = 0u;
@@ -283,17 +284,19 @@ static void esp_ledc_clk(u32 on) {
 
 #ifdef MC_ALERT_EXT_LED
 void mc_alert_board_ext_led(u8 on) {
+    u32 ext_pin = mc_alert_ext_led_pin();
+    if (ext_pin >= 49u) return;
     if (!on) {
-        esp_pin_enable(MC_ALERT_EXT_LED_PIN, 0u);
-        esp_pin_level(MC_ALERT_EXT_LED_PIN, 0u);
-        esp_pin_func(MC_ALERT_EXT_LED_PIN, ESP_SIG_GPIO_OUT);
-        esp_pin_iomux(MC_ALERT_EXT_LED_PIN, ESP_IOMUX_HIZ_VAL);
+        esp_pin_enable(ext_pin, 0u);
+        esp_pin_level(ext_pin, 0u);
+        esp_pin_func(ext_pin, ESP_SIG_GPIO_OUT);
+        esp_pin_iomux(ext_pin, ESP_IOMUX_HIZ_VAL);
         return;
     }
-    esp_pin_iomux(MC_ALERT_EXT_LED_PIN, ESP_IOMUX_OUT_VAL);
-    esp_pin_func(MC_ALERT_EXT_LED_PIN, ESP_SIG_GPIO_OUT);
-    esp_pin_level(MC_ALERT_EXT_LED_PIN, 1u);
-    esp_pin_enable(MC_ALERT_EXT_LED_PIN, 1u);
+    esp_pin_iomux(ext_pin, ESP_IOMUX_OUT_VAL);
+    esp_pin_func(ext_pin, ESP_SIG_GPIO_OUT);
+    esp_pin_level(ext_pin, 1u);
+    esp_pin_enable(ext_pin, 1u);
 }
 u32 mc_alert_board_ext_stopped(void) { return 0u; }
 #endif
@@ -303,12 +306,14 @@ static u8 esp_claimed_mode;
 static void esp_tone_stop(void) {
     if (!esp_claimed_mode) return;
 #if MC_ALERT_HAS_PIEZO
+    u32 pa = mc_alert_piezo_a_pin();
+    u32 pb = mc_alert_piezo_b_pin();
     /* Drive both claimed piezo lines equal-low before disabling LEDC. */
-    esp_pin_level(MC_ALERT_PIEZO_A, 0u);
-    esp_pin_func(MC_ALERT_PIEZO_A, ESP_SIG_GPIO_OUT);
+    esp_pin_level(pa, 0u);
+    esp_pin_func(pa, ESP_SIG_GPIO_OUT);
     if (esp_claimed_mode == 2u) {
-        esp_pin_level(MC_ALERT_PIEZO_B, 0u);
-        esp_pin_func(MC_ALERT_PIEZO_B, ESP_SIG_GPIO_OUT);
+        esp_pin_level(pb, 0u);
+        esp_pin_func(pb, ESP_SIG_GPIO_OUT);
     }
     LEDC_REG(0x00) = (1u << 4); /* SIG_OUT_EN=0, IDLE_LV=0, PARA_UP=1 */
 #if defined(ARCH_XTENSA)
@@ -351,16 +356,18 @@ void mc_alert_board_freq(u8 mode, u32 freq_hz) {
     LEDC_REG(0x00) = (1u << 2) | (1u << 4); /* TIMER_SEL=0, SIG_OUT_EN=1, PARA_UP=1 */
     LEDC_REG(0x0C) = (1u << 31);   /* DUTY_START=1 */
 
-    esp_pin_iomux(MC_ALERT_PIEZO_A, ESP_IOMUX_OUT_VAL);
-    esp_pin_level(MC_ALERT_PIEZO_A, 0u);
-    esp_pin_func(MC_ALERT_PIEZO_A, ESP_SIG_LEDC_OUT0);
-    esp_pin_enable(MC_ALERT_PIEZO_A, 1u);
+    u32 pa = mc_alert_piezo_a_pin();
+    u32 pb = mc_alert_piezo_b_pin();
+    esp_pin_iomux(pa, ESP_IOMUX_OUT_VAL);
+    esp_pin_level(pa, 0u);
+    esp_pin_func(pa, ESP_SIG_LEDC_OUT0);
+    esp_pin_enable(pa, 1u);
     if (mode == 2u) {
         /* Bridge B gets hardware-inverted LEDC CH0 (exact 180 deg phase). */
-        esp_pin_iomux(MC_ALERT_PIEZO_B, ESP_IOMUX_OUT_VAL);
-        esp_pin_level(MC_ALERT_PIEZO_B, 0u);
-        esp_pin_func(MC_ALERT_PIEZO_B, ESP_SIG_LEDC_OUT0 | ESP_OUT_INV_BIT);
-        esp_pin_enable(MC_ALERT_PIEZO_B, 1u);
+        esp_pin_iomux(pb, ESP_IOMUX_OUT_VAL);
+        esp_pin_level(pb, 0u);
+        esp_pin_func(pb, ESP_SIG_LEDC_OUT0 | ESP_OUT_INV_BIT);
+        esp_pin_enable(pb, 1u);
     }
     esp_claimed_mode = mode;
 #else

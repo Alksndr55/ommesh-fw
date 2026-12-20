@@ -13,7 +13,7 @@ sources.extend([
 ])
 elf = root / "build" / "t096-inbox-test" / "suite.elf"
 toolchain.build_qemu_elf("arm", sources, elf,
-                         defines=["ROLE_COMPANION=1", "TARGET_BOARD_T096=1", "MC_ALERT_TEST_REGS=1"])
+                         defines=["ROLE_COMPANION=1", "TARGET_BOARD_T096=1", *toolchain.board_cap_defines("t096"), "MC_ALERT_TEST_REGS=1"])
 result = toolchain.run_qemu_capture("arm", elf)
 print(result.stdout + result.stderr, end="")
 raise SystemExit(result.returncode)

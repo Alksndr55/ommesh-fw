@@ -55,7 +55,7 @@ OTA_SIGN_BOARDS = {
 
 INPLACE_NRF_BOARDS = {"promicro", "t114", "t096", "mesh-pocket"}
 LORA_LIMIT_DEFAULT = 163840
-LORA_LIMIT_T096 = (229376 // 3) * 2  # 152,916 B (2/3 of 224 KiB staging)
+LORA_LIMIT_T096 = (200704 // 3) * 2  # 133,802 B (2/3 of 196 KiB staging)
 
 
 def _ota_sign_cmd(explicit: Path | None) -> list[str]:

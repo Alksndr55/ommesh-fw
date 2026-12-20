@@ -5,10 +5,49 @@
  * ============================================================================ */
 
 #include "mc_ui.h"
-#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+extern u32 g_app_ble_active __attribute__((weak));
+extern u32 g_rptr_ble_en    __attribute__((weak));
+
+static u32 ui_ble_icon_visible(void) {
+    const u32 *act = (const u32 *)mc_weak_ptr((void *)&g_app_ble_active);
+    if (act) return (*act != 0u) ? 1u : 0u;
+    const u32 *en = (const u32 *)mc_weak_ptr((void *)&g_rptr_ble_en);
+    if (en) return (*en != 0u) ? 1u : 0u;
+    return 1u;
+}
+#if defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
 #define MC_COMP_T096_BADGE 1
 extern u32 mc_companion_ui_pending_messages(void);
 extern void mc_companion_ui_mark_seen(void);
+#endif
+
+/* Compile only the non-OLED display layouts needed by the target board; OLED (mode 0)
+ * stays enabled everywhere for fast remote screen capture (`screen_grab.py`) and
+ * T096/T114 TFT dirty-frame hashing. QEMU / unit-test builds (no TARGET_BOARD_*)
+ * keep all 3 layouts compiled. */
+#if defined(TARGET_BOARD_PROMICRO) || defined(TARGET_BOARD_HELTEC_V3) || \
+    defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_T3S3) || \
+    defined(TARGET_BOARD_XIAO_C6)
+#  define UI_HAS_TFT160    0
+#  define UI_HAS_LARGE     0
+#  define UI_HAS_COLOR_TFT 0
+#elif defined(TARGET_BOARD_T096)
+#  define UI_HAS_TFT160    1
+#  define UI_HAS_LARGE     0
+#  define UI_HAS_COLOR_TFT 1
+#elif defined(TARGET_BOARD_T114)
+#  define UI_HAS_TFT160    0
+#  define UI_HAS_LARGE     1
+#  define UI_HAS_COLOR_TFT 1
+#elif defined(TARGET_BOARD_T_ECHO) || defined(TARGET_BOARD_MESH_POCKET) || \
+      defined(TARGET_BOARD_HELTEC_PAPER)
+#  define UI_HAS_TFT160    0
+#  define UI_HAS_LARGE     1
+#  define UI_HAS_COLOR_TFT 0
+#else
+#  define UI_HAS_TFT160    1
+#  define UI_HAS_LARGE     1
+#  define UI_HAS_COLOR_TFT 1
 #endif
 
 /* ============================================================================
@@ -19,364 +58,173 @@ static void *g_ui_last_st;
 static const NodeState *g_ui_last_node;
 static u32 g_ui_last_ms;
 static u32 g_ui_ota_err_since_ms;
-#if defined(ARCH_RV32)
-static u32 g_rv_last_press_ms;
-#endif
+static u32 g_ui_msg_idx;
+static u32 g_ui_msg_last_cnt;
+static u32 g_ui_msg_scroll_off;
+static u32 g_ui_msg_next_off;
+static u8  s_ui_render_ro;
+
+static inline u32 ui_arm_deadline(u32 now_ms, u32 timeout) {
+    u32 dl = now_ms + timeout;
+    return (dl == 0u) ? 1u : dl;
+}
+static inline u32 ui_auto_expired(u32 now_ms, u32 lit_until) {
+    return (lit_until == 0u || (i32)(now_ms - lit_until) >= 0) ? 1u : 0u;
+}
+static inline u32 ui_manual_expired(u32 now_ms, u32 lit_until) {
+    return (lit_until != 0u && (i32)(now_ms - lit_until) >= 0) ? 1u : 0u;
+}
+#if !defined(ROLE_REPEATER)
 __attribute__((weak)) u32 g_ui_msg_seen;
+#endif
 i16 g_ui_noise_dbm;
 i16 g_ui_last_rssi;
 __attribute__((weak)) extern void app_ui_mark_dirty(void);
 
-#if defined(ARCH_ARM)
-typedef struct {
-    u32 down_at;
-    u32 last_up;
-    u8  is_down;
-    u8  long_sent;
-    u8  clicks;
-    u8  _pad;
-} UiBtnStateArm;
+/* Canonical McUiState accessors */
+static inline u8   ui_get_mode(const void *u) { return ((const McUiState *)u)->mode; }
+static inline u8   ui_get_page(const void *u) { return ((const McUiState *)u)->page_idx; }
+static inline void ui_set_page(void *u, u8 p) { ((McUiState *)u)->page_idx = p; }
+static inline u8   ui_get_waking(const void *u) { return ((const McUiState *)u)->waking; }
+static inline void ui_set_waking(void *u, u8 v) { ((McUiState *)u)->waking = v; }
+static inline u8   ui_get_unread(const void *u) { return ((const McUiState *)u)->unread; }
+#if !defined(ROLE_REPEATER)
+static inline void ui_set_unread(void *u, u8 v) { ((McUiState *)u)->unread = v; }
+#endif
+static inline u32  ui_get_timeout(const void *u) { u32 t = ((const McUiState *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
+static inline u32  ui_get_lit(const void *u) { return ((const McUiState *)u)->lit_until; }
+static inline void ui_set_lit(void *u, u32 v) { ((McUiState *)u)->lit_until = v; }
+static inline u32  ui_get_last_press(const void *u) { return ((const McUiState *)u)->last_press; }
+static inline void ui_set_last_press(void *u, u32 v) { ((McUiState *)u)->last_press = v; }
+static inline u8   ui_get_manoff(const void *u) { return ((const McUiState *)u)->manual_off; }
+static inline void ui_set_manoff(void *u, u8 v) { ((McUiState *)u)->manual_off = v; }
+static inline u8   ui_get_alert(const void *u) { return ((const McUiState *)u)->alert_code; }
+static inline u8   ui_get_home(const void *u) {
+    const McUiState *s = (const McUiState *)u;
+    u32 pcnt = s->page_count ? (u32)s->page_count
+                             : ((s->role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES);
+    return (s->home_page < pcnt) ? s->home_page : 0u;
+}
 
-typedef struct {
-    u8  mode;
-    u8  page_idx;
-    u8  waking;
-    u8  unread;
-    u32 timeout_ms;
-    u32 lit_until;
-    u32 last_press;
-    u8  manual_off;
-    u8  alert_code;
-    u16 _pad;
-    u32 alert_until;
-} UiStateArm;
+void mc_ui_init(McUiState *ui, u8 role, u8 page_count) {
+    if (!ui) return;
+    memset(ui, 0, sizeof(*ui));
+    ui->role       = role;
+    ui->page_count = page_count;
+    ui->timeout_ms = UI_DEFAULT_TIMEOUT_MS;
+}
 
-static inline u8  ui_get_mode(const void *u) { return ((const UiStateArm *)u)->mode; }
-static inline u8  ui_get_page(const void *u) { return ((const UiStateArm *)u)->page_idx; }
-static inline void ui_set_page(void *u, u8 p) { ((UiStateArm *)u)->page_idx = p; }
-static inline u8  ui_get_waking(const void *u) { return ((const UiStateArm *)u)->waking; }
-static inline void ui_set_waking(void *u, u8 v) { ((UiStateArm *)u)->waking = v; }
-static inline u8  ui_get_unread(const void *u) { return ((const UiStateArm *)u)->unread; }
-static inline void ui_set_unread(void *u, u8 v) { ((UiStateArm *)u)->unread = v; }
-static inline u32 ui_get_timeout(const void *u) { u32 t = ((const UiStateArm *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
-static inline u32 ui_get_lit(const void *u) { return ((const UiStateArm *)u)->lit_until; }
-static inline void ui_set_lit(void *u, u32 v) { ((UiStateArm *)u)->lit_until = v; }
-static inline u32 ui_get_last_press(const void *u) { return ((const UiStateArm *)u)->last_press; }
-static inline void ui_set_last_press(void *u, u32 v) { ((UiStateArm *)u)->last_press = v; }
-static inline u8  ui_get_manoff(const void *u) { return ((const UiStateArm *)u)->manual_off; }
-static inline void ui_set_manoff(void *u, u8 v) { ((UiStateArm *)u)->manual_off = v; }
-static inline u8  ui_get_alert(const void *u) { return ((const UiStateArm *)u)->alert_code; }
+void mc_ui_wake(McUiState *ui, u32 now_ms) {
+    if (!ui) return;
+    ui->lit_until = ui_arm_deadline(now_ms, ui_get_timeout(ui));
+}
 
-u32 mc_ui_btn_event(void *b_ptr, u32 down, u32 now_ms) {
-    UiBtnStateArm *b = (UiBtnStateArm *)b_ptr;
+void mc_ui_wake_to_home(McUiState *ui, u32 now_ms) {
+    if (!ui) return;
+    ui->page_idx  = ui_get_home(ui);
+    ui->lit_until = ui_arm_deadline(now_ms, ui_get_timeout(ui));
+}
+
+void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 now_ms) {
+    if (!ui) return;
+    u32 ms = (timeout_s >= 5u && timeout_s <= 300u) ? ((u32)timeout_s * 1000u) : UI_DEFAULT_TIMEOUT_MS;
+    ui->timeout_ms = ms;
+    u32 pcnt = ui->page_count ? (u32)ui->page_count
+                              : ((ui->role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES);
+    u8 hp = (home_page < pcnt) ? home_page : 0u;
+    if (ui->home_page != hp) {
+        ui->home_page = hp;
+        ui->page_idx  = hp;
+    }
+    if (now_ms != 0u && ui->mode == UI_MODE_AUTO && mc_ui_is_screen_lit(ui, now_ms)) {
+        ui->lit_until = ui_arm_deadline(now_ms, ms);
+    }
+}
+
+void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms) {
+    if (!ui) return;
+    if (sm == UI_MODE_OFF) {
+        ui->mode      = UI_MODE_OFF;
+        ui->lit_until = 0u;
+    } else if (sm == UI_MODE_MANUAL) {
+        ui->mode       = UI_MODE_MANUAL;
+        ui->manual_off = 1u;
+        ui->waking     = 0u;
+        ui->lit_until  = 0u;
+    } else if (is_epd) {
+        /* Auto on E-Paper: always on */
+        ui->mode       = UI_MODE_MANUAL;
+        ui->manual_off = 0u;
+        ui->lit_until  = 0u;
+    } else {
+        /* Auto on OLED/TFT: wake for timeout_ms */
+        ui->mode       = UI_MODE_AUTO;
+        ui->manual_off = 0u;
+        ui->waking     = 0u;
+        ui->lit_until  = ui_arm_deadline(now_ms, ui_get_timeout(ui));
+    }
+}
+
+u32 mc_ui_is_screen_lit(const McUiState *ui, u32 now_ms) {
+    if (!ui) return 0u;
+    if (ui->mode == UI_MODE_OFF) return 0u;
+    if (ui->mode == UI_MODE_MANUAL) {
+        if (ui->manual_off || ui_manual_expired(now_ms, ui->lit_until)) return 0u;
+        return 1u;
+    }
+    return ui_auto_expired(now_ms, ui->lit_until) ? 0u : 1u;
+}
+
+u32 mc_ui_btn_busy(const McUiState *ui) {
+    if (!ui) return 0u;
+    return (ui->is_down != 0u || ui->clicks != 0u) ? 1u : 0u;
+}
+
+u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
+    McUiState *b = (McUiState *)u_ptr;
     if (!b) return UI_INTENT_NONE;
     if (down) {
         if (!b->is_down) {
-            b->is_down = 1;
+            b->is_down = 1u;
             b->down_at = now_ms;
             return UI_INTENT_NONE;
         }
         if (!b->long_sent && (now_ms - b->down_at) >= UI_LONG_PRESS_MS) {
-            b->long_sent = 1;
-            b->clicks = 0;
+            b->long_sent = 1u;
+            b->clicks = 0u;
             return UI_INTENT_ACT;
         }
         return UI_INTENT_NONE;
     }
     if (b->is_down) {
-        b->is_down = 0;
+        b->is_down = 0u;
         if (b->long_sent) {
-            b->long_sent = 0;
+            b->long_sent = 0u;
             return UI_INTENT_NONE;
         }
         b->clicks++;
         b->last_up = now_ms;
         if (b->clicks >= 2u) {
-            b->clicks = 0;
+            b->clicks = 0u;
             return UI_INTENT_BACK;
         }
         return UI_INTENT_NONE;
     }
     if (b->clicks == 1u && (now_ms - b->last_up) > UI_MULTI_CLICK_MS) {
-        b->clicks = 0;
+        b->clicks = 0u;
         return UI_INTENT_NEXT;
     }
     return UI_INTENT_NONE;
 }
 
-#elif defined(ARCH_RV32)
-typedef struct {
-    u32 down_at;
-    u32 last_up;
-    u32 lit_until;
-    u32 timeout_ms;
-    u8  is_down;
-    u8  long_sent;
-    u8  clicks;
-    u8  waking;
-    u8  screen_mode;
-    u8  page_idx;
-    u8  page_count;
-    u8  role;
-    u32 last_now;
-    u8  alert_code;
-    u8  unread;
-    u8  manual_off;
-    u8  _pad;
-} UiStateRv32;
-
-static inline u8  ui_get_mode(const void *u) { return ((const UiStateRv32 *)u)->screen_mode; }
-static inline u8  ui_get_page(const void *u) { return ((const UiStateRv32 *)u)->page_idx; }
-static inline void ui_set_page(void *u, u8 p) { ((UiStateRv32 *)u)->page_idx = p; }
-static inline u8  ui_get_waking(const void *u) { return ((const UiStateRv32 *)u)->waking; }
-static inline void ui_set_waking(void *u, u8 v) { ((UiStateRv32 *)u)->waking = v; }
-static inline u8  ui_get_unread(const void *u) { return ((const UiStateRv32 *)u)->unread; }
-static inline void ui_set_unread(void *u, u8 v) { ((UiStateRv32 *)u)->unread = v; }
-static inline u32 ui_get_timeout(const void *u) { u32 t = ((const UiStateRv32 *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
-static inline u32 ui_get_lit(const void *u) { return ((const UiStateRv32 *)u)->lit_until; }
-static inline void ui_set_lit(void *u, u32 v) { ((UiStateRv32 *)u)->lit_until = v; }
-static inline u32 ui_get_last_press(const void *u) { (void)u; return g_rv_last_press_ms; }
-static inline void ui_set_last_press(void *u, u32 v) { (void)u; g_rv_last_press_ms = v; }
-static inline u8  ui_get_manoff(const void *u) { return ((const UiStateRv32 *)u)->manual_off; }
-static inline void ui_set_manoff(void *u, u8 v) { ((UiStateRv32 *)u)->manual_off = v; }
-static inline u8  ui_get_alert(const void *u) { return ((const UiStateRv32 *)u)->alert_code; }
-
-u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
-    UiStateRv32 *ui = (UiStateRv32 *)u_ptr;
-    if (!ui) return UI_INTENT_NONE;
-    ui->last_now = now_ms;
-    u32 timeout = ui->timeout_ms ? ui->timeout_ms : UI_DEFAULT_TIMEOUT_MS;
-    u32 pcnt = ui->page_count ? ui->page_count :
-               ((ui->role == MC_ADV_TYPE_REPEATER) ? UI_RPTR_PAGES : UI_COMP_PAGES);
-    u32 intent = UI_INTENT_NONE;
-
-    if (down) {
-        if (!ui->is_down) {
-            ui->is_down = 1;
-            ui->down_at = now_ms;
-            u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-            if (os && *os) {
-                ui->lit_until = now_ms + timeout;
-                return UI_INTENT_NONE;
-            }
-            if (ui->screen_mode == UI_MODE_OFF) return UI_INTENT_NONE;
-            if (ui->screen_mode == UI_MODE_AUTO) {
-                if (ui->lit_until != 0 && now_ms >= ui->lit_until) ui->waking = 1;
-                ui->lit_until = now_ms + timeout;
-                return UI_INTENT_NONE;
-            }
-            if ((ui->manual_off | ui->lit_until) == 0) return UI_INTENT_NONE;
-            u8 was_off = ui->manual_off;
-            ui->manual_off = 0;
-            if (was_off || now_ms >= ui->lit_until) ui->waking = 1;
-            ui->lit_until = now_ms + timeout;
-            return UI_INTENT_NONE;
-        }
-        if (!ui->long_sent && (now_ms - ui->down_at) >= UI_LONG_PRESS_MS) {
-            ui->long_sent = 1;
-            ui->clicks = 0;
-            ui->lit_until = now_ms + timeout;
-            intent = UI_INTENT_ACT;
-        }
-    } else if (ui->is_down) {
-        ui->is_down = 0;
-        if (ui->long_sent) {
-            ui->long_sent = 0;
-            return UI_INTENT_NONE;
-        }
-        ui->clicks++;
-        ui->last_up = now_ms;
-        if (ui->clicks >= 2u) {
-            ui->clicks = 0;
-            ui->lit_until = now_ms + timeout;
-            intent = UI_INTENT_BACK;
-        }
-    } else if (ui->clicks == 1u && (now_ms - ui->last_up) > UI_MULTI_CLICK_MS) {
-        ui->clicks = 0;
-        ui->lit_until = now_ms + timeout;
-        intent = UI_INTENT_NEXT;
-    }
-    if (intent == UI_INTENT_NONE) return UI_INTENT_NONE;
-
-    g_rv_last_press_ms = now_ms;
-    u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-    if (os && *os) {
-        ui->waking = 0;
-        if (*os == OTA_UI_PROMPT) {
-            u8 *dec = (u8 *)mc_weak_ptr((void *)&g_ui_ota_decision);
-            if (intent == UI_INTENT_ACT) {
-                if (dec) *dec = OTA_DECISION_ACCEPT;
-                return UI_ACTION_OTA_ACCEPT;
-            }
-            if (dec) *dec = OTA_DECISION_REJECT;
-            *os = OTA_UI_IDLE;
-            return UI_ACTION_OTA_REJECT;
-        }
-        if (*os == OTA_UI_ERROR) {
-            *os = OTA_UI_IDLE;
-            return 1;
-        }
-        return UI_INTENT_NONE;
-    }
-    if (ui->waking) {
-        ui->waking = 0;
-        return UI_INTENT_NONE;
-    }
-    if (intent == UI_INTENT_NEXT) {
-        u32 p = ui->page_idx + 1u;
-        ui->page_idx = (u8)((p >= pcnt) ? 0u : p);
-    } else if (intent == UI_INTENT_BACK) {
-        ui->page_idx = (u8)((ui->page_idx == 0) ? (pcnt - 1u) : (ui->page_idx - 1u));
-    }
-    return intent;
-}
-
-#else /* ARCH_XTENSA */
-typedef struct {
-    u32 down_at;
-    u8  is_down;
-    u8  long_sent;
-    u8  clicks;
-    u8  waking;
-    u32 last_up;
-    u32 page_idx;
-    u32 page_count;
-    u32 screen_mode;
-    u32 lit_until;
-    u32 last_press;
-    u32 role;
-    u8  alert_code;
-    u8  unread;
-    u8  manual_off;
-    u8  _pad;
-    u32 batt_mv;
-    u32 last_action;
-} UiStateXt;
-
-static inline u8  ui_get_mode(const void *u) { return (u8)((const UiStateXt *)u)->screen_mode; }
-static inline u8  ui_get_page(const void *u) { return (u8)((const UiStateXt *)u)->page_idx; }
-static inline void ui_set_page(void *u, u8 p) { ((UiStateXt *)u)->page_idx = p; }
-static inline u8  ui_get_waking(const void *u) { return ((const UiStateXt *)u)->waking; }
-static inline void ui_set_waking(void *u, u8 v) { ((UiStateXt *)u)->waking = v; }
-static inline u8  ui_get_unread(const void *u) { return ((const UiStateXt *)u)->unread; }
-static inline void ui_set_unread(void *u, u8 v) { ((UiStateXt *)u)->unread = v; }
-static inline u32 ui_get_timeout(const void *u) { (void)u; return UI_DEFAULT_TIMEOUT_MS; }
-static inline u32 ui_get_lit(const void *u) { return ((const UiStateXt *)u)->lit_until; }
-static inline void ui_set_lit(void *u, u32 v) { ((UiStateXt *)u)->lit_until = v; }
-static inline u32 ui_get_last_press(const void *u) { return ((const UiStateXt *)u)->last_press; }
-static inline void ui_set_last_press(void *u, u32 v) { ((UiStateXt *)u)->last_press = v; }
-static inline u8  ui_get_manoff(const void *u) { return ((const UiStateXt *)u)->manual_off; }
-static inline void ui_set_manoff(void *u, u8 v) { ((UiStateXt *)u)->manual_off = v; }
-static inline u8  ui_get_alert(const void *u) { return ((const UiStateXt *)u)->alert_code; }
-
-u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
-    UiStateXt *ui = (UiStateXt *)u_ptr;
-    if (!ui) return UI_INTENT_NONE;
-    if (ui->page_count == 0) {
-        ui->page_count = (ui->role == MC_ADV_TYPE_REPEATER) ? UI_RPTR_PAGES : UI_COMP_PAGES;
-    }
-    u32 pcnt = ui->page_count;
-    u32 intent = UI_INTENT_NONE;
-
-    if (down) {
-        if (!ui->is_down) {
-            ui->is_down = 1;
-            ui->down_at = now_ms;
-            u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-            if (os && *os) {
-                ui->lit_until = now_ms + UI_DEFAULT_TIMEOUT_MS;
-                return UI_INTENT_NONE;
-            }
-            if (ui->screen_mode == UI_MODE_OFF) return UI_INTENT_NONE;
-            if (ui->screen_mode == UI_MODE_AUTO) {
-                if (ui->lit_until != 0 && now_ms >= ui->lit_until) ui->waking = 1;
-                ui->lit_until = now_ms + UI_DEFAULT_TIMEOUT_MS;
-                return UI_INTENT_NONE;
-            }
-            if ((ui->manual_off | ui->lit_until) == 0) return UI_INTENT_NONE;
-            u8 was_off = ui->manual_off;
-            ui->manual_off = 0;
-            if (was_off || now_ms >= ui->lit_until) ui->waking = 1;
-            ui->lit_until = now_ms + UI_DEFAULT_TIMEOUT_MS;
-            return UI_INTENT_NONE;
-        }
-        if (!ui->long_sent && (now_ms - ui->down_at) >= UI_LONG_PRESS_MS) {
-            ui->long_sent = 1;
-            ui->clicks = 0;
-            intent = UI_INTENT_ACT;
-        }
-    } else if (ui->is_down) {
-        ui->is_down = 0;
-        if (ui->long_sent) {
-            ui->long_sent = 0;
-            return UI_INTENT_NONE;
-        }
-        ui->clicks++;
-        ui->last_up = now_ms;
-        if (ui->clicks >= 2u) {
-            ui->clicks = 0;
-            intent = UI_INTENT_BACK;
-        }
-    } else if (ui->clicks == 1u && (now_ms - ui->last_up) > UI_MULTI_CLICK_MS) {
-        ui->clicks = 0;
-        intent = UI_INTENT_NEXT;
-    }
-    if (intent == UI_INTENT_NONE) return UI_INTENT_NONE;
-
-    ui->last_press = now_ms;
-    if (ui->screen_mode == UI_MODE_AUTO) {
-        ui->lit_until = now_ms + UI_DEFAULT_TIMEOUT_MS;
-    } else if (ui->screen_mode == UI_MODE_MANUAL && (ui->manual_off | ui->lit_until) != 0) {
-        ui->manual_off = 0;
-        ui->lit_until = now_ms + UI_DEFAULT_TIMEOUT_MS;
-    }
-
-    u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-    if (os && *os) {
-        ui->waking = 0;
-        if (*os == OTA_UI_PROMPT) {
-            u8 *dec = (u8 *)mc_weak_ptr((void *)&g_ui_ota_decision);
-            if (intent == UI_INTENT_ACT) {
-                if (dec) *dec = OTA_DECISION_ACCEPT;
-                return UI_ACTION_OTA_ACCEPT;
-            }
-            if (dec) *dec = OTA_DECISION_REJECT;
-            *os = OTA_UI_IDLE;
-            return UI_ACTION_OTA_REJECT;
-        }
-        if (*os == OTA_UI_ERROR) {
-            *os = OTA_UI_IDLE;
-            return 1;
-        }
-        return UI_INTENT_NONE;
-    }
-    if (ui->waking) {
-        ui->waking = 0;
-        return UI_INTENT_NONE;
-    }
-    if (intent == UI_INTENT_NEXT) {
-        u32 p = ui->page_idx + 1u;
-        ui->page_idx = (p >= pcnt) ? 0u : p;
-    } else if (intent == UI_INTENT_BACK) {
-        ui->page_idx = (ui->page_idx == 0) ? (pcnt - 1u) : (ui->page_idx - 1u);
-    } else {
-        ui->last_action = (ui->role << 4) | (ui->page_idx + 1u);
-    }
-    return intent;
-}
-#endif
-
 u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
     if (!ui || intent == UI_INTENT_NONE) return 0;
-#if defined(ARCH_RV32)
-    ((UiStateRv32 *)ui)->last_now = now_ms;
-#endif
     u32 timeout = ui_get_timeout(ui);
 
     u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
     if (os && *os != OTA_UI_IDLE) {
         ui_set_last_press(ui, now_ms);
-        ui_set_lit(ui, now_ms + timeout);
+        ui_set_lit(ui, ui_arm_deadline(now_ms, timeout));
         ui_set_waking(ui, 0);
         if (*os == OTA_UI_PROMPT) {
             u8 *dec = (u8 *)mc_weak_ptr((void *)&g_ui_ota_decision);
@@ -394,26 +242,31 @@ u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
         return 0;
     }
 
-    u32 pcnt = (role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES;
+    u32 pcnt = ((const McUiState *)ui)->page_count;
+    if (pcnt == 0u) pcnt = (role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES;
     u8 mode = ui_get_mode(ui);
     if (mode == UI_MODE_OFF) return 0;
     ui_set_last_press(ui, now_ms);
 
     if (mode == UI_MODE_AUTO) {
         u32 prev_lit = ui_get_lit(ui);
-        ui_set_lit(ui, now_ms + timeout);
+        ui_set_lit(ui, ui_arm_deadline(now_ms, timeout));
         if (ui_get_waking(ui)) {
             ui_set_waking(ui, 0);
             return 0;
         }
-        if (now_ms >= prev_lit) return 0;
+        if (ui_auto_expired(now_ms, prev_lit)) {
+            ui_set_page(ui, ui_get_home(ui));
+            return 0;
+        }
     } else {
         u8 manoff = ui_get_manoff(ui);
         u32 prev_lit = ui_get_lit(ui);
         if ((manoff | prev_lit) != 0) {
             ui_set_manoff(ui, 0);
-            ui_set_lit(ui, now_ms + timeout);
-            if (manoff || ui_get_waking(ui) || now_ms >= prev_lit) {
+            ui_set_lit(ui, ui_arm_deadline(now_ms, timeout));
+            if (manoff || ui_get_waking(ui) || ui_manual_expired(now_ms, prev_lit)) {
+                if (!ui_get_waking(ui)) ui_set_page(ui, ui_get_home(ui));
                 ui_set_waking(ui, 0);
                 return 0;
             }
@@ -433,6 +286,7 @@ u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
         return 0;
     }
     if (intent == UI_INTENT_ACT) {
+        ((McUiState *)ui)->last_action = (role << 4) | (page + 1u);
         return page + 1u;
     }
     return 0;
@@ -464,6 +318,120 @@ static void ui_fmt_ota_transition(char *dst, u32 cap, const char *ver) {
     while (*tgt && pos + 1u < cap) dst[pos++] = *tgt++;
     dst[pos] = '\0';
 }
+
+static u32 ui_msg_sync_idx(void) {
+    const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
+    u32 cnt = mcp ? *mcp : 0u;
+    if (cnt != g_ui_msg_last_cnt) {
+        g_ui_msg_last_cnt = cnt;
+        g_ui_msg_idx = 0u;
+        g_ui_msg_scroll_off = 0u;
+        g_ui_msg_next_off = 0u;
+    }
+    return cnt;
+}
+
+void mc_ui_msg_next(void) {
+    ui_msg_sync_idx();
+    if (g_ui_msg_next_off != 0u) {
+        g_ui_msg_scroll_off = g_ui_msg_next_off;
+        g_ui_msg_next_off = 0u;
+        return;
+    }
+    g_ui_msg_scroll_off = 0u;
+    g_ui_msg_next_off = 0u;
+    const char *f = NULL, *t = NULL;
+    u32 ts = 0u;
+    u32 avail = ui_get_msg(0u, &f, &t, &ts);
+    if (avail > 1u) {
+        g_ui_msg_idx++;
+        if (g_ui_msg_idx >= avail) g_ui_msg_idx = 0u;
+    } else {
+        g_ui_msg_idx = 0u;
+    }
+}
+
+#if !defined(ROLE_REPEATER)
+static const char *ui_msg_slice_body(const char *body) {
+    if (!body) return "";
+    u32 off = g_ui_msg_scroll_off;
+    if (off == 0u) return body;
+    u32 n = 0u;
+    while (body[n] != '\0' && n < off) n++;
+    return (n == off && body[n] != '\0') ? (body + off) : body;
+}
+
+static u32 ui_cur_msg(const char **out_from, const char **out_text,
+                      u32 *out_ts, u32 *out_idx) {
+    ui_msg_sync_idx();
+    u32 avail = ui_get_msg(g_ui_msg_idx, out_from, out_text, out_ts);
+    if (avail == 0u && g_ui_msg_idx != 0u) {
+        g_ui_msg_idx = 0u;
+        avail = ui_get_msg(0u, out_from, out_text, out_ts);
+    }
+    if (out_idx) *out_idx = g_ui_msg_idx;
+    return avail;
+}
+
+static const char *ui_split_channel_sender(const char *from, const char *text,
+                                           char *sender_out, u32 sender_cap) {
+    sender_out[0] = '\0';
+    if (!from || from[0] != '#' || !text) return text ? text : "";
+    for (u32 i = 0u; i < 36u && text[i] != '\0'; i++) {
+        if (text[i] == ':' && text[i + 1u] == ' ' && i > 0u) {
+            u32 n = (i < sender_cap - 1u) ? i : (sender_cap - 1u);
+            memcpy(sender_out, text, n);
+            sender_out[n] = '\0';
+            return text + i + 2u;
+        }
+        if (text[i] == '\n') break;
+    }
+    return text;
+}
+
+static void ui_draw_msg_meta(CvCtx *ctx, const NodeState *node,
+                             i32 x0, i32 x1, i32 y, i32 pill_h,
+                             u32 compact, u32 show_idx, u32 idx, u32 avail,
+                             const char *m_from, const char *sender, u32 m_ts) {
+    char rbuf[32];
+    char *p = ui_fmt_msg_ts_ex(rbuf, node, m_ts, compact);
+    if (show_idx && avail >= 2u) {
+        if (p != rbuf) p = ui_fmt_cstr(p, " \xC2\xB7 ");
+        p = ui_fmt_u32(p, idx + 1u);
+        p = ui_fmt_chr(p, '/');
+        ui_fmt_u32(p, avail);
+    }
+    i32 meta_max = x1;
+    if (rbuf[0] != '\0') {
+        u32 rw = ui_cv_utf8_width(rbuf, 1u);
+        ui_cv_right_col(ctx, x1, y, rbuf, ctx->dim);
+        meta_max = x1 - (i32)rw - 5;
+        if (meta_max < x0) meta_max = x0;
+    }
+
+    if (m_from && m_from[0] == '#') {
+        i32 pad = (pill_h >= 11) ? 4 : 2;
+        i32 pw = (i32)ui_cv_utf8_width(m_from, 1u) + pad * 2;
+        if (x0 + pw > meta_max) pw = meta_max - x0;
+        if (pw >= 8) {
+            i32 py = y - ((pill_h - 7) >> 1);
+            ui_cv_round_fill(ctx, x0, py, pw, pill_h, ctx->acc);
+            u32 pfg = (ctx->mode == 1u || ctx->mode == 2u) ? COL_TFT_DARKTXT : ctx->bg;
+            ctx->xmax = (u16)(x0 + pw - (pad >> 1));
+            ui_cv_text_col(ctx, x0 + pad, y, m_from, pfg);
+            i32 sx = x0 + pw + ((pill_h >= 11) ? 5 : 3);
+            if (sender && sender[0] != '\0' && sx + 12 < meta_max) {
+                ctx->xmax = (u16)meta_max;
+                ui_cv_text_fg(ctx, sx, y, sender);
+            }
+        }
+    } else if (m_from) {
+        ctx->xmax = (u16)meta_max;
+        ui_cv_text_col(ctx, x0, y, m_from, ctx->acc);
+    }
+    ctx->xmax = ctx->w;
+}
+#endif /* !ROLE_REPEATER */
 
 static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                            u32 page, u32 ota_state, u32 unread) {
@@ -524,7 +492,13 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     }
 
     /* --- Shared Nodes/Neighbors page --- */
+#if defined(ROLE_COMPANION)
+    if (page == 2u) {
+#elif defined(ROLE_REPEATER)
+    if (page == 1u) {
+#else
     if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
+#endif
         u32 cnt = node->neighbor_count;
         if (cnt == 0) {
             ui_cv_center_col(ctx, 64, 31, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", 1);
@@ -538,6 +512,7 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         if (page == 0u) { /* Home */
             const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
@@ -572,19 +547,23 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         }
         if (page == 1u) { /* Messages */
             const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0;
-            if (!ui_get_msg(0, &m_from, &m_text, &m_ts)) {
+            u32 m_ts = 0u, m_idx = 0u;
+            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
+            if (avail == 0u) {
                 ui_cv_icon_env(ctx, 55, 18, 18, 12, 0);
                 ui_cv_center_col(ctx, 64, 37, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", 1);
                 return;
             }
-            ui_fmt_msg_ts(b2, node, m_ts);
-            ui_cv_right_col(ctx, 126, 15, b2, 1);
-            ctx->xmax = 98;
-            ui_cv_text_fg(ctx, 2, 15, m_from);
-            ctx->xmax = 128;
-            ui_cv_fill_rect(ctx, 0, 27, 2, 22, 1);
-            ui_cv_draw_wrapped(ctx, 5, 27, 122, 12, 2, m_text);
+            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
+            const char *slice = ui_msg_slice_body(body);
+            const char *next_p = NULL;
+            ui_draw_msg_meta(ctx, node, 1, 127, 14, 9, 1u, 0u, m_idx, avail, m_from, b1, m_ts);
+            u32 lines = ui_cv_draw_wrapped_page(ctx, 5, 26, 122, 11, 3, slice, 1u, &next_p);
+            if (!s_ui_render_ro) {
+                g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
+            }
+            if (lines == 0u) lines = 1u;
+            ui_cv_fill_rect(ctx, 1, 26, 2, (i32)(lines * 11u - 3u), 1);
             return;
         }
         if (page == 3u) { /* Radio */
@@ -608,7 +587,7 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             ui_cv_sat(ctx, 1, 15, 10);
             u32 st = ui_gps_info(node, b2);
             ui_cv_text_fg(ctx, 15, 17, b2);
-            if (st == 1u) {
+            if (st == 1u || st == 3u) {
                 char *p = ui_fmt_udeg(b1, node->lat_udeg);
                 p = ui_fmt_chr(p, ','); p = ui_fmt_chr(p, ' ');
                 ui_fmt_udeg(p, node->lon_udeg);
@@ -650,7 +629,9 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
         return;
     }
+#endif
 
+#if !defined(ROLE_COMPANION)
     /* --- Repeater pages --- */
     if (page == 0u) {
         char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
@@ -683,8 +664,10 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_kv_row(ctx, 1, 127, 30, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
         ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
+#endif
 }
 
+#if UI_HAS_TFT160
 static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                              u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -745,7 +728,13 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if defined(ROLE_COMPANION)
+    if (page == 2u) {
+#elif defined(ROLE_REPEATER)
+    if (page == 1u) {
+#else
     if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
+#endif
         u32 cnt = node->neighbor_count;
         if (cnt == 0) {
             ui_cv_center_col(ctx, 80, 40, "\xD0\x9F\xD1\x83\xD1\x81\xD1\x82\xD0\xBE", ctx->dim);
@@ -759,42 +748,59 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         if (page == 0u) {
-            ui_fmt_home_clock(b1, node);
-            if (unread == 0) {
-                ctx->scale = 5;
-                ui_cv_center_col(ctx, 80, 30, b1, ctx->fg);
-                ctx->scale = 1;
+            const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
+            if (sc && *sc) {
+                ui_fmt_home_clock(b1, node);
+                if (unread == 0) {
+                    ctx->scale = 5;
+                    ui_cv_center_col(ctx, 80, 30, b1, ctx->fg);
+                    ctx->scale = 1;
+                } else {
+                    ctx->scale = 3;
+                    ui_cv_center_col(ctx, 80, 24, b1, ctx->fg);
+                    ctx->scale = 1;
+                    ui_fmt_u32(b2, unread);
+                    i32 tw = (i32)ui_cv_utf8_width(b2, 2) + 29;
+                    i32 x0 = (160 - tw) >> 1;
+                    ui_cv_icon_env(ctx, x0, 54, 22, 15, unread);
+                    ctx->scale = 2;
+                    ui_cv_text_col(ctx, x0 + 29, 55, b2, ctx->acc);
+                    ctx->scale = 1;
+                }
             } else {
-                ctx->scale = 3;
-                ui_cv_center_col(ctx, 80, 24, b1, ctx->fg);
-                ctx->scale = 1;
-                ui_fmt_u32(b2, unread);
-                i32 tw = (i32)ui_cv_utf8_width(b2, 2) + 29;
+                ui_fmt_u32(b1, unread);
+                i32 tw = (i32)ui_cv_utf8_width(b1, 2) + 34;
                 i32 x0 = (160 - tw) >> 1;
-                ui_cv_icon_env(ctx, x0, 54, 22, 15, unread);
+                ui_cv_icon_env(ctx, x0, 37, 26, 18, unread);
                 ctx->scale = 2;
-                ui_cv_text_col(ctx, x0 + 29, 55, b2, ctx->acc);
+                ui_cv_text_col(ctx, x0 + 34, 39, b1, unread ? ctx->acc : ctx->fg);
                 ctx->scale = 1;
             }
             return;
         }
         if (page == 1u) {
             const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0;
-            if (!ui_get_msg(0, &m_from, &m_text, &m_ts)) {
+            u32 m_ts = 0u, m_idx = 0u;
+            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
+            if (avail == 0u) {
                 ui_cv_icon_env(ctx, 69, 26, 22, 14, 0);
                 ui_cv_center_col(ctx, 80, 48, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", ctx->dim);
                 return;
             }
-            ui_fmt_msg_ts(b2, node, m_ts);
-            ui_cv_right_col(ctx, 150, 23, b2, ctx->dim);
-            ctx->xmax = 118;
-            ui_cv_text_col(ctx, 10, 23, m_from, ctx->acc);
-            ctx->xmax = 160;
-            ui_cv_fill_rect(ctx, 9, 36, 2, 24, ctx->acc);
-            ui_cv_draw_wrapped(ctx, 15, 37, 136, 13, 2, m_text);
+            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
+            const char *slice = ui_msg_slice_body(body);
+            const char *next_p = NULL;
+            ui_draw_msg_meta(ctx, node, 5, 155, 19, 9, 1u, 1u, m_idx, avail, m_from, b1, m_ts);
+            ui_cv_hline(ctx, 5, 155, 29, ctx->cardbd);
+            u32 lines = ui_cv_draw_wrapped_page(ctx, 10, 33, 145, 11, 4, slice, 1u, &next_p);
+            if (!s_ui_render_ro) {
+                g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
+            }
+            if (lines == 0u) lines = 1u;
+            ui_cv_fill_rect(ctx, 5, 33, 2, (i32)(lines * 11u - 3u), ctx->acc);
             return;
         }
         if (page == 3u) {
@@ -817,7 +823,7 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             ui_cv_sat(ctx, 10, 23, 11);
             u32 st = ui_gps_info(node, b2);
             ui_cv_text_col(ctx, 26, 25, b2, ctx->acc);
-            if (st == 1u) {
+            if (st == 1u || st == 3u) {
                 char *p = ui_fmt_udeg(b1, node->lat_udeg);
                 p = ui_fmt_chr(p, ' '); ui_fmt_udeg(p, node->lon_udeg);
                 ui_cv_text_fg(ctx, 10, 38, b1);
@@ -857,7 +863,9 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 48, 51, 13, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
         return;
     }
+#endif
 
+#if !defined(ROLE_COMPANION)
     /* Repeater TFT160 */
     if (page == 0u) {
         ui_cv_text_col(ctx, 10, 23, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", ctx->dim);
@@ -893,8 +901,11 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_kv_row(ctx, 10, 150, 37, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
         ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
+#endif
 }
+#endif /* UI_HAS_TFT160 */
 
+#if UI_HAS_LARGE
 static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                             u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -976,7 +987,13 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if defined(ROLE_COMPANION)
+    if (page == 2u) {
+#elif defined(ROLE_REPEATER)
+    if (page == 1u) {
+#else
     if ((is_comp && page == 2u) || (!is_comp && page == 1u)) {
+#endif
         u32 cnt = node->neighbor_count;
         if (cnt == 0) {
             ctx->scale = 2;
@@ -993,44 +1010,57 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         return;
     }
 
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
         if (page == 0u) {
-            ui_fmt_home_clock(b1, node);
-            if (unread == 0) {
-                ctx->scale = 6;
-                ui_cv_center_col(ctx, W >> 1, (H - 16) >> 1, b1, ctx->fg);
-                ctx->scale = 1;
-            } else if (!sq) {
-                i32 y_clk = (H - 40) >> 1;
-                ctx->scale = 4;
-                ui_cv_center_col(ctx, W >> 1, y_clk, b1, ctx->fg);
-                ctx->scale = 1;
-                ui_fmt_u32(b2, unread);
-                i32 tw = (i32)ui_cv_utf8_width(b2, 3) + 42;
-                i32 x0 = (W - tw) >> 1;
-                ui_cv_icon_env(ctx, x0, y_clk + 44, 32, 22, unread);
-                ctx->scale = 3;
-                ui_cv_text_col(ctx, x0 + 42, y_clk + 45, b2, ctx->acc);
-                ctx->scale = 1;
+            const u8 *sc = (const u8 *)mc_weak_ptr((void *)&g_comp_ui_show_clock);
+            if (sc && *sc) {
+                ui_fmt_home_clock(b1, node);
+                if (unread == 0) {
+                    ctx->scale = 6;
+                    ui_cv_center_col(ctx, W >> 1, (H - 16) >> 1, b1, ctx->fg);
+                    ctx->scale = 1;
+                } else if (!sq) {
+                    i32 y_clk = (H - 40) >> 1;
+                    ctx->scale = 4;
+                    ui_cv_center_col(ctx, W >> 1, y_clk, b1, ctx->fg);
+                    ctx->scale = 1;
+                    ui_fmt_u32(b2, unread);
+                    i32 tw = (i32)ui_cv_utf8_width(b2, 3) + 42;
+                    i32 x0 = (W - tw) >> 1;
+                    ui_cv_icon_env(ctx, x0, y_clk + 44, 32, 22, unread);
+                    ctx->scale = 3;
+                    ui_cv_text_col(ctx, x0 + 42, y_clk + 45, b2, ctx->acc);
+                    ctx->scale = 1;
+                } else {
+                    ctx->scale = 4;
+                    ui_cv_center_col(ctx, 100, 75, b1, ctx->fg);
+                    ctx->scale = 1;
+                    ui_fmt_u32(b2, unread);
+                    i32 tw = (i32)ui_cv_utf8_width(b2, 3) + 46;
+                    i32 x0 = (200 - tw) >> 1;
+                    ui_cv_icon_env(ctx, x0, 127, 36, 24, unread);
+                    ctx->scale = 3;
+                    ui_cv_text_col(ctx, x0 + 46, 129, b2, ctx->acc);
+                    ctx->scale = 1;
+                }
             } else {
-                ctx->scale = 4;
-                ui_cv_center_col(ctx, 100, 75, b1, ctx->fg);
-                ctx->scale = 1;
-                ui_fmt_u32(b2, unread);
-                i32 tw = (i32)ui_cv_utf8_width(b2, 3) + 46;
-                i32 x0 = (200 - tw) >> 1;
-                ui_cv_icon_env(ctx, x0, 127, 36, 24, unread);
+                ui_fmt_u32(b1, unread);
+                i32 tw = (i32)ui_cv_utf8_width(b1, 3) + 46;
+                i32 x0 = (W - tw) >> 1;
+                i32 y0 = (H - 10) >> 1;
+                ui_cv_icon_env(ctx, x0, y0, 36, 24, unread);
                 ctx->scale = 3;
-                ui_cv_text_col(ctx, x0 + 46, 129, b2, ctx->acc);
+                ui_cv_text_col(ctx, x0 + 46, y0 + 2, b1, unread ? ctx->acc : ctx->fg);
                 ctx->scale = 1;
             }
             return;
         }
         if (page == 1u) {
             const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0;
-            u32 avail = ui_get_msg(0, &m_from, &m_text, &m_ts);
-            if (avail == 0) {
+            u32 m_ts = 0u, m_idx = 0u;
+            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
+            if (avail == 0u) {
                 i32 cy = (H + 26) >> 1;
                 ui_cv_icon_env(ctx, (W - 36) >> 1, cy - 24, 36, 24, 0);
                 ctx->scale = 2;
@@ -1038,50 +1068,47 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                 ctx->scale = 1;
                 return;
             }
-            if (avail >= 2u && sq) {
-                ui_fmt_msg_ts(b2, node, m_ts);
-                ui_cv_right_col(ctx, W - 14, 42, b2, ctx->dim);
-                ctx->xmax = (u16)(W - 46); ctx->scale = 2;
-                ui_cv_text_col(ctx, 14, 38, m_from, ctx->acc);
-                ctx->scale = 1; ctx->xmax = (u16)W;
-                ui_cv_fill_rect(ctx, 14, 58, 3, 26, ctx->acc);
-                ui_cv_draw_wrapped(ctx, 22, 60, W - 36, 14, 2, m_text);
-                ui_cv_hline(ctx, 14, W - 14, 96, ctx->cardbd);
-                if (ui_get_msg(1, &m_from, &m_text, &m_ts)) {
-                    ui_fmt_msg_ts(b2, node, m_ts);
-                    ui_cv_right_col(ctx, W - 14, 108, b2, ctx->dim);
-                    ctx->xmax = (u16)(W - 46); ctx->scale = 2;
-                    ui_cv_text_fg(ctx, 14, 104, m_from);
-                    ctx->scale = 1; ctx->xmax = (u16)W;
-                    ui_cv_draw_wrapped(ctx, 14, 126, W - 28, 14, 2, m_text);
-                }
-            } else if (avail >= 2u && H >= 130) {
-                ui_fmt_msg_ts(b2, node, m_ts);
-                ui_cv_right_col(ctx, W - 14, 36, b2, ctx->dim);
-                ctx->xmax = (u16)(W - 46);
-                ui_cv_text_col(ctx, 14, 36, m_from, ctx->acc);
-                ctx->xmax = (u16)W;
-                ui_cv_fill_rect(ctx, 14, 48, 2, 20, ctx->acc);
-                ui_cv_draw_wrapped(ctx, 20, 48, W - 34, 11, 2, m_text);
-                ui_cv_hline(ctx, 14, W - 14, 73, ctx->cardbd);
-                if (ui_get_msg(1, &m_from, &m_text, &m_ts)) {
-                    ui_fmt_msg_ts(b2, node, m_ts);
-                    ui_cv_right_col(ctx, W - 14, 79, b2, ctx->dim);
-                    ctx->xmax = (u16)(W - 46);
-                    ui_cv_text_col(ctx, 14, 79, m_from, ctx->acc);
-                    ctx->xmax = (u16)W;
-                    ui_cv_fill_rect(ctx, 14, 91, 2, 20, ctx->dim);
-                    ui_cv_draw_wrapped(ctx, 20, 91, W - 34, 11, 2, m_text);
-                }
+            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
+            i32 pad_x = 8;
+            i32 meta_y = 30;
+            ui_draw_msg_meta(ctx, node, pad_x, W - pad_x, meta_y, 11, 0u, 1u,
+                             m_idx, avail, m_from, b1, m_ts);
+            i32 sep_y = meta_y + 11;
+            if (ctx->mode >= 3u) {
+                for (i32 dx = pad_x; dx < W - pad_x; dx += 3) ui_cv_pset(ctx, dx, sep_y, ctx->fg);
             } else {
-                ui_fmt_msg_ts(b2, node, m_ts);
-                ui_cv_right_col(ctx, W - 14, 42, b2, ctx->dim);
-                ctx->xmax = (u16)(W - 48); ctx->scale = 2;
-                ui_cv_text_col(ctx, 14, 38, m_from, ctx->acc);
-                ctx->scale = 1; ctx->xmax = (u16)W;
-                ui_cv_fill_rect(ctx, 14, 58, 3, (H >= 130) ? 40 : 28, ctx->acc);
-                ui_cv_draw_wrapped(ctx, 22, 60, W - 36, 14, (H >= 130) ? 3u : 2u, m_text);
+                ui_cv_hline(ctx, pad_x, W - pad_x, sep_y, ctx->cardbd);
             }
+
+            i32 body_y = sep_y + 4;
+            i32 avail_h = H - body_y - 3;
+            i32 bx = pad_x + 6;
+            i32 bw = W - pad_x - bx;
+            u32 max_l2 = mc_udiv32((u32)(avail_h + 4), 18u);
+            u32 max_l1 = mc_udiv32((u32)(avail_h + 3), 10u);
+            if (max_l2 == 0u) max_l2 = 1u;
+            if (max_l1 == 0u) max_l1 = 1u;
+
+            u32 lines;
+            i32 bar_h;
+            const char *slice = ui_msg_slice_body(body);
+            const char *next_p = NULL;
+            if (g_ui_msg_scroll_off == 0u && ui_cv_fits_wrapped(slice, bw, 2u, max_l2)) {
+                ctx->scale = 2;
+                lines = ui_cv_draw_wrapped_page(ctx, bx, body_y, bw, 18u, max_l2, slice, 0u, &next_p);
+                ctx->scale = 1;
+                if (lines == 0u) lines = 1u;
+                bar_h = (i32)(lines * 18u - 4u);
+            } else {
+                lines = ui_cv_draw_wrapped_page(ctx, bx, body_y, bw, 10u, max_l1, slice, 1u, &next_p);
+                if (lines == 0u) lines = 1u;
+                bar_h = (i32)(lines * 10u - 3u);
+            }
+            if (!s_ui_render_ro) {
+                g_ui_msg_next_off = (next_p && *next_p) ? (u32)(next_p - body) : 0u;
+            }
+            if (bar_h > avail_h) bar_h = avail_h;
+            ui_cv_fill_rect(ctx, pad_x, body_y, 2, bar_h, ctx->acc);
             return;
         }
         if (page == 3u) {
@@ -1107,7 +1134,7 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         }
         if (page == 4u) {
             u32 st = ui_gps_info(node, b2);
-            if (st == 1u) {
+            if (st == 1u || st == 3u) {
                 ui_fmt_udeg(b1, node->lat_udeg);
                 ctx->scale = 2;
                 ui_cv_text_fg(ctx, 14, 38, b1);
@@ -1115,7 +1142,7 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                 ui_cv_text_fg(ctx, 14, 58, b1);
                 ctx->scale = 1;
                 ui_cv_sat(ctx, 14, 80, 14);
-                ui_cv_text_col(ctx, 34, 84, b2, ctx->acc);
+                ui_cv_text_col(ctx, 34, 84, b2, (st == 1u) ? ctx->acc : ctx->dim);
                 ui_cv_hold_pill(ctx, W - 96, H - 38, 17, "\xD0\x92\xD1\x8B\xD0\xBA\xD0\xBB GPS");
             } else {
                 ctx->scale = 2;
@@ -1162,7 +1189,9 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 66, H - 38, 17, "\xD0\x9E\xD1\x82\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C");
         return;
     }
+#endif
 
+#if !defined(ROLE_COMPANION)
     /* Repeater Large */
     if (page == 0u) {
         char *p = ui_fmt_cstr(b1, "ID #"); ui_fmt_hex(p, node->pub_key, 2);
@@ -1201,32 +1230,46 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_kv_row(ctx, 14, W - 14, sq ? 70 : 60, "\xD0\x9B\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82 \xD1\x8D\xD1\x84\xD0\xB8\xD1\x80\xD0\xB0", b2);
         ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
+#endif
 }
+#endif /* UI_HAS_LARGE */
 
 /* ============================================================================
  * 3. Public Render Entrypoints
  * ============================================================================ */
 
-u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
-                         u8 *buf, u32 mode_and_band) {
+static u32 ui_surface_supported(u8 mode) {
+    if (mode == 0u) return 1u;
+    if (mode == 1u) return UI_HAS_TFT160 ? 1u : 0u;
+    if (mode >= 2u && mode <= 4u) return UI_HAS_LARGE ? 1u : 0u;
+    return 0u;
+}
+
+static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
+                                  u8 *buf, u32 mode_and_band, u32 read_only) {
     if (!ui || !node || !buf) return 0;
+
+    u8 mode = (u8)(mode_and_band & 0xFFu);
+    if (!ui_surface_supported(mode)) return 0;
 
     u8 *os_p = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
     u32 ota_state = os_p ? (u32)(*os_p) : 0u;
     /* Auto-clear transient OTA_UI_ERROR overlay after 15 s so screen never stays stuck */
-    if (ota_state == OTA_UI_ERROR) {
-        if (g_ui_ota_err_since_ms == 0u) {
-            g_ui_ota_err_since_ms = now_ms ? now_ms : 1u;
-        } else if (now_ms != 0u && (u32)(now_ms - g_ui_ota_err_since_ms) >= 15000u) {
-            u32 *os32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
-            u32 *er32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
-            if (os32) *os32 = OTA_UI_IDLE;
-            if (er32) *er32 = 0u;
+    if (!read_only) {
+        if (ota_state == OTA_UI_ERROR) {
+            if (g_ui_ota_err_since_ms == 0u) {
+                g_ui_ota_err_since_ms = now_ms ? now_ms : 1u;
+            } else if (now_ms != 0u && (u32)(now_ms - g_ui_ota_err_since_ms) >= 15000u) {
+                u32 *os32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
+                u32 *er32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
+                if (os32) *os32 = OTA_UI_IDLE;
+                if (er32) *er32 = 0u;
+                g_ui_ota_err_since_ms = 0u;
+                ota_state = OTA_UI_IDLE;
+            }
+        } else {
             g_ui_ota_err_since_ms = 0u;
-            ota_state = OTA_UI_IDLE;
         }
-    } else {
-        g_ui_ota_err_since_ms = 0u;
     }
     if (ota_state == OTA_UI_PROMPT) {
         u8 *dec_p = (u8 *)mc_weak_ptr((void *)&g_ui_ota_decision);
@@ -1236,7 +1279,6 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
     CvCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.buf = buf;
-    u8 mode = (u8)(mode_and_band & 0xFFu);
     ctx.mode = mode;
     ctx.scale = 1;
 
@@ -1267,36 +1309,44 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         memset(buf, 0xFF, band_rows * ctx.stride);
     }
 
-    /* Check screen lit state (Power-Off, BLE PIN or OTA auto-wakes) */
+    /* Check screen lit state (Power-Off, BLE PIN or OTA auto-wakes; read_only bypasses sleep) */
     u32 pwroff = (node->flags & NODE_FLAG_POWEROFF) ? 1u : 0u;
     const u32 *pin_act_p = (const u32 *)mc_weak_ptr((void *)&g_ui_ble_pin_active);
     u32 pin_act = pin_act_p ? *pin_act_p : 0u;
-    if (!pwroff && !pin_act && ota_state == OTA_UI_IDLE) {
+    if (!read_only && !pwroff && !pin_act && ota_state == OTA_UI_IDLE) {
         u8 smode = ui_get_mode(ui);
         if (smode == UI_MODE_OFF) return 0;
         if (smode == UI_MODE_MANUAL) {
             if (ui_get_manoff(ui)) return 0;
             u32 lit = ui_get_lit(ui);
-            if (lit != 0 && now_ms >= lit) {
+            if (ui_manual_expired(now_ms, lit)) {
                 ui_set_manoff(ui, 1);
                 return 0;
             }
         } else {
-            if (now_ms >= ui_get_lit(ui)) return 0;
+            if (ui_auto_expired(now_ms, ui_get_lit(ui))) return 0;
         }
     }
 
-    /* Idle return to home after 60s */
+    /* Idle return to favorite/home screen after 60s (unsigned wrap-safe; skipped for read-only snapshot) */
     u32 page = ui_get_page(ui);
-    if (ota_state == OTA_UI_IDLE && ui_get_alert(ui) != 0xFEu && page != 0u) {
+    u8 home_pg = ui_get_home(ui);
+    if (!read_only && ota_state == OTA_UI_IDLE && ui_get_alert(ui) != 0xFEu && page != (u32)home_pg) {
         u32 lp = ui_get_last_press(ui);
-        if (now_ms > lp && (now_ms - lp) >= UI_HOME_AFTER_MS) {
-            page = 0;
-            ui_set_page(ui, 0);
+        u32 elapsed = now_ms - lp;
+        if (elapsed >= UI_HOME_AFTER_MS && elapsed < 0x80000000u) {
+            page = home_pg;
+            ui_set_page(ui, home_pg);
         }
     }
 
+#if defined(ROLE_COMPANION)
+    u32 is_comp = 1u;
+#elif defined(ROLE_REPEATER)
+    u32 is_comp = 0u;
+#else
     u32 is_comp = (node->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
+#endif
     u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
 
     if (pwroff) {
@@ -1311,29 +1361,41 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         page = 0;
     }
 
+    if (!read_only && (!is_comp || page != 1u)) {
+        g_ui_msg_idx = 0u;
+        g_ui_msg_scroll_off = 0u;
+        g_ui_msg_next_off = 0u;
+    }
+
     /* On T096 the badge reflects pending transfers, not local history size. */
     u32 unread = ui_get_unread(ui);
+#if !defined(ROLE_REPEATER)
     if (is_comp) {
 #ifdef MC_COMP_T096_BADGE
-        if (page == 1u) mc_companion_ui_mark_seen();
+        if (!read_only && page == 1u) mc_companion_ui_mark_seen();
         unread = mc_companion_ui_pending_messages();
-        ui_set_unread(ui, (u8)unread); /* Bounded by COMP_MSGQ_SLOTS. */
+        if (!read_only) ui_set_unread(ui, (u8)unread); /* Bounded by COMP_MSGQ_SLOTS. */
 #else
         const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
         if (mcp) {
             u32 total_m = *mcp;
             u32 seen = g_ui_msg_seen;
             if (seen > total_m) seen = 0;
-            if (page == 1u) seen = total_m;
-            g_ui_msg_seen = seen;
+            if (!read_only) {
+                if (page == 1u) seen = total_m;
+                g_ui_msg_seen = seen;
+            }
             unread = total_m - seen;
             if (unread > 9999u) unread = 9999u;
-            ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
+            if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
         }
 #endif
     }
+#endif
+    s_ui_render_ro = (u8)(read_only ? 1u : 0u);
 
     /* Setup palette */
+#if UI_HAS_COLOR_TFT
     if (mode == 1u || mode == 2u) {
         ctx.fg = COL_TFT_FG;
         ctx.bg = COL_TFT_BG;
@@ -1347,7 +1409,9 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
             ctx.acc = COL_TFT_RED;
         }
         ui_cv_fill_rect(&ctx, 0, 0, ctx.w, ctx.h, COL_TFT_BG);
-    } else {
+    } else
+#endif
+    {
         ctx.fg = 1; ctx.bg = 0; ctx.acc = 1; ctx.dim = 1; ctx.cardbg = 0; ctx.cardbd = 1;
     }
 
@@ -1356,7 +1420,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
 
     if (mode == 0u) {
         /* OLED 128x64 header */
-        if (is_comp && page < UI_PAGE_OTA_STATUS) {
+        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
             ui_cv_icon_ble(&ctx, batt ? 90 : 120, 0, 0);
         }
         if (batt) {
@@ -1378,6 +1442,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         }
         draw_oled_body(&ctx, node, is_comp, page, ota_state, unread);
     } else if (mode == 1u) {
+#if UI_HAS_TFT160
         /* TFT 160x80 header */
         ui_cv_fill_rect(&ctx, 0, 0, 160, 14, COL_TFT_HDR);
         ui_cv_hline(&ctx, 0, 160, 14, COL_TFT_CARDBD);
@@ -1386,7 +1451,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         ui_cv_hline(&ctx, bx0, bx1, 14, ctx.acc);
         ui_cv_hline(&ctx, bx0, bx1, 15, ctx.acc);
 
-        if (is_comp && page < UI_PAGE_OTA_STATUS) {
+        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
             ui_cv_icon_ble(&ctx, batt ? 118 : 149, 2, 0);
         }
         if (batt) {
@@ -1401,7 +1466,9 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         ctx.xmax = 160;
 
         draw_tft160_body(&ctx, node, is_comp, page, ota_state, unread);
+#endif
     } else {
+#if UI_HAS_LARGE
         /* Large surfaces (240x135 TFT, 200x200 / 250x122 EPD) header */
         i32 W = (i32)ctx.w;
         if (mode == 2u) ui_cv_fill_rect(&ctx, 0, 0, W, 22, COL_TFT_HDR);
@@ -1420,7 +1487,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
             ui_cv_right_col(&ctx, W - 6, 4, vbuf, ctx.fg);
             ctx.scale = 1;
         }
-        if (is_comp && page < UI_PAGE_OTA_STATUS) {
+        if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
             ui_cv_icon_ble(&ctx, batt ? (W - 78) : (W - 20), 3, 1);
         }
         const char *title = ui_resolve_title(node, is_comp, page);
@@ -1433,9 +1500,16 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         ctx.xmax = (u16)W;
 
         draw_large_body(&ctx, node, is_comp, page, ota_state, unread);
+#endif
     }
 
+    s_ui_render_ro = 0u;
     return 1;
+}
+
+u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
+                         u8 *buf, u32 mode_and_band) {
+    return ui_render_surface_impl(ui, node, now_ms, buf, mode_and_band, 0u);
 }
 
 u32 mc_ui_render_last_band(u32 mode, u32 band_y0, u32 band_h, u8 *buf) {
@@ -1460,14 +1534,18 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
     const u32 *er_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
     const u32 *dn_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_done);
     const u32 *tt_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
+#if !defined(ROLE_REPEATER)
     const u8  *ck_p  = (const u8  *)mc_weak_ptr((void *)&g_ui_ota_chk);
+#endif
     const u32 *pa_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ble_pin_active);
     u32 ota_st = os_p ? (u32)(*os_p) : 0u;
     u32 pin_act = (pa_p && *pa_p != 0u) ? 1u : 0u;
 
     out->ota_state = (u8)ota_st;
     out->ota_err   = er_p ? (u8)(*er_p) : 0u;
+#if !defined(ROLE_REPEATER)
     out->ota_chk   = ck_p ? *ck_p : 0u;
+#endif
     out->ota_done  = dn_p ? *dn_p : 0u;
     out->ota_total = tt_p ? *tt_p : 0u;
     out->pin_act   = (u8)pin_act;
@@ -1488,9 +1566,9 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
                 on = 0u;
             } else if (out->ui_mode == UI_MODE_MANUAL) {
                 u32 lit = ui_get_lit(ui);
-                if (ui_get_manoff(ui) || (lit != 0u && now_ms >= lit)) on = 0u;
+                if (ui_get_manoff(ui) || ui_manual_expired(now_ms, lit)) on = 0u;
             } else {
-                if (now_ms >= ui_get_lit(ui)) on = 0u;
+                if (ui_auto_expired(now_ms, ui_get_lit(ui))) on = 0u;
             }
         }
     }
@@ -1507,48 +1585,19 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
 u32 mc_ui_remote_render_band(const NodeState *node, u32 mode, u32 band_y0, u32 band_h, u8 *buf) {
     const NodeState *nd = node ? node : g_ui_last_node;
     if (!nd || !buf) return 0u;
-    u8 tmp_st[48];
-    void *ui = g_ui_last_st;
-    u32 now_ms = nd->uptime_ms ? nd->uptime_ms : g_ui_last_ms;
-    u32 saved_lit = 0u;
-    u8  saved_mo  = 0u;
-    u8  saved_md  = 0u;
-    if (!ui) {
-        memset(tmp_st, 0, sizeof(tmp_st));
-        ui = tmp_st;
-        ui_set_lit(ui, now_ms + UI_DEFAULT_TIMEOUT_MS);
+    if (!ui_surface_supported((u8)mode)) return 0u;
+
+    /* Copy live UiState onto stack and render read-only so remote snapshots
+     * NEVER mutate page, sleep timer, history index, or unread/seen counters. */
+    McUiState snap_st;
+    if (g_ui_last_st) {
+        memcpy(&snap_st, g_ui_last_st, sizeof(snap_st));
     } else {
-        /* Temporarily force-lit during remote snapshot without mutating live sleep timer */
-        saved_lit = ui_get_lit(ui);
-        saved_mo  = ui_get_manoff(ui);
-        saved_md  = ui_get_mode(ui);
-        if (saved_md == UI_MODE_OFF) {
-            /* Leave mode temporarily auto for capture */
-#if defined(ARCH_ARM)
-            ((UiStateArm *)ui)->mode = UI_MODE_AUTO;
-#elif defined(ARCH_RV32)
-            ((UiStateRv32 *)ui)->screen_mode = UI_MODE_AUTO;
-#else
-            ((UiStateXt *)ui)->screen_mode = UI_MODE_AUTO;
-#endif
-        }
-        ui_set_manoff(ui, 0u);
-        ui_set_lit(ui, now_ms + UI_DEFAULT_TIMEOUT_MS);
+        memset(&snap_st, 0, sizeof(snap_st));
     }
+    u32 now_ms = nd->uptime_ms ? nd->uptime_ms : g_ui_last_ms;
     u32 mab = (mode & 0xFFu) | ((band_y0 & 0xFFFu) << 8) | ((band_h & 0xFFFu) << 20);
-    u32 r = mc_ui_render_surface(ui, nd, now_ms, buf, mab);
-    if (ui == g_ui_last_st) {
-#if defined(ARCH_ARM)
-        ((UiStateArm *)ui)->mode = saved_md;
-#elif defined(ARCH_RV32)
-        ((UiStateRv32 *)ui)->screen_mode = saved_md;
-#else
-        ((UiStateXt *)ui)->screen_mode = saved_md;
-#endif
-        ui_set_manoff(ui, saved_mo);
-        ui_set_lit(ui, saved_lit);
-    }
-    return r;
+    return ui_render_surface_impl(&snap_st, nd, now_ms, buf, mab, 1u);
 }
 
 void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
@@ -1583,26 +1632,16 @@ void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
         /* Wake display so physical screen reflects remote action */
         ui_set_manoff(ui, 0u);
         ui_set_waking(ui, 0u);
-        ui_set_lit(ui, now_ms + timeout);
+        ui_set_lit(ui, ui_arm_deadline(now_ms, timeout));
         ui_set_last_press(ui, now_ms);
     }
     void (*dirty_fn)(void) = (void (*)(void))mc_weak_ptr((void *)app_ui_mark_dirty);
     if (dirty_fn) dirty_fn();
 }
 
-#if defined(ARCH_RV32)
-u32 mc_ui_render(void *ui, const NodeState *node, u8 *fb) {
-    u32 now_ms = ui ? ((const UiStateRv32 *)ui)->last_now : 0u;
-    g_ui_last_st = ui;
-    g_ui_last_node = node;
-    g_ui_last_ms = now_ms;
-    return mc_ui_render_surface(ui, node, now_ms, fb, 0u);
-}
-#else
 u32 mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb) {
     g_ui_last_st = ui;
     g_ui_last_node = node;
     g_ui_last_ms = now_ms;
     return mc_ui_render_surface(ui, node, now_ms, fb, 0u);
 }
-#endif

@@ -20,6 +20,21 @@ extern u32  mc_mesh_route_rx(void *node, void *pkt);
 extern u32  mc_repeater_cli(void *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 extern u32  mc_companion_handle_frame(void *node, const u8 *in_frame, u32 in_len, u8 *out_frame, u32 out_cap);
 
+/* Queue flags mirror mc_core.h for this raw-buffer ABI suite. */
+#define MC_TXQ_FLAG_FWD        0x01u
+#define MC_TXQ_FLAG_CHECK_DUTY 0x02u
+#define MC_TXQ_FLAG_CHECK_CAD  0x04u
+extern void mc_cli_prefs_reset(void);
+extern void mc_txq_init(void *q);
+extern void mc_txq_set_tx_cr_cb(u32 (*cb)(const u8 *buf, u32 len, u8 cr));
+extern void mc_txq_set_rx_busy_cb(u32 (*cb)(u32 now_ms));
+extern u32  mc_txq_enqueue(void *q, void *node, const void *pkt, const u8 *hash8,
+                           u32 now_ms, u32 delay_ms, u8 flags,
+                           void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_txq_poll(void *q, void *node, u32 now_ms, void *duty_st, const void *ops);
+extern u32  mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt);
+extern u32  g_rptr_txq_len;
+
 /* Mock HAL + Radio driver prototypes */
 extern void mock_hal_reset_state(void);
 #if defined(ARCH_RV32)
@@ -29,8 +44,12 @@ extern void mock_hal_set_cad_irq(u32 irq_val);
 extern u32  mock_cmd_count, mock_reset_count, mock_cal_seen, mock_tx_len, mock_last_sync, mock_rx_has_crc;
 extern u8   mock_tx_fifo[260], mock_xosc_trim[4];
 extern u32  mock_millis, mock_tx_irq, mock_irq_read_ms;
+extern u8   mock_last_mod[4], mock_tx_mod[4];
+extern u32  mock_mod_writes, mock_tx_count, mock_set_rx_count, mock_fem_mode;
 extern u32  lr2021_init(const void *cfg);
+extern u32  lr2021_set_rx(void);
 extern u32  lr2021_tx(const u8 *buf, u32 len);
+extern u32  lr2021_tx_cr(const u8 *buf, u32 len, u8 cr);
 extern i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 extern u32  lr2021_cad(void);
 #else
@@ -38,9 +57,12 @@ extern u32  mock_cmd_count, mock_reset_count, mock_last_fem, mock_next_irq;
 extern u32  mock_rf_freq, mock_reg_rxgain, mock_reg_ocp, mock_tx_len, mock_rx_len;
 extern u32  mock_pkt_rssi, mock_pkt_snr, mock_reg_rx_crc;
 extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4];
+extern u8   mock_last_mod[4], mock_tx_mod[4];
+extern u32  mock_mod_writes, mock_tx_count, mock_set_rx_count;
 extern u32  sx1262_init(const void *cfg);
 extern u32  sx1262_set_rx(void);
 extern u32  sx1262_tx(const u8 *buf, u32 len);
+extern u32  sx1262_tx_cr(const u8 *buf, u32 len, u8 cr);
 extern i32  sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 extern u32  sx1262_cad(void);
 #endif
@@ -76,6 +98,304 @@ static void init_test_node(u8 role) {
     wr_le16(rc + RCFG_OFF_PREAMBLE, 32);
     rc[RCFG_OFF_SW_HI] = 0x14;
     rc[RCFG_OFF_SW_LO] = 0x24;
+}
+
+/* ============================================================================
+ * Repeater dyncr: per-queued-packet CR, skip safety, failure restoration
+ * Exercises SX1262 (ARM/Xtensa) and LR2021 (RV32) through mock HAL.
+ * ============================================================================ */
+typedef struct {
+    u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
+    u32  (*radio_cad)(void);
+    u32  (*radio_tx)(const u8 *buf, u32 len);
+    void (*radio_set_rx)(void);
+    void (*led_set)(u32 on);
+    void (*log_write)(const u8 *buf, u32 len);
+} TDynOps;
+
+static ALIGN4 u8 t_dyn_txq[2560];
+static u32 t_dyn_last_air;
+static u32 t_dyn_duty_wait;
+static u32 t_dyn_duty_calls;
+static u32 t_dyn_cad_busy;
+static u32 t_dyn_cad_calls;
+static u32 t_dyn_base_tx_calls;
+static u32 t_dyn_rx_cb_calls;
+static u32 t_dyn_tx_fail;
+
+static u32 t_dyn_duty_cb(void *d, u32 now_ms, u32 air, u32 factor) {
+    (void)d; (void)now_ms; (void)factor;
+    t_dyn_last_air = air;
+    t_dyn_duty_calls++;
+    return t_dyn_duty_wait;
+}
+
+static u32 t_dyn_cad_cb(void) {
+    t_dyn_cad_calls++;
+    return t_dyn_cad_busy;
+}
+
+static u32 t_dyn_tx_cr_cb(const u8 *buf, u32 len, u8 cr) {
+#if defined(ARCH_RV32)
+    mock_tx_irq = t_dyn_tx_fail ? (1u << 21) : (1u << 19);
+    return lr2021_tx_cr(buf, len, cr);
+#else
+    mock_next_irq = t_dyn_tx_fail ? SX1262_IRQ_TIMEOUT : SX1262_IRQ_TX_DONE;
+    return sx1262_tx_cr(buf, len, cr);
+#endif
+}
+
+static u32 t_dyn_base_tx_cb(const u8 *buf, u32 len) {
+    t_dyn_base_tx_calls++;
+#if defined(ARCH_RV32)
+    mock_tx_irq = t_dyn_tx_fail ? (1u << 21) : (1u << 19);
+    return lr2021_tx(buf, len);
+#else
+    mock_next_irq = t_dyn_tx_fail ? SX1262_IRQ_TIMEOUT : SX1262_IRQ_TX_DONE;
+    return sx1262_tx(buf, len);
+#endif
+}
+
+static void t_dyn_set_rx_cb(void) {
+    t_dyn_rx_cb_calls++;
+#if defined(ARCH_RV32)
+    (void)lr2021_set_rx();
+#else
+    (void)sx1262_set_rx();
+#endif
+}
+
+static u32 t_dyn_cr_from_mod(const u8 *mod) {
+#if defined(ARCH_RV32)
+    return (u32)(mod[1] >> 4);
+#else
+    return (u32)mod[2];
+#endif
+}
+
+static u32 t_dyn_in_rx(void) {
+#if defined(ARCH_RV32)
+    return (mock_fem_mode == 1u) ? 1u : 0u;
+#else
+    return (mock_last_fem == 1u) ? 1u : 0u;
+#endif
+}
+
+static u32 t_dyn_init_radio(const void *cfg) {
+    mock_hal_reset_state();
+    u32 rc;
+#if defined(ARCH_RV32)
+    rc = lr2021_init(cfg);
+#else
+    rc = sx1262_init(cfg);
+#endif
+    mock_mod_writes = 0u;
+    mock_tx_count = 0u;
+    mock_set_rx_count = 0u;
+    return rc;
+}
+
+static const TDynOps t_dyn_ops = {
+    t_dyn_duty_cb, t_dyn_cad_cb, t_dyn_base_tx_cb,
+    t_dyn_set_rx_cb, 0, 0
+};
+
+static void t_dyn_cli(const char *cmd) {
+    u8 out[64];
+    (void)mc_repeater_cli(g_node, (const u8 *)cmd, (u32)strlen(cmd), out, sizeof(out));
+}
+
+static void t_dyn_build_pkt(u8 *pkt, u8 header, u8 path_len, i8 snr, u8 marker) {
+    memset(pkt, 0, PKT_STRUCT_SIZE);
+    pkt[PKT_OFF_HEADER] = header;
+    pkt[PKT_OFF_PATH_LEN] = path_len;
+    pkt[PKT_OFF_SNR] = (u8)snr;
+    if (path_len > 0u) pkt[PKT_OFF_PATH] = marker;
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 8u);
+    for (u32 i = 0u; i < 8u; i++) pkt[PKT_OFF_PAYLOAD + i] = (u8)(marker + i);
+}
+
+static u32 t_dyn_encoded_len(const u8 *pkt, u8 *raw) {
+    i32 n = mc_packet_encode(pkt, raw);
+    return (n > 0) ? (u32)n : 0u;
+}
+
+static u32 t_dyn_air(u8 cr, u32 len) {
+    u8 cfg[RCFG_STRUCT_SIZE];
+    memcpy(cfg, g_node + NODE_OFF_RADIO, RCFG_STRUCT_SIZE);
+    cfg[RCFG_OFF_CR] = cr;
+    return mc_radio_airtime_ms(cfg, len);
+}
+
+static void test_repeater_dyncr_tx_queue(void) {
+    ALIGN4 u8 pkt1[PKT_STRUCT_SIZE];
+    ALIGN4 u8 pkt2[PKT_STRUCT_SIZE];
+    u8 raw[MC_MAX_TRANS_UNIT];
+    u8 dummy_duty[16];
+    const u8 f_hdr = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    const u8 d_hdr = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    memset(dummy_duty, 0, sizeof(dummy_duty));
+
+    init_test_node(MC_ADV_TYPE_REPEATER);
+    g_node[NODE_OFF_RADIO + RCFG_OFF_SF] = 8u;
+    wr_le32(g_node + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+    g_node[NODE_OFF_RADIO + RCFG_OFF_CR] = 6u;
+    g_node[NODE_OFF_RADIO + RCFG_OFF_FLAGS] = 0x01u;
+    wr_le16(g_node + NODE_OFF_RADIO + RCFG_OFF_PREAMBLE, 32u);
+    CHECK_EQ(t_dyn_init_radio(g_node + NODE_OFF_RADIO), 0u, "dyncr_radio_init");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_base_cr_6");
+
+    mc_cli_prefs_reset();
+    mc_txq_set_rx_busy_cb(0);
+    mc_txq_set_tx_cr_cb(t_dyn_tx_cr_cb);
+
+    /* Direct facade transaction restores base CR + RX on success and error. */
+    const u8 msg[] = { 0x09, 0x00, 'd', 'y', 'n', 'c', 'r' };
+    t_dyn_tx_fail = 0u;
+    mock_mod_writes = 0u; mock_tx_count = 0u; mock_set_rx_count = 0u;
+    CHECK_EQ(t_dyn_tx_cr_cb(msg, sizeof(msg), 8u), 0u, "dyncr_direct_tx_ok");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_tx_mod), 4u, "dyncr_direct_tx_cr8");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_direct_restore_ok");
+    CHECK_EQ(t_dyn_in_rx(), 1u, "dyncr_direct_rx_ok");
+    CHECK(mock_set_rx_count >= 1u, "dyncr_direct_set_rx_ok");
+    t_dyn_tx_fail = 1u;
+    mock_mod_writes = 0u; mock_tx_count = 0u; mock_set_rx_count = 0u;
+    CHECK(t_dyn_tx_cr_cb(msg, sizeof(msg), 8u) != 0u, "dyncr_direct_tx_fail");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_direct_restore_fail");
+    CHECK_EQ(t_dyn_in_rx(), 1u, "dyncr_direct_rx_fail");
+    CHECK(mock_set_rx_count >= 1u, "dyncr_direct_set_rx_fail");
+    t_dyn_tx_fail = 0u;
+    t_pass("dyncr_tx_cr_driver_restore_both_radios");
+
+    /* Default dyncr off: forwarded packet stays on configured CR6. */
+    mc_txq_init(t_dyn_txq);
+    mock_mod_writes = 0u; mock_tx_count = 0u; t_dyn_base_tx_calls = 0u;
+    t_dyn_build_pkt(pkt1, f_hdr, 0u, -20, 0x10u);
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 1000u, 0u,
+                            MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY, NULL), 1u, "dyncr_off_enq");
+    t_dyn_duty_wait = 0u;
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 1000u, dummy_duty, &t_dyn_ops), 1u, "dyncr_off_poll");
+    CHECK_EQ(t_dyn_base_tx_calls, 1u, "dyncr_off_base_tx");
+    CHECK_EQ(mock_tx_count, 1u, "dyncr_off_tx_count");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_tx_mod), 2u, "dyncr_off_base_cr_tx");
+    CHECK_EQ(mock_mod_writes, 0u, "dyncr_off_no_mod_change");
+    CHECK_EQ(g_node[NODE_OFF_RADIO + RCFG_OFF_CR], 6u, "dyncr_off_cfg_unchanged");
+
+    /* dyncr on, locally generated packet stays on configured CR6. */
+    t_dyn_cli("set dyncr on");
+    mc_txq_init(t_dyn_txq);
+    mock_mod_writes = 0u; mock_tx_count = 0u; t_dyn_base_tx_calls = 0u;
+    t_dyn_build_pkt(pkt1, f_hdr, 0u, -20, 0x20u);
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 1000u, 0u,
+                            MC_TXQ_FLAG_CHECK_DUTY, NULL), 1u, "dyncr_local_enq");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 1000u, dummy_duty, &t_dyn_ops), 1u, "dyncr_local_poll");
+    CHECK_EQ(t_dyn_base_tx_calls, 1u, "dyncr_local_base_tx");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_tx_mod), 2u, "dyncr_local_base_cr");
+    CHECK_EQ(mock_mod_writes, 0u, "dyncr_local_no_mod_change");
+    CHECK_EQ(g_node[NODE_OFF_RADIO + RCFG_OFF_CR], 6u, "dyncr_local_cfg_unchanged");
+
+    /* Two independently queued forwarded packets keep their own CR. */
+    mc_txq_init(t_dyn_txq);
+    t_dyn_build_pkt(pkt1, f_hdr, 0u, 24, 0x30u);   /* margin 64 >= 60 -> CR5 */
+    t_dyn_build_pkt(pkt2, f_hdr, 0u, -20, 0x40u);  /* margin 20 < 28 -> CR8 */
+    u32 len1 = t_dyn_encoded_len(pkt1, raw);
+    u32 len2 = t_dyn_encoded_len(pkt2, raw);
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 2000u, 0u,
+                            MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY, NULL), 1u, "dyncr_two_enq1");
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt2, NULL, 2000u, 0u,
+                            MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY, NULL), 1u, "dyncr_two_enq2");
+    CHECK_EQ(g_rptr_txq_len, 2u, "dyncr_two_qlen");
+    t_dyn_duty_wait = 0u;
+    t_dyn_last_air = 0u; mock_mod_writes = 0u; mock_tx_count = 0u; mock_set_rx_count = 0u;
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 2000u, dummy_duty, &t_dyn_ops), 1u, "dyncr_two_poll1");
+    CHECK_EQ(mock_tx_count, 1u, "dyncr_two_tx1");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_tx_mod), 1u, "dyncr_two_cr5_tx");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_two_restore1");
+    CHECK_EQ(t_dyn_in_rx(), 1u, "dyncr_two_rx1");
+    CHECK_EQ(mock_mod_writes, 2u, "dyncr_two_modwrites1");
+    CHECK_EQ(mock_set_rx_count, 1u, "dyncr_rx_once");
+    CHECK_EQ(t_dyn_last_air, t_dyn_air(5u, len1), "dyncr_two_air1");
+    CHECK_EQ(g_rptr_txq_len, 1u, "dyncr_two_qlen1");
+    CHECK_EQ(g_node[NODE_OFF_RADIO + RCFG_OFF_CR], 6u, "dyncr_two_cfg_unchanged1");
+
+    t_dyn_last_air = 0u; mock_mod_writes = 0u; mock_tx_count = 0u; mock_set_rx_count = 0u;
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 2000u, dummy_duty, &t_dyn_ops), 1u, "dyncr_two_poll2");
+    CHECK_EQ(mock_tx_count, 1u, "dyncr_two_tx2");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_tx_mod), 4u, "dyncr_two_cr8_tx");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_two_restore2");
+    CHECK_EQ(t_dyn_in_rx(), 1u, "dyncr_two_rx2");
+    CHECK_EQ(mock_mod_writes, 2u, "dyncr_two_modwrites2");
+    CHECK_EQ(t_dyn_last_air, t_dyn_air(8u, len2), "dyncr_two_air2");
+    CHECK_EQ(g_rptr_txq_len, 0u, "dyncr_two_qlen2");
+    CHECK_EQ(g_node[NODE_OFF_RADIO + RCFG_OFF_CR], 6u, "dyncr_two_cfg_unchanged2");
+    t_pass("dyncr_two_queued_packets_and_local_cr");
+
+    /* Resend uses the queued packet CR/airtime. */
+    t_dyn_cli("set max.resend 1");
+    mc_txq_init(t_dyn_txq);
+    t_dyn_build_pkt(pkt2, d_hdr, 1u, -20, 0x50u);
+    u32 dlen = t_dyn_encoded_len(pkt2, raw);
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt2, NULL, 5000u, 0u,
+                            MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY, NULL), 1u, "dyncr_rs_enq");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 5000u, dummy_duty, &t_dyn_ops), 1u, "dyncr_rs_tx0");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_tx_mod), 4u, "dyncr_rs_cr0");
+    u32 win = mc_txq_resend_window_ms(t_dyn_air(8u, dlen), 1u);
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 5000u + win - 1u, dummy_duty, &t_dyn_ops), 0u, "dyncr_rs_held");
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 5000u + win, dummy_duty, &t_dyn_ops), 1u, "dyncr_rs_tx1");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_tx_mod), 4u, "dyncr_rs_cr1");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_rs_restore");
+    CHECK_EQ(g_rptr_txq_len, 0u, "dyncr_rs_done");
+
+    /* CAD busy and duty skips never touch modulation or TX. */
+    t_dyn_cli("set cad on");
+    mc_txq_init(t_dyn_txq);
+    t_dyn_build_pkt(pkt1, f_hdr, 0u, -20, 0x60u);
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 3000u, 0u,
+                            MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_CAD, NULL), 1u, "dyncr_cad_enq");
+    t_dyn_cad_busy = 1u; t_dyn_cad_calls = 0u;
+    mock_mod_writes = 0u; mock_tx_count = 0u;
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 3000u, NULL, &t_dyn_ops), 0u, "dyncr_cad_skip");
+    CHECK_EQ(t_dyn_cad_calls, 1u, "dyncr_cad_called");
+    CHECK_EQ(mock_mod_writes, 0u, "dyncr_cad_no_mod");
+    CHECK_EQ(mock_tx_count, 0u, "dyncr_cad_no_tx");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_cad_base_kept");
+    CHECK_EQ(g_rptr_txq_len, 1u, "dyncr_cad_queued");
+
+    t_dyn_cli("set cad off");
+    mc_txq_init(t_dyn_txq);
+    t_dyn_build_pkt(pkt1, f_hdr, 0u, -20, 0x70u);
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 3000u, 0u,
+                            MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY, NULL), 1u, "dyncr_duty_enq");
+    t_dyn_duty_wait = 500u;
+    mock_mod_writes = 0u; mock_tx_count = 0u;
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 3000u, dummy_duty, &t_dyn_ops), 0u, "dyncr_duty_skip");
+    CHECK_EQ(mock_mod_writes, 0u, "dyncr_duty_no_mod");
+    CHECK_EQ(mock_tx_count, 0u, "dyncr_duty_no_tx");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_duty_base_kept");
+    t_dyn_duty_wait = 0u;
+    t_pass("dyncr_skip_busy_duty_no_mod_change");
+
+    /* Queued TX error restores base profile/RX and drops the item. */
+    mc_txq_init(t_dyn_txq);
+    t_dyn_build_pkt(pkt1, f_hdr, 0u, -20, 0x80u);
+    CHECK_EQ(mc_txq_enqueue(t_dyn_txq, g_node, pkt1, NULL, 7000u, 0u,
+                            MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY, NULL), 1u, "dyncr_err_enq");
+    t_dyn_tx_fail = 1u;
+    mock_mod_writes = 0u; mock_tx_count = 0u; mock_set_rx_count = 0u;
+    CHECK_EQ(mc_txq_poll(t_dyn_txq, g_node, 7000u, dummy_duty, &t_dyn_ops), 0u, "dyncr_err_poll");
+    CHECK_EQ(mock_tx_count, 1u, "dyncr_err_tx_attempted");
+    CHECK_EQ(mock_mod_writes, 2u, "dyncr_err_mod_apply_restore");
+    CHECK_EQ(t_dyn_cr_from_mod(mock_last_mod), 2u, "dyncr_err_base_restored");
+    CHECK_EQ(t_dyn_in_rx(), 1u, "dyncr_err_rx_restored");
+    CHECK(mock_set_rx_count >= 1u, "dyncr_err_set_rx");
+    CHECK_EQ(g_rptr_txq_len, 0u, "dyncr_err_dropped");
+    CHECK_EQ(g_node[NODE_OFF_RADIO + RCFG_OFF_CR], 6u, "dyncr_err_cfg_unchanged");
+    t_dyn_tx_fail = 0u;
+    t_pass("dyncr_error_restores_base_profile_and_rx");
+
+    mc_txq_set_tx_cr_cb(0);
+    mc_txq_set_rx_busy_cb(0);
+    mc_cli_prefs_reset();
 }
 
 int test_main(void) {
@@ -340,9 +660,15 @@ int test_main(void) {
     CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), &rx_snr, &rx_rssi), (i32)sizeof(tx_msg), "sx1262_rx");
     CHECK_MEM(raw2, tx_msg, sizeof(tx_msg), "sx1262_rx_bytes");
 
-    /* Header error without RX_DONE and CRC error return -1 */
+    /* Stray HEADER_ERR alone clears silently (returns 0); HEADER_ERR with RX_DONE
+     * rejects only when HEADER_VALID is absent; stale HEADER_ERR with HEADER_VALID|RX_DONE
+     * still delivers the valid packet (RadioLib SX126x.cpp:552). */
     mock_next_irq = SX1262_IRQ_HEADER_ERR;
-    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_hdr_err");
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_rx_hdr_err_stray");
+    mock_next_irq = SX1262_IRQ_RX_DONE | SX1262_IRQ_HEADER_ERR;
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_hdr_err_no_valid");
+    mock_next_irq = SX1262_IRQ_RX_DONE | SX1262_IRQ_HEADER_ERR | SX1262_IRQ_HEADER_VALID;
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), (i32)sizeof(tx_msg), "sx1262_rx_stale_hdr_err_ok");
     mock_next_irq = SX1262_IRQ_RX_DONE | SX1262_IRQ_CRC_ERR;
     CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_crc_err");
 
@@ -358,6 +684,8 @@ int test_main(void) {
     CHECK_EQ(sx1262_cad(), 1, "sx1262_cad_busy");
     t_pass("radio_sx1262_mock_init_tx_rx_cad");
 #endif
+
+    test_repeater_dyncr_tx_queue();
 
     t_puts("=== ALL PROTOCOL & RADIO TESTS PASSED ===\n");
     return 0;

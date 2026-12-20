@@ -8,7 +8,7 @@
 #include "mc_core.h"
 
 /* UI constants not in mc_consts.h */
-#define UI_DEFAULT_TIMEOUT_MS   60000u
+#define UI_DEFAULT_TIMEOUT_MS   15000u
 
 #define UI_INTENT_NONE          0u
 #define UI_INTENT_NEXT          1u
@@ -18,6 +18,44 @@
 #define UI_MODE_AUTO            0u
 #define UI_MODE_MANUAL          1u
 #define UI_MODE_OFF             2u
+
+/* Canonical cross-ISA UI & button state (40 bytes) */
+typedef struct {
+    u32 down_at;      /* +0:  button press start timestamp (ms) */
+    u32 last_up;      /* +4:  button release timestamp (ms) */
+    u32 timeout_ms;   /* +8:  auto-off timeout (0 -> UI_DEFAULT_TIMEOUT_MS) */
+    u32 lit_until;    /* +12: screen lit deadline (ms) */
+    u32 last_press;   /* +16: last button interaction timestamp (ms) */
+    u32 alert_until;  /* +20: active alert overlay deadline (ms) */
+    u8  mode;         /* +24: UI_MODE_AUTO(0), UI_MODE_MANUAL(1), UI_MODE_OFF(2) */
+    u8  page_idx;     /* +25: active carousel page index */
+    u8  page_count;   /* +26: total pages (0 -> derived from role) */
+    u8  role;         /* +27: MC_ADV_TYPE_CHAT / MC_ADV_TYPE_REPEATER */
+    u8  is_down;      /* +28: debounced button currently pressed */
+    u8  long_sent;    /* +29: long-press ACT already emitted */
+    u8  clicks;       /* +30: pending short-click counter */
+    u8  waking;       /* +31: press woke a dark screen (suppresses first intent) */
+    u8  manual_off;   /* +32: MANUAL screen explicitly turned off */
+    u8  unread;       /* +33: unread message badge count */
+    u8  alert_code;   /* +34: active alert overlay code (0xFE = OTA status) */
+    u8  home_page;    /* +35: favorite/home screen page index (0..page_count-1) */
+    u32 last_action;  /* +36: last dispatched action code */
+} McUiState;
+_Static_assert(sizeof(McUiState) == 40u, "McUiState size");
+
+/* UI engine core (ui_engine.c) */
+void mc_ui_init(McUiState *ui, u8 role, u8 page_count);
+void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms);
+void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 now_ms);
+void mc_ui_wake(McUiState *ui, u32 now_ms);
+void mc_ui_wake_to_home(McUiState *ui, u32 now_ms);
+u32  mc_ui_is_screen_lit(const McUiState *ui, u32 now_ms);
+u32  mc_ui_btn_busy(const McUiState *ui);
+u32  mc_ui_btn_event(void *ui, u32 down, u32 now_ms);
+u32  mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
+u32  mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms);
+u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
+u32  mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms, u8 *buf, u32 mode_and_band);
 
 /* Canvas rendering context */
 typedef struct {
@@ -43,6 +81,7 @@ typedef struct {
 extern const u8 k_ui_glyph_flame_5x7[5];
 extern const u8 k_ui_glyph_middot_5x7[5];
 extern const u8 k_ui_glyph_ble_5x7[5];
+extern const u8 k_ui_glyph_ellipsis_5x7[5];
 extern const u8 k_ui_font_ascii_5x7[95 * 5];
 extern const u8 k_ui_font_cyr_5x7[33 * 5];
 extern const u8 k_ui_font_cyr_lo_5x7[33 * 5];
@@ -51,12 +90,14 @@ extern const char * const k_ui_rptr_titles[UI_RPTR_PAGES];
 
 /* Weak runtime UI globals (provided by app/companion/tests) */
 __attribute__((weak)) extern u32 g_ui_msg_count;
+#ifndef MC_COMP_H
 __attribute__((weak)) extern u8  g_ui_msg_ring[];
+#endif
 __attribute__((weak)) extern u8  g_last_msg_from[];
 __attribute__((weak)) extern u8  g_last_msg_text[];
 __attribute__((weak)) extern u32 g_last_msg_ts;
-__attribute__((weak)) extern u8  g_ui_ota_state;
-__attribute__((weak)) extern u8  g_ui_ota_decision;
+__attribute__((weak)) extern u32 g_ui_ota_state;
+__attribute__((weak)) extern u32 g_ui_ota_decision;
 __attribute__((weak)) extern u32 g_ui_ota_done;
 __attribute__((weak)) extern u32 g_ui_ota_total;
 __attribute__((weak)) extern u32 g_ui_ota_err;
@@ -78,7 +119,9 @@ __attribute__((weak)) extern u8  g_ui_sleep_pct;
 __attribute__((weak)) extern u8  g_ts_ctx[];
 __attribute__((weak)) extern i32 g_comp_tz_sec;
 __attribute__((weak)) extern u8  g_comp_ui_show_clock;
+#ifndef MC_COMP_H
 __attribute__((weak)) extern u8  g_comp_contacts[];
+#endif
 __attribute__((weak)) extern u32 g_comp_contact_cnt;
 
 /* Canvas primitives & typography (ui_canvas.c) */
@@ -95,6 +138,9 @@ void ui_cv_right_col(CvCtx *ctx, i32 x_right, i32 y, const char *s, u32 col);
 void ui_cv_center_col(CvCtx *ctx, i32 cx, i32 y, const char *s, u32 col);
 void ui_cv_kv_row(CvCtx *ctx, i32 x0, i32 x1, i32 y, const char *lbl, const char *val);
 u32  ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text);
+u32  ui_cv_draw_wrapped_ex(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text, u32 add_ellipsis);
+u32  ui_cv_draw_wrapped_page(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text, u32 add_ellipsis, const char **out_next);
+u32  ui_cv_fits_wrapped(const char *text, i32 max_w, u32 scale, u32 max_lines);
 
 /* Widgets (ui_canvas.c) */
 void ui_cv_icon_ble(CvCtx *ctx, i32 x, i32 y, u32 big);
@@ -117,7 +163,9 @@ char *ui_fmt_volts(char *p, u32 mv, u32 space);
 char *ui_fmt_udeg(char *p, i32 udeg);
 char *ui_fmt_uptime(char *p, u32 ms);
 char *ui_fmt_msg_ts(char *p, const NodeState *node, u32 msg_ts);
+char *ui_fmt_msg_ts_ex(char *p, const NodeState *node, u32 msg_ts, u32 compact);
 u32   ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 *out_ts);
+void  mc_ui_msg_next(void);
 void  ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, u32 wide);
 char *ui_fmt_noise(char *p, u32 with_unit);
 char *ui_fmt_rssi_lbl(char *p, const NodeState *node, u32 wide);
@@ -125,7 +173,12 @@ char *ui_fmt_airtime_val(char *p);
 char *ui_fmt_powersave_val(char *p, const NodeState *node);
 char *ui_fmt_duty_val(char *p);
 u32   ui_gps_info(const NodeState *node, char *status_buf);
+#define UI_OTA_ACT_DISABLED     0u
+#define UI_OTA_ACT_CHECK        1u
+#define UI_OTA_ACT_INSTALL      2u
+
 const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char **ver_out);
+u32   mc_ui_ota_page_action(void);
 u32   ui_ota_chk_info(const char **out_top, const char **out_left, const char **out_right);
 const char *ui_adv_comp_sub(void);
 char *ui_fmt_ota_right(char *p, u32 ota_state, u32 done, u32 total);

@@ -13,10 +13,6 @@
  *   ble_s3_hci.inc      — HCI/L2CAP <-> mc_ble_* bridge & public hal_ble_* API
  * ============================================================================ */
 
-#undef BOARD_HELTEC_V4
-#undef BOARD_HELTEC_V3
-#undef BOARD_HELTEC_PAPER
-#undef BOARD_T3S3
 #include "ble_consts.inc"
 
     .weak g_s3_wifi_up

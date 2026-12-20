@@ -38,14 +38,15 @@ typedef struct {
     u8  retry;          /* +286 */
     u8  _pad287;        /* +287 */
     u8  tx_pn[8];       /* +288 (6B LE PN in bytes 0..5) */
-    u8  rx_pn[8];       /* +296 */
+    u8  rx_pn[8];       /* +296 (TID-0 mirror for ABI compatibility) */
     u8  replay_cnt[8];  /* +304 */
     u32 state_ms;       /* +312 */
     u32 beacon_ms;      /* +316 */
     u32 rx_count;       /* +320 */
     u32 tx_count;       /* +324 */
     i32 rssi;           /* +328 */
-    u8  _pad[52];       /* +332 -> 384 */
+    u8  rx_pn_tid[8][6];/* +332 (48B: per-TID 0..7 6B LE CCMP RX PN) */
+    u8  _pad[4];        /* +380 -> 384 */
 } WifiMacState;
 
 _Static_assert(sizeof(WifiMacState) == WIFI_STATE_SIZE, "WIFI_STATE_SIZE");
@@ -110,8 +111,12 @@ typedef struct {
     u8       ap_next_host;        /* +54 */
     u8       sock_count;          /* +55 */
     ArpEntry arp[ARP_TBL_MAX];    /* +56 (48B) */
-    TcpSock  socks[TCPSOCK_MAX];  /* +104 (256B) */
-    u8       _pad[88];            /* +360 -> 448 */
+    TcpSock  socks[TCPSOCK_MAX];  /* +104 (512B) */
+    u32      dhcp_lease_sec;      /* +616 (Option 51 lease time, seconds; 0=none) */
+    u32      dhcp_bound_ms;       /* +620 (uptime_ms when DHCP ACK received) */
+    u8       dhcp_renewing;       /* +624 (0=bound, 1=T1 renew, 2=T2 rebind) */
+    u8       _pad_dhcp[3];        /* +625..627 */
+    u8       _pad[76];            /* +628 -> 704 */
 } NetState;
 
 _Static_assert(sizeof(NetState) == NET_STATE_SIZE, "NET_STATE_SIZE");
@@ -133,6 +138,7 @@ i32  mc_ccmp_decrypt(const u8 *tk16, const u8 *hdr24, const u8 *in, u32 in_len, 
 /* --- 802.11 MAC + WPA2-PSK + ESP-NOW (src/net/wifi_mac.c) --- */
 void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
                   const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
+void mc_wifi_reset_sta_keys(WifiMacState *st);
 void mc_wifi_derive_ptk(WifiMacState *st);
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
 i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_pay, u32 cap);
@@ -233,12 +239,14 @@ i32 mc_tcp_listen(NetState *net, u32 local_port, u32 role);
 i32 mc_tcp_connect(NetState *net, u32 dst_ip_nbo, u32 dst_port, u32 role, u8 *tx_out, u32 *tx_len_out);
 u32 mc_tcp_send(NetState *net, u32 sock_idx, const u8 *data, u32 len, u8 *tx_out);
 u32 mc_tcp_close(NetState *net, u32 sock_idx, u8 *tx_out);
+u32 mc_tcp_tick(NetState *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out);
 i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
                  u8 *tx_out, u32 *tx_len_out, u8 *app_out, u32 *app_len_out, u32 *app_sock_out);
 
 /* --- All 7 MeshCore Wi-Fi Applications (src/net/wifi_apps.c) --- */
 void mc_wapp_init(WifiAppState *app);
 void mc_wapp_ota_start(WifiAppState *app, u32 code, u32 now_ms);
+void mc_wapp_ota_abort_conn(WifiAppState *app);
 u32  mc_wapp_ota_check_code(WifiAppState *app, const u8 *req, u32 req_len);
 i32  mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now_ms,
                              u8 *http_rsp, u32 *rsp_len_out, u8 *chunk_out, u32 *chunk_len_out);
@@ -249,6 +257,7 @@ i32  mc_wapp_fwstream_feed(WifiAppState *app, const u8 *rx, u32 rx_len, u8 *chun
 u32  mc_wapp_mqtt_backoff_ms(u32 failures);
 u32  mc_wapp_mqtt_build_pingreq(u8 *out2);
 u32  mc_wapp_mqtt_check_connack(const u8 *rx, u32 rx_len);
+i32  mc_wapp_mqtt_feed_connack(u8 buf4[4], u8 *io_len, const u8 *rx, u32 rx_len);
 u32  mc_wapp_mqtt_build_connect_jwt(const u8 *prv64, const u8 *pub32,
                                     const u8 *cid, u32 cid_len,
                                     const u8 *host, u32 host_len,
@@ -275,6 +284,7 @@ i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_l
 i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                              u32 ota_code, u32 now_ms);
 void mc_wifi_rt_stop(void);
+u32  mc_wifi_rt_was_stopped(void);
 i32  mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len);
 i32  mc_wifi_rt_poll(u32 now_ms);
 u32  mc_wifi_rt_get_ip(void);
@@ -283,10 +293,12 @@ i32  mc_wifi_rt_get_init_err(void);
 u32  mc_wifi_rt_get_init_fails(void);
 u32  mc_wifi_rt_is_active(void);
 void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
+u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
 u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
 void mc_wifi_rt_set_node(void *node);
 u32  mc_wifi_rt_is_awake(void);
 void mc_wifi_rt_wake_now(void);
+void mc_wifi_rt_set_ps(u32 en, u32 now_ms);
 i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 void mc_wifi_rt_mqtt_request_status(void);
 void mc_wifi_rt_set_noise_floor(i32 nf);
@@ -295,86 +307,37 @@ u32  mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server_cstr);
 i32  mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85);
 u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
 
-/* --- Per-ISA bridge_net.c adapters (src/proto/bridge_net.c) --- */
-#if defined(ARCH_ARM)
+/* --- Canonical bridge_net.c JWT & MQTT 3.1.1 codecs (src/proto/bridge_net.c) --- */
 extern u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
-                                const u8 *aud_cstr, u32 iat_sec, u8 *out, u32 out_cap);
-extern u32 mc_mqtt_encode_connect(const u8 *cid_cstr, const u8 *user_cstr, const u8 *pass_cstr,
-                                  u32 keepalive, u8 *out, u32 cap);
-extern u32 mc_mqtt_encode_publish(const u8 *topic_cstr, const u8 *pay, u32 plen,
-                                  u32 flags_id, u8 *out, u32 cap);
-#elif defined(ARCH_RV32)
-extern u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
-                                const u8 *aud, u32 aud_len, u32 iat_sec, u8 *out, u32 out_cap);
-extern u32 mc_mqtt_encode_connect(const u8 *cid, u32 clen, const u8 *user, u32 ulen,
-                                  const u8 *pass, u32 plen, u32 keepalive, u8 *out, u32 cap);
-extern u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                                  u32 flags_id, u8 *out, u32 cap);
-#else /* ARCH_XTENSA */
-typedef struct {
-    const u8 *cid;    u32 cid_len;
-    const u8 *user;   u32 user_len;
-    const u8 *pass;   u32 pass_len;
-    const u8 *wtopic; u32 wtopic_len;
-    const u8 *wpay;   u32 wpay_len;
-    u16 keepalive;
-    u8  wqos;
-    u8  wretain;
-} McMqttConnectOptsXt;
-extern u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
-                                const u8 *aud_cstr, u32 iat_sec, u8 *out, u32 out_cap);
-extern u32 mc_mqtt_encode_connect(const McMqttConnectOptsXt *o, u8 *out, u32 cap);
-extern u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                                  u32 flags_id, u8 *out);
-#endif
+                                const u8 *aud, u32 aud_len, u32 iat_sec,
+                                u8 *out, u32 out_cap);
+extern u32 mc_mqtt_encode_connect(const u8 *cid, u32 clen,
+                                  const u8 *user, u32 ulen,
+                                  const u8 *pass, u32 plen,
+                                  u16 keepalive, u8 *out, u32 cap);
+extern u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen,
+                                  const u8 *pay, u32 plen,
+                                  u8 qos, u8 retain, u16 pkt_id,
+                                  u8 *out, u32 cap);
 
 static inline u32 mc_net_jwt_build(const u8 *prv64, const u8 *pub32,
-                                   const u8 *aud_cstr, u32 aud_len,
+                                   const u8 *aud, u32 aud_len,
                                    u32 iat_sec, u8 *out, u32 out_cap) {
-#if defined(ARCH_RV32)
-    return mc_jwt_build_ed25519(prv64, pub32, aud_cstr, aud_len, iat_sec, out, out_cap);
-#else
-    (void)aud_len;
-    return mc_jwt_build_ed25519(prv64, pub32, aud_cstr, iat_sec, out, out_cap);
-#endif
+    return mc_jwt_build_ed25519(prv64, pub32, aud, aud_len, iat_sec, out, out_cap);
 }
 
 static inline u32 mc_net_mqtt_connect(const u8 *cid, u32 clen,
                                       const u8 *user, u32 ulen,
                                       const u8 *pass, u32 plen,
                                       u16 keepalive, u8 *out, u32 cap) {
-#if defined(ARCH_ARM)
-    (void)clen; (void)ulen; (void)plen;
-    return mc_mqtt_encode_connect(cid, user, pass, keepalive, out, cap);
-#elif defined(ARCH_RV32)
     return mc_mqtt_encode_connect(cid, clen, user, ulen, pass, plen, keepalive, out, cap);
-#else
-    McMqttConnectOptsXt o;
-    memset(&o, 0, sizeof(o));
-    o.cid = cid; o.cid_len = clen;
-    o.user = user; o.user_len = ulen;
-    o.pass = pass; o.pass_len = plen;
-    o.keepalive = keepalive;
-    return mc_mqtt_encode_connect(&o, out, cap);
-#endif
 }
 
 static inline u32 mc_net_mqtt_publish(const u8 *topic, u32 tlen,
                                       const u8 *pay, u32 plen,
                                       u8 qos, u8 retain, u16 pkt_id,
                                       u8 *out, u32 cap) {
-#if defined(ARCH_ARM)
-    (void)tlen;
-    u32 fid = ((u32)pkt_id << 16) | ((u32)(retain & 1u) << 2) | (u32)(qos & 3u);
-    return mc_mqtt_encode_publish(topic, pay, plen, fid, out, cap);
-#elif defined(ARCH_RV32)
-    u32 fid = ((u32)pkt_id << 16) | ((u32)(qos & 3u) << 1) | (u32)(retain & 1u);
-    return mc_mqtt_encode_publish(topic, tlen, pay, plen, fid, out, cap);
-#else
-    (void)cap;
-    u32 fid = ((u32)(retain & 1u) << 18) | ((u32)(qos & 3u) << 16) | (u32)pkt_id;
-    return mc_mqtt_encode_publish(topic, tlen, pay, plen, fid, out);
-#endif
+    return mc_mqtt_encode_publish(topic, tlen, pay, plen, qos, retain, pkt_id, out, cap);
 }
 
 #endif /* MC_NET_H */

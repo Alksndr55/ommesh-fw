@@ -16,8 +16,8 @@ import sys
 import time
 import zlib
 
-MCRS_OPCODE = 0x70
-MCRS_SUB_SCREEN = 0x05
+MCEP_OPCODE = 0x70
+MCEP_SUB_SCREEN = 0x05
 
 OTA_STATE_NAMES = {
     0: "idle",
@@ -84,10 +84,10 @@ class SerialLink:
                     break
                 fr = bytes(buf[3 : 3 + fl])
                 del buf[: 3 + fl]
-                if fr and fr[0] == MCRS_OPCODE and len(fr) >= 2 and fr[1] == MCRS_SUB_SCREEN:
+                if fr and fr[0] == MCEP_OPCODE and len(fr) >= 2 and fr[1] == MCEP_SUB_SCREEN:
                     return fr
             time.sleep(0.005)
-        raise TimeoutError("Serial timeout waiting for MCRS_SUB_SCREEN reply")
+        raise TimeoutError("Serial timeout waiting for MCEP_SUB_SCREEN reply")
 
     def close(self):
         self.ser.close()
@@ -122,13 +122,13 @@ class TcpLink:
                     break
                 fr = bytes(self.buf[3 : 3 + fl])
                 del self.buf[: 3 + fl]
-                if fr and fr[0] == MCRS_OPCODE and len(fr) >= 2 and fr[1] == MCRS_SUB_SCREEN:
+                if fr and fr[0] == MCEP_OPCODE and len(fr) >= 2 and fr[1] == MCEP_SUB_SCREEN:
                     return fr
             chunk = self.sock.recv(1024)
             if not chunk:
                 raise EOFError("TCP closed")
             self.buf += chunk
-        raise TimeoutError("TCP timeout waiting for MCRS_SUB_SCREEN reply")
+        raise TimeoutError("TCP timeout waiting for MCEP_SUB_SCREEN reply")
 
     def close(self):
         self.sock.close()
@@ -167,7 +167,7 @@ class BleLink:
             t0 = time.time()
             while time.time() - t0 < timeout:
                 fr = await asyncio.wait_for(self.q.get(), timeout=timeout - (time.time() - t0))
-                if fr and fr[0] == MCRS_OPCODE and len(fr) >= 2 and fr[1] == MCRS_SUB_SCREEN:
+                if fr and fr[0] == MCEP_OPCODE and len(fr) >= 2 and fr[1] == MCEP_SUB_SCREEN:
                     return fr
             raise TimeoutError("BLE timeout")
         return self.loop.run_until_complete(_go())
@@ -220,7 +220,7 @@ def grab_surface(link, mode: int) -> tuple[int, int, str, bytes]:
         out = bytearray()
         off = 0
         while off < 1024:
-            req = struct.pack("<BBBBBBHB", MCRS_OPCODE, MCRS_SUB_SCREEN, 1, 0, 0, 64, off, 192)
+            req = struct.pack("<BBBBBBHB", MCEP_OPCODE, MCEP_SUB_SCREEN, 1, 0, 0, 64, off, 192)
             rsp = link.xfer(req)
             n = rsp[6]
             if n == 0:
@@ -237,7 +237,7 @@ def grab_surface(link, mode: int) -> tuple[int, int, str, bytes]:
         band_len = rows * stride
         off = 0
         while off < band_len:
-            req = struct.pack("<BBBBBBHB", MCRS_OPCODE, MCRS_SUB_SCREEN, 1, mode, y, rows, off, 192)
+            req = struct.pack("<BBBBBBHB", MCEP_OPCODE, MCEP_SUB_SCREEN, 1, mode, y, rows, off, 192)
             rsp = link.xfer(req)
             n = rsp[6]
             if n == 0:
@@ -350,18 +350,18 @@ def main():
     try:
         # Optional remote control action first
         if args.clear:
-            link.xfer(bytes([MCRS_OPCODE, MCRS_SUB_SCREEN, 3, 3, 0]))
+            link.xfer(bytes([MCEP_OPCODE, MCEP_SUB_SCREEN, 3, 3, 0]))
         if args.wake:
-            link.xfer(bytes([MCRS_OPCODE, MCRS_SUB_SCREEN, 3, 0, 0]))
+            link.xfer(bytes([MCEP_OPCODE, MCEP_SUB_SCREEN, 3, 0, 0]))
         if args.next:
-            link.xfer(bytes([MCRS_OPCODE, MCRS_SUB_SCREEN, 3, 1, 0]))
+            link.xfer(bytes([MCEP_OPCODE, MCEP_SUB_SCREEN, 3, 1, 0]))
         if args.prev:
-            link.xfer(bytes([MCRS_OPCODE, MCRS_SUB_SCREEN, 3, 2, 0]))
+            link.xfer(bytes([MCEP_OPCODE, MCEP_SUB_SCREEN, 3, 2, 0]))
         if args.page is not None:
-            link.xfer(bytes([MCRS_OPCODE, MCRS_SUB_SCREEN, 3, 4, args.page & 0xFF]))
+            link.xfer(bytes([MCEP_OPCODE, MCEP_SUB_SCREEN, 3, 4, args.page & 0xFF]))
 
         while True:
-            meta = parse_meta(link.xfer(bytes([MCRS_OPCODE, MCRS_SUB_SCREEN])))
+            meta = parse_meta(link.xfer(bytes([MCEP_OPCODE, MCEP_SUB_SCREEN])))
             hdr = format_meta_line(meta)
             if args.watch:
                 sys.stdout.write("\x1b[2J\x1b[H")

@@ -15,6 +15,7 @@ g_esp_app_desc:
 #ifndef MCFW_VERSION_STR
 #define MCFW_VERSION_STR "1"
 #endif
+#include "s3_irq_consts.inc"
 .Lapp_desc_ver:
     .ascii "ommesh-fw "
     .ascii MCFW_VERSION_STR         /* version[32] */
@@ -138,13 +139,17 @@ g_xt_irq12_arg: .space 4
 g_xt_irq13_fn:  .space 4            /* CPU IRQ 13 handler (RWBLE source 8) */
 g_xt_irq13_arg: .space 4
 g_xt_irq_cnt:   .space 4            /* Diagnostic: BLE IRQ count */
+    .globl g_xt_irq_rwble
+g_xt_irq_rwble: .space 4
+    .globl g_xt_irq_btbb
+g_xt_irq_btbb:  .space 4
 
     .section .iram0.text, "ax"
     .align 4
     .literal_position
 _xt_level1_handler:
-    /* Fast path: save a2 to excsave1, a3 to misc0; check if ONLY TIMER0 (bit 6)
-     * and/or GPIO wakeup (bit 14) fired (preserving BLE IRQs 12/13!). */
+    /* Fast path: save a2 to excsave1, a3 to misc0; check if ONLY TIMER0 (IRQ 6)
+     * and/or GPIO/Serial wakeup (S3_WAKE_CPU_IRQ) fired (preserving BLE IRQs 12/13!). */
     wsr     a2, excsave1
     wsr     a3, misc0
     rsr     a2, exccause
@@ -155,12 +160,12 @@ _xt_level1_handler:
     rsr     a3, intenable
     and     a2, a2, a3
     beqz    a2, .Lxt_irq_full
-    movi    a3, ~((1 << 6) | (1 << 14))
+    movi    a3, ~S3_WAKE_INTENABLE_MASK
     and     a3, a2, a3
     bnez    a3, .Lxt_irq_full
-    /* TIMER0 / GPIO wakeup fast-path for waiti 0 */
+    /* TIMER0 / GPIO / Serial wakeup fast-path for waiti 0 */
     rsr     a2, intenable
-    movi    a3, ~((1 << 6) | (1 << 14))
+    movi    a3, ~S3_WAKE_INTENABLE_MASK
     and     a2, a2, a3
     wsr     a2, intenable
     movi    a2, 0
@@ -308,18 +313,18 @@ _xt_irq_dispatch_c:
     rsr     a3, intenable
     and     a4, a2, a3              /* a4 = active enabled IRQs */
 
-    /* TIMER0 (bit 6) if also pending */
-    bbci    a4, 6, 1f
-    movi    a5, ~(1 << 6)
+    /* TIMER0 (S3_TIMER0_CPU_IRQ) if also pending */
+    bbci    a4, S3_TIMER0_CPU_IRQ, 1f
+    movi    a5, ~(1 << S3_TIMER0_CPU_IRQ)
     and     a3, a3, a5
     wsr     a3, intenable
     movi    a5, 0
     wsr     a5, ccompare0
     rsync
 1:
-    /* GPIO wakeup (bit 14) if also pending alongside BLE IRQ */
-    bbci    a4, 14, 15f
-    movi    a5, ~(1 << 14)
+    /* GPIO/Serial wakeup (S3_WAKE_CPU_IRQ) if also pending alongside BLE IRQ */
+    bbci    a4, S3_WAKE_CPU_IRQ, 15f
+    movi    a5, ~(1 << S3_WAKE_CPU_IRQ)
     and     a3, a3, a5
     wsr     a3, intenable
     movi    a5, 0x60004000
@@ -335,6 +340,10 @@ _xt_irq_dispatch_c:
     l32i    a6, a5, 0
     addi    a6, a6, 1
     s32i    a6, a5, 0
+    movi    a5, g_xt_irq_rwble
+    l32i    a6, a5, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
     movi    a5, g_xt_irq13_fn
     l32i    a8, a5, 0
     beqz    a8, 2f
@@ -345,6 +354,10 @@ _xt_irq_dispatch_c:
     /* CPU IRQ 12: BT_BB (peripheral source 5) */
     bbci    a4, 12, 3f
     movi    a5, g_xt_irq_cnt
+    l32i    a6, a5, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
+    movi    a5, g_xt_irq_btbb
     l32i    a6, a5, 0
     addi    a6, a6, 1
     s32i    a6, a5, 0

@@ -8,24 +8,8 @@
 #include "mc_core.h"
 
 #define COMP_FW_VER_CODE        14u
-#ifndef COMP_MAX_CONTACTS
-#define COMP_MAX_CONTACTS       350u
-#endif
 #define COMP_MSGQ_SLOTS         32u
 #define COMP_CONN_STRIDE        36u
-
-#ifndef RESP_CODE_STATS_V14
-#define RESP_CODE_STATS_V14     24u
-#endif
-#ifndef RESP_CODE_AUTOADD_CFG
-#define RESP_CODE_AUTOADD_CFG   25u
-#endif
-#ifndef RESP_CODE_REPEAT_FREQ
-#define RESP_CODE_REPEAT_FREQ   26u
-#endif
-#ifndef PUSH_CODE_TELEM_RESP
-#define PUSH_CODE_TELEM_RESP    0x8Bu
-#endif
 
 typedef struct {
     u8  used;
@@ -76,7 +60,7 @@ _Static_assert(sizeof(CompMsgQSlot) == COMP_MSGQ_STRIDE, "CompMsgQSlot size");
 typedef struct {
     u32 ts;
     u8  from[32];
-    u8  text[68];
+    u8  text[192];
 } CompUiMsg;
 
 _Static_assert(offsetof(CompUiMsg, ts)   == UI_MSG_OFF_TS,   "CompUiMsg ts");
@@ -125,15 +109,37 @@ extern u32          g_comp_ch_inited;
 extern CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
 extern u32          g_comp_channels_dirty;
 
+#define COMP_LINK_NONE   0u
+#define COMP_LINK_SERIAL 1u
+#define COMP_LINK_BLE    2u
+
 extern u32          g_comp_contact_cnt;
 extern u32          g_comp_contact_iter;
 extern u32          g_comp_contact_since;
 extern u32          g_comp_contact_max_ts;
+extern u8           g_comp_active_link;
+extern u8           g_comp_iter_owner;
+extern u32          g_comp_iter_session;
+extern u8           g_comp_contacts_load_err;
 extern CompContact  g_comp_contacts[COMP_MAX_CONTACTS];
 
 extern u32          g_msgq_head;
 extern u32          g_msgq_count;
 extern CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
+
+typedef struct {
+    u8  is_archive;
+    u8  has_hash;
+    u8  _pad[2];
+    u32 spool_seq;
+    u8  pkt_hash8[8];
+} CompMsgQMeta;
+
+extern CompMsgQMeta g_msgq_meta[COMP_MSGQ_SLOTS];
+u32  mc_companion_msgq_free_slots(void);
+u32  mc_companion_msgq_archive_count(void);
+u32  mc_companion_push_msg_ex(const u8 *body, u32 body_len,
+                              u32 is_archive, u32 spool_seq, const u8 *pkt_hash8);
 
 extern Packet       g_comp_tx_pkt;
 extern McCompTxQueue g_comp_txq;
@@ -141,7 +147,7 @@ extern McCompTxQueue g_comp_txq;
 extern u32          g_ui_msg_count;
 extern CompUiMsg    g_ui_msg_ring[UI_MSG_RING_SLOTS];
 extern u8           g_last_msg_from[32];
-extern u8           g_last_msg_text[68];
+extern u8           g_last_msg_text[192];
 extern u32          g_last_msg_ts;
 
 extern u32          g_comp_last_unique_ts;
@@ -211,6 +217,11 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
 void mc_companion_init_channels(void);
 u32  mc_companion_push_msg(const u8 *body, u32 body_len);
 u32  mc_companion_pop_msg(u8 *out_body);
+u32  mc_companion_send_next_msg(u32 (*queue)(const u8 *, u32));
+void mc_companion_ble_sync_request(u32 now_ms, u32 (*send)(const u8 *, u32));
+u32  mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32));
+void mc_companion_ble_sync_cancel(void);
+extern u8 g_comp_ble_msg_sync_pending;
 #if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
 #define MC_COMP_T096_BADGE 1
 u32  mc_companion_ui_pending_messages(void);
@@ -218,10 +229,14 @@ void mc_companion_ui_mark_seen(void);
 u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
 #endif
 void mc_companion_apply_flood_scope(Packet *pkt);
+u32  cmp_build_self_advert(NodeState *node, Packet *pkt, u32 flood, u32 automatic);
+void mc_companion_periodic_advert_poll(NodeState *node, u32 now_ms, Packet *scratch, u32 inhibit);
 
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                                u8 *out_frame, u32 out_cap);
 u32  mc_companion_poll_iter_frame(u8 *out_frame);
+u32  mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const u8 *, u32));
+void mc_companion_cancel_iter(u8 owner);
 u32  mc_companion_rx_packet(NodeState *node, const Packet *rx_pkt,
                             u8 *out_push_frame, Packet *out_ack_pkt);
 void mc_companion_upsert_advert(NodeState *node, const Packet *pkt);
@@ -238,6 +253,14 @@ u32  mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4
 u32  mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size);
 u32  mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
 #if defined(ARCH_ARM)
+u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out);
+u32 mc_identity_read_pair(const FlashOps *ops, u32 base, u8 *out, u32 historical);
+u32 mc_identity_read_lfs(const u8 *flash, u32 len, u8 *out);
+u32 mc_identity_proven_blank(const FlashOps *ops, u32 start, u32 len);
+u32 mc_promicro_companion_identity_boot(NodeState *node, const FlashOps *fl, u8 *scratch,
+                                       u32 *out_fem_lna, const u8 *lfs, u32 lfs_size,
+                                       void (*rng_fill)(u8 *, u32));
+
 u32  mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                   u8 *scratch_4k, u32 *out_fem_lna);
 u32  mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_4k);
@@ -272,11 +295,11 @@ u32  mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
 
 /* ---- Weak cross-module hooks ---- */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a, u32 b, u8 *out, u32 cap) __attribute__((weak));
-extern u32  mc_log_find_latest_addr(const FlashOps *fl, u32 base, u32 size, u32 *out_len) __attribute__((weak));
-extern u32  mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap) __attribute__((weak));
-extern u32  mc_mcrs_push_peer_data(const u8 *frame, u32 len) __attribute__((weak));
-extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len) __attribute__((weak));
-extern u32  mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pub32) __attribute__((weak));
+extern i32  mc_log_find_latest_addr(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 *out_data_addr) __attribute__((weak));
+extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap) __attribute__((weak));
+extern u32  mc_mcep_push_peer_data(const u8 *frame, u32 len) __attribute__((weak));
+extern u32  mc_mcep_queue_peer_data(const u8 *frame, u32 len) __attribute__((weak));
+extern void mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pfx6) __attribute__((weak));
 extern u32  mc_ack_table_touch(void *tbl, u32 ack_crc, u32 now_ms) __attribute__((weak));
 extern u32  mc_ack_table_match(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
 extern u32  mc_ack_table_match_ex(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
@@ -287,7 +310,7 @@ extern u32  mc_timesync_get_mode(void) __attribute__((weak));
 extern void mc_timesync_set_mode(u32 mode) __attribute__((weak));
 extern u32  mc_timesync_get_clock_state(void) __attribute__((weak));
 extern void mc_timesync_set_key(const u8 *key32) __attribute__((weak));
-extern void mc_timesync_learn_pub(const u8 *pub32, u8 adv_type) __attribute__((weak));
+extern void mc_timesync_learn_pub(const u8 *pub32) __attribute__((weak));
 extern u32  mc_ota_handle_req(void *sess, u8 req_type, const u8 *req, u32 req_len, u8 *resp, u32 resp_cap) __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((weak));
 extern u32  mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) __attribute__((weak));
@@ -295,7 +318,7 @@ extern u32  mc_flood_guard_peer_data(void *fg, const u8 *pub32, u32 ts, u32 app_
 extern u32  mc_flood_guard_peer_dup(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
 extern u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
 extern void mc_flood_guard_peer_mark_seen(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
-extern u32  mc_flood_guard_check(void *fg, u32 op, const u8 *pub32, u32 ts, const u8 *pay, u32 aux) __attribute__((weak));
+extern u32  mc_flood_guard_check(void *fg, u32 mode, u32 now_ms, const u8 *arg1, u32 arg2) __attribute__((weak));
 
 extern u8   g_ui_ota_src[24] __attribute__((weak));
 extern u8   g_ui_ota_ver[32] __attribute__((weak));

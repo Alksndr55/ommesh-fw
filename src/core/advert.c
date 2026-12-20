@@ -82,7 +82,7 @@ u32 mc_advert_build_packet(const NodeState *node, Packet *pkt) {
 
     u32 hash_mode = (node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u;
     if (hash_mode > 2u) {
-        hash_mode = 0u;
+        hash_mode = MC_DEFAULT_PATH_HASH_MODE;
     }
     pkt->path_len = (u8)(hash_mode << 6);
 

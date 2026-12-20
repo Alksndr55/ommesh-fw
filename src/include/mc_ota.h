@@ -82,7 +82,7 @@ _Static_assert(offsetof(InplaceHeader, len)        == IPH_OFF_LEN,     "IPH_OFF_
 _Static_assert(offsetof(InplaceHeader, new_sha256) == IPH_OFF_SHA256,  "IPH_OFF_SHA256");
 _Static_assert(sizeof(InplaceHeader)               == 52u,             "InplaceHeader size");
 
-/* Target Storage VTable (per-ISA ABI matching existing app/hal/tests) */
+/* Canonical 44-byte Target Storage VTable (identical across ARM, RV32, Xtensa) */
 typedef struct {
     u32 (*capacity)(void *ctx);
     u32 (*erase)(void *ctx, u32 offset, u32 len);
@@ -91,17 +91,65 @@ typedef struct {
     u32 (*activate_with)(void *ctx, u32 size, u32 allow_no_rollback);
     u32 (*running_capacity)(void *ctx);
     u32 (*read_running)(void *ctx, u32 offset, u8 *buf, u32 len);
-#if defined(ARCH_ARM)
-    u32 (*get_format)(void *ctx);       /* 0 = NRF, else ESP chip_id */
-    u32 nrf_load_addr;
-    u32 nrf_chip_id;
-#else
     u32 format_type;                    /* 0 = ESP, 1 = NRF */
     u32 chip_id;
     u32 load_addr;
     const char *fw_ver;
-#endif
 } OtaTargetVtable;
+
+_Static_assert(sizeof(OtaTargetVtable) == 44u, "OtaTargetVtable size");
+
+/* Canonical 2,432-byte OTA Session (8192 chunks, 4 MiB sector bitmap) */
+#define OTA_MAX_CHUNKS_BMP 8192u
+typedef struct {
+    const OtaTargetVtable *vt;                /* +0 */
+    void                  *ctx;               /* +4 */
+    ReleasePolicy          policy;            /* +8 (24B) */
+    u32                    state;             /* +32: 0=idle, 1=active, 2=committed */
+    u32                    session_gen;       /* +36 */
+    u32                    owner_id;          /* +40 */
+    u32                    requests;          /* +44 */
+    u32                    size;              /* +48 */
+    u32                    raw_size;          /* +52 */
+    u32                    chunk_size;        /* +56 */
+    u32                    total_chunks;      /* +60 */
+    u32                    received_cnt;      /* +64 */
+    u32                    base_offset;       /* +68 */
+    u32                    base_len;          /* +72 */
+    u8                     flags;             /* +76 */
+    u8                     has_release;       /* +77 */
+    u16                    env_len;           /* +78 */
+    u16                    env_total;         /* +80 */
+    u16                    _pad82;            /* +82 */
+    u8                    *scratch_buf;       /* +84 */
+    u32                    scratch_cap;       /* +88 */
+    const char            *fw_version;        /* +92 */
+    u8                     exp_sha256[32];    /* +96 */
+    u8                     base_sha256[32];   /* +128 */
+    ReleaseManifest        manifest;          /* +160 (96B) */
+    u8                     env_buf[1024];     /* +256 */
+    u8                     rx_bitmap[1024];   /* +1280 */
+    u8                     erased_bitmap[128];/* +2304 -> 2432 */
+} OtaSession;
+
+_Static_assert(sizeof(OtaSession) == 2432u, "OtaSession size");
+
+/* Canonical 16-byte Trial Rollback FSM State */
+#define FWS_NO_TRIAL          0xFFu
+#define FWS_ROLLBACK_PENDING  0xFFu
+#define FWS_ROLLBACK_SELECTED 0xFEu
+
+typedef struct {
+    u8  trial_slot;    /* FWS_NO_TRIAL (0xFF) = idle, else active trial slot */
+    u8  prev_slot;
+    u8  boots;
+    u8  booted_slot;
+    u32 skip_counter;
+    u32 write_locked;
+    u32 last_outcome;
+} FwState;
+
+_Static_assert(sizeof(FwState) == 16u, "FwState size");
 
 /* Crypto prototypes (implemented in arch/<isa>/crypto/) */
 extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
@@ -144,10 +192,19 @@ u32 mc_inplace_install_step(u8 *flash_sim, u32 flash_size,
 /* OTA Session Engine, FwState & Pull Backoff (src/ota/ota.c) */
 void mc_ota_init(void *s, const OtaTargetVtable *vt, void *ctx);
 void mc_ota_set_policy(void *s, const ReleasePolicy *pol, u8 board, u8 role, u32 counter);
+void mc_ota_sync_active_policy(const ReleasePolicy *pol);
+void mc_ota_set_role(void *s, u8 role);
+u32  mc_ota_get_state(const void *s);
+u32  mc_ota_get_received_cnt(const void *s);
+u8   mc_ota_get_board(const void *s);
 u32  mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+void mc_ota_prime_running_info(void *session);
 u32  mc_ota_claim_owner(void *s);
 u32  mc_ota_owns_session(const void *s, u32 expected_gen);
+u32  mc_ota_has_chunk(const void *s, u32 expected_gen, u32 idx);
 u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+void mc_fwstate_init(FwState *st);
+void mc_fwstate_start_trial(FwState *st, u8 trial_slot, u8 prev_slot);
 u32  mc_fwstate_boot_trial(void *st);
 void mc_fwstate_confirm(void *st);
 u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
@@ -159,7 +216,7 @@ u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
 #define FWSHARE_PIECE_LEN        156u
 #define FWSHARE_MAX_LORA_FILE    (160u * 1024u)
 #define FWSHARE_STORE_SLOTS      2u
-#define FWSHARE_SLOT_SIZE        (256u * 1024u)
+#define FWSHARE_SLOT_SIZE        (384u * 1024u)
 #define FWSHARE_STORE_IDLE_SECS  120u
 
 #define FWSHARE_ST_READY         0u
@@ -239,15 +296,18 @@ u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
 
 /* fwpull.c — Autonomous LoRa + local-store delta puller (Companion & Repeater) */
 enum {
-    FWP_BOOT_NORMAL      = 0,
-    FWP_BOOT_TRIAL       = 1,
-    FWP_BOOT_UPDATED     = 2,
-    FWP_BOOT_ROLLED_BACK = 3,
+    FWP_BOOT_NORMAL        = 0,
+    FWP_BOOT_TRIAL         = 1,
+    FWP_BOOT_UPDATED       = 2,
+    FWP_BOOT_ROLLED_BACK   = 3,
+    FWP_BOOT_CONFIRM_ERR   = 4,
+    FWP_BOOT_ROLLBACK_PEND = 5,
 };
 
 void mc_fwpull_init(u32 now_ms, u8 is_repeater);
 void mc_fwpull_set_boot_outcome(u8 outcome, u8 has_rollback);
 u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+u32  mc_fwpull_ui_ota_press(void *node, void *ota_sess, u32 now_ms);
 u32  mc_fwpull_cli_start(void *node, void *ota_sess, u32 is_comp, u32 install_after,
                          u8 *resp, u32 cap);
 u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap);

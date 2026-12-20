@@ -3,12 +3,10 @@
  * ============================================================================ */
 #include "mc_core.h"
 
-extern u32 mc_mcrs_format_cli(NodeState *node, u8 *out, u32 cap) __attribute__((weak));
-extern u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
+extern u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u8  g_comp_led_en __attribute__((weak));
 extern u32 mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 extern void mc_acl_clear(void) __attribute__((weak));
-extern void mc_mcrs_acl_clear(void) __attribute__((weak));
 
 static const char *const k_board_names[10] = {
     "promicro",
@@ -23,7 +21,7 @@ static const char *const k_board_names[10] = {
     "t3s3",
 };
 
-static const char *const k_mcrs_board_names[10] = {
+static const char *const k_mcep_board_names[10] = {
     "heltec-v4",
     "heltec-v3",
     "xiao-c6",
@@ -156,42 +154,96 @@ static void put_micro(u8 *out, u32 cap, u32 *pos, i32 v) {
     mc_buf_put_3dig(out, cap, pos, lo3);
 }
 
-u32 mc_cli_format_mcrs(NodeState *node, u8 *resp, u32 cap) {
+static const char *const k_mcep_feat_names[MCEP_FEAT_MAX] = {
+    "screen",         /* 0x01 */
+    "led",            /* 0x02 */
+    "gps",            /* 0x03 */
+    "wifi",           /* 0x04 */
+    "fem_lna",        /* 0x05 */
+    "adc_mult",       /* 0x06 */
+    "ota",            /* 0x07 */
+    "rollback",       /* 0x08 */
+    "timesync",       /* 0x09 */
+    "sensors",        /* 0x0A */
+    "room",           /* 0x0B */
+    "ble_ota",        /* 0x0C */
+    "wifi_ota",       /* 0x0D */
+    "powersave",      /* 0x0E */
+    "mqtt",           /* 0x0F */
+    "peer_data",      /* 0x10 */
+    "acl_pages",      /* 0x11 */
+    "alerts",         /* 0x12 */
+    "alert_piezo",    /* 0x13 */
+    "alert_ext_led",  /* 0x14 */
+    "alert_focus",    /* 0x15 */
+    "alert_reminder", /* 0x16 */
+    "tx_queue",       /* 0x17 */
+};
+
+u32 mc_cli_format_mcep(NodeState *node, u8 *resp, u32 cap) {
     u32 pos = 0u;
-    if (mc_mcrs_handle_cmd) {
-        u8 req[2] = { MCRS_OPCODE, MCRS_SUB_INFO };
-        u8 buf[56];
-        u32 n = mc_mcrs_handle_cmd(node, req, 2u, buf, sizeof(buf));
-        if (n >= 15u && buf[0] == MCRS_OPCODE && buf[1] == MCRS_SUB_INFO) {
-            mc_buf_puts(resp, cap, &pos, "> MCRS v");
+    if (mc_mcep_handle_cmd) {
+        u8 req[2] = { MCEP_OPCODE, MCEP_SUB_INFO };
+        u8 buf[128];
+        u32 n = mc_mcep_handle_cmd(node, req, 2u, buf, sizeof(buf));
+        if (n >= 11u && buf[0] == MCEP_OPCODE && buf[1] == MCEP_SUB_INFO) {
+            u32 plen = buf[9];
+            if (plen > 31u) plen = 31u;
+            u32 fcnt = (10u + plen < n) ? (u32)buf[10u + plen] : 0u;
+            mc_buf_puts(resp, cap, &pos, "> MCEP v");
             mc_buf_put_u32(resp, cap, &pos, buf[2]);
             mc_buf_puts(resp, cap, &pos, " (");
-            u32 plen = buf[13];
-            if (plen > 31u) plen = 31u;
-            for (u32 i = 0u; i < plen; i++) {
-                mc_buf_putc(resp, cap, &pos, buf[14u + i]);
+            for (u32 i = 0u; i < plen && (10u + i) < n; i++) {
+                mc_buf_putc(resp, cap, &pos, buf[10u + i]);
             }
             mc_buf_puts(resp, cap, &pos, " local, ");
             u8 bid = buf[3];
-            mc_buf_puts(resp, cap, &pos, (bid >= 1u && bid <= 10u) ? k_mcrs_board_names[bid - 1u] : "ommesh-fw");
+            mc_buf_puts(resp, cap, &pos, (bid >= 1u && bid <= 10u) ? k_mcep_board_names[bid - 1u] : "ommesh-fw");
             mc_buf_putc(resp, cap, &pos, '/');
-            mc_buf_puts(resp, cap, &pos, (buf[4] == MCRS_ROLE_COMPANION) ? "companion" : "repeater");
-            mc_buf_puts(resp, cap, &pos, ", caps 0x");
-            u32 caps = mc_rd_le32(&buf[9]);
-            static const char k_lo[] = "0123456789abcdef";
-            bool started = false;
-            for (i32 sh = 28; sh >= 0; sh -= 4) {
-                u32 nib = (caps >> (u32)sh) & 0x0Fu;
-                if (started || nib != 0u || sh == 0) {
-                    started = true;
-                    mc_buf_putc(resp, cap, &pos, (u8)k_lo[nib]);
-                }
-            }
-            mc_buf_putc(resp, cap, &pos, ')');
+            mc_buf_puts(resp, cap, &pos, (buf[4] == MCEP_ROLE_COMPANION) ? "companion" : "repeater");
+            mc_buf_puts(resp, cap, &pos, ", ");
+            mc_buf_put_u32(resp, cap, &pos, fcnt);
+            mc_buf_puts(resp, cap, &pos, " features)");
             return pos;
         }
     }
-    mc_buf_puts(resp, cap, &pos, "> MCRS v3 (" OMMESH_FW_VER ")");
+    mc_buf_puts(resp, cap, &pos, "> MCEP v4 (" OMMESH_FW_VER ")");
+    return pos;
+}
+
+u32 mc_cli_format_mcep_features(NodeState *node, u8 *resp, u32 cap) {
+    u32 pos = 0u;
+    mc_buf_puts(resp, cap, &pos, "> ");
+    if (mc_mcep_handle_cmd) {
+        u8 req[2] = { MCEP_OPCODE, MCEP_SUB_INFO };
+        u8 buf[128];
+        u32 n = mc_mcep_handle_cmd(node, req, 2u, buf, sizeof(buf));
+        if (n >= 11u && buf[0] == MCEP_OPCODE && buf[1] == MCEP_SUB_INFO) {
+            u32 plen = buf[9];
+            if (plen > 31u) plen = 31u;
+            u32 foff = 10u + plen;
+            if (foff < n) {
+                u32 fcnt = buf[foff];
+                u32 wrote = 0u;
+                for (u32 i = 0u; i < fcnt && (foff + 1u + i * 2u + 1u) < n; i++) {
+                    u8 fid = buf[foff + 1u + i * 2u];
+                    u8 fver = buf[foff + 1u + i * 2u + 1u];
+                    if (wrote) mc_buf_putc(resp, cap, &pos, ' ');
+                    if (fid >= 1u && fid <= MCEP_FEAT_MAX) {
+                        mc_buf_puts(resp, cap, &pos, k_mcep_feat_names[fid - 1u]);
+                    } else {
+                        mc_buf_putc(resp, cap, &pos, 'f');
+                        mc_buf_put_u32(resp, cap, &pos, fid);
+                    }
+                    mc_buf_putc(resp, cap, &pos, ':');
+                    mc_buf_put_u32(resp, cap, &pos, fver);
+                    wrote = 1u;
+                }
+                if (wrote) return pos;
+            }
+        }
+    }
+    mc_buf_puts(resp, cap, &pos, "none");
     return pos;
 }
 
@@ -238,6 +290,7 @@ static void cmd_set_radio(NodeState *node, const u8 *arg, u32 arg_len, u8 *resp,
     mc_buf_puts(resp, cap, pos, "OK");
 }
 
+#if !defined(ROLE_COMPANION)
 static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos) {
     u32 hex_len = 0u;
     while (hex_len < arg_len && arg[hex_len] != ' ') hex_len++;
@@ -296,7 +349,6 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
         u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr((void *)mc_acl_add);
         if (acl_add) {
             void (*acl_clr)(void) = (void (*)(void))mc_weak_ptr((void *)mc_acl_clear);
-            if (!acl_clr) acl_clr = (void (*)(void))mc_weak_ptr((void *)mc_mcrs_acl_clear);
             if (acl_clr) {
                 acl_clr();
                 u32 acnt = g_rptr_admin_cnt;
@@ -314,6 +366,9 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
     g_cli_prefs.acl_dirty = 1u;
     mc_buf_puts(resp, cap, pos, "OK");
 }
+
+extern u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
+#endif /* !ROLE_COMPANION */
 
 u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) {
     if (!node) return 0u;
@@ -559,13 +614,12 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
 
-    /* 24. mcrs */
-    if (mc_str_eq(cmd, cmd_len, "mcrs")) {
-        if (mc_mcrs_format_cli) {
-            u32 n = mc_mcrs_format_cli(node, resp, resp_cap);
-            if (n != 0u) return n;
-        }
-        return mc_cli_format_mcrs(node, resp, resp_cap);
+    /* 24. mcep / mcep features (alias: mcrs) */
+    if (mc_str_eq(cmd, cmd_len, "mcep features") || mc_str_eq(cmd, cmd_len, "get features")) {
+        return mc_cli_format_mcep_features(node, resp, resp_cap);
+    }
+    if (mc_str_eq(cmd, cmd_len, "mcep") || mc_str_eq(cmd, cmd_len, "mcrs")) {
+        return mc_cli_format_mcep(node, resp, resp_cap);
     }
 
     /* 25. fw */
@@ -598,6 +652,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* 28. setperm */
     if ((pfx = mc_str_starts(cmd, cmd_len, "setperm ")) != 0u) {
         cmd_setperm(cmd + pfx, cmd_len - pfx, resp, resp_cap, &pos);
@@ -627,6 +682,13 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
 
-    /* 30. powersaving / bridge.enabled */
+    /* 30. MCSP spooler CLI (set spooler on|off, spooler stats|acl|ttl|clear) */
+    if (mc_spooler_cli) {
+        u32 sn = mc_spooler_cli(node, cmd, cmd_len, resp, resp_cap);
+        if (sn > 0u) return sn;
+    }
+#endif /* !ROLE_COMPANION */
+
+    /* 31. powersaving / bridge.enabled */
     return mc_powersave_cli(node, cmd, cmd_len, resp, resp_cap);
 }

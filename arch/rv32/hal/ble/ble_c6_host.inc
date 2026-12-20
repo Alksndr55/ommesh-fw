@@ -23,24 +23,25 @@
     .weak g_ui_ble_pin_active
     .weak hal_wifi_read_mac
 
-/* Internal RV32 BleHost offsets (matching arch/rv32/ble/att.S) */
-.equ C6_BLE_OFF_NAME,           24
-.equ C6_BLE_OFF_NAME_LEN,       48
-.equ C6_BLE_OFF_SMP_STAGE,      49
-.equ C6_BLE_OFF_SMP_ROUND,      50
-.equ C6_BLE_OFF_RNG_LO,         60
-.equ C6_BLE_OFF_RSP_FEAT,       74
-.equ C6_BLE_OFF_SESSION_LTK,    288
-.equ C6_BLE_OFF_RX_LEN,         336
-.equ C6_BLE_OFF_RX_BUF,         340
-.equ C6_BLE_OFF_BOND_COUNT,     520
-.equ C6_BLE_OFF_BONDS,          524
-.equ C6_BLE_OFF_LOCAL_IRK,      700
-.equ C6_BLE_HOST_SIZE,          720
+/* Canonical BleHost offsets (matching include/ble_consts.inc & src/include/mc_ble.h) */
+.equ C6_BLE_OFF_NAME,           48
+.equ C6_BLE_OFF_NAME_LEN,       35
+.equ C6_BLE_OFF_SMP_STAGE,      32
+.equ C6_BLE_OFF_SMP_ROUND,      33
+.equ C6_BLE_OFF_RNG_LO,         24
+.equ C6_BLE_OFF_RSP_FEAT,       78
+.equ C6_BLE_OFF_SESSION_LTK,    300
+.equ C6_BLE_OFF_RX_LEN,         364
+.equ C6_BLE_OFF_RX_BUF,         372
+.equ C6_BLE_OFF_BOND_COUNT,     34
+.equ C6_BLE_OFF_BONDS,          552
+.equ C6_BLE_OFF_LOCAL_IRK,      348
+.equ C6_BLE_OFF_PREP_LEN,       368
+.equ C6_BLE_HOST_SIZE,          728
 
 .equ C6_BLE_MAX_PAYLOAD,        244
 .equ C6_RXQ_SLOTS,              4
-.equ C6_TXQ_SLOTS,              8
+.equ C6_TXQ_SLOTS,              32
 .equ C6_BOND_MCRS_LEN,          50
 
     .section .rodata.ble_c6_host, "a", @progbits
@@ -396,7 +397,7 @@ _c6_host_on_l2cap_frag:
 .Ll2_smp:
     /* Call mc_ble_handle_smp(&g_c6_ble_host, now_ms, rx_buf, s0, sp+0, 256) */
     la      t0, g_c6_ble_host
-    lw      s1, C6_BLE_OFF_BOND_COUNT(t0)
+    lbu     s1, C6_BLE_OFF_BOND_COUNT(t0)
     mv      a0, t0
     la      t1, g_c6_ble_now_ms
     lw      a1, 0(t1)
@@ -423,7 +424,7 @@ _c6_host_on_l2cap_frag:
 
 .Ll2_smp_chk_bond:
     la      t0, g_c6_ble_host
-    lw      t1, C6_BLE_OFF_BOND_COUNT(t0)
+    lbu     t1, C6_BLE_OFF_BOND_COUNT(t0)
     beq     t1, s1, .Ll2_ret
     la      t2, g_c6_bonds_dirty
     li      t3, 1
@@ -586,6 +587,29 @@ hal_ble_start:
     ret
     .size hal_ble_start, .-hal_ble_start
 
+/* Internal helper: flush RX/TX/L2CAP queues and reset per-link ATT/SMP state */
+    .balign 4
+_c6_reset_link_state:
+    la      t0, g_c6_l2_rx_need;  sw zero, 0(t0)
+    la      t0, g_c6_l2_rx_pos;   sw zero, 0(t0)
+    la      t0, g_c6_rxq_head;    sw zero, 0(t0)
+    la      t0, g_c6_rxq_tail;    sw zero, 0(t0)
+    la      t0, g_c6_rxq_count;   sw zero, 0(t0)
+    la      t0, g_c6_txq_head;    sw zero, 0(t0)
+    la      t0, g_c6_txq_tail;    sw zero, 0(t0)
+    la      t0, g_c6_txq_count;   sw zero, 0(t0)
+    la      t0, g_c6_ble_host
+    li      t1, ATT_MTU_DEFAULT
+    sh      t1, BLE_OFF_MTU(t0)
+    sh      zero, BLE_OFF_CCCD(t0)
+    sb      zero, BLE_OFF_AUTH(t0)
+    sb      zero, BLE_OFF_KEYED(t0)
+    sb      zero, C6_BLE_OFF_SMP_STAGE(t0)
+    sb      zero, C6_BLE_OFF_SMP_ROUND(t0)
+    sw      zero, C6_BLE_OFF_RX_LEN(t0)
+    sw      zero, C6_BLE_OFF_PREP_LEN(t0)
+    ret
+
 /* ============================================================================
  * Public API: void hal_ble_stop(void)
  * ============================================================================ */
@@ -597,6 +621,7 @@ hal_ble_stop:
     sw      ra, 12(sp)
     call    c6_ll_stop
     call    c6_ble_hw_deinit
+    call    _c6_reset_link_state
     lw      ra, 12(sp)
     addi    sp, sp, 16
     ret
@@ -629,15 +654,11 @@ hal_ble_poll:
     sw      zero, 0(t0)
 
     /* Reset ATT/SMP link state & check if peer matches a stored bond */
+    call    _c6_reset_link_state
     la      s0, g_c6_ble_host
-    li      t1, ATT_MTU_DEFAULT
-    sh      t1, BLE_OFF_MTU(s0)
-    sh      zero, BLE_OFF_CCCD(s0)
-    sb      zero, C6_BLE_OFF_SMP_STAGE(s0)
     la      t1, g_c6_ble_open_mode
     lw      t1, 0(t1)
     sb      t1, BLE_OFF_AUTH(s0)
-    sb      zero, BLE_OFF_KEYED(s0)
 
     /* Copy peer address & type into BleHost */
     la      t1, g_c6_ll_peer_addr
@@ -650,8 +671,7 @@ hal_ble_poll:
 
     /* Check bond table for matching identity/RPA -> preload LTK into LL */
     mv      a0, s0
-    lbu     a1, BLE_OFF_PEER_TYPE(s0)
-    addi    a2, s0, BLE_OFF_PEER_ADDR
+    addi    a1, s0, BLE_OFF_PEER_ADDR
     call    mc_ble_match_rpa
     bltz    a0, .Lhp_no_bond_match
     li      t1, BLE_BOND_STRIDE
@@ -719,16 +739,12 @@ hal_ble_poll:
     call    _c6_host_send_l2cap
 
 .Lhp_chk_disc:
-    /* 4. Handle pending Disconnect event -> restart advertising! */
+    /* 4. Handle pending Disconnect event -> cleanup & restart advertising! */
     la      t0, g_c6_ll_disc_pend
     lw      t1, 0(t0)
     beqz    t1, .Lhp_drain_tx
     sw      zero, 0(t0)
-    la      t0, g_c6_l2_rx_need
-    sw      zero, 0(t0)
-    la      t0, g_c6_txq_head; sw zero, 0(t0)
-    la      t0, g_c6_txq_tail; sw zero, 0(t0)
-    la      t0, g_c6_txq_count; sw zero, 0(t0)
+    call    _c6_reset_link_state
     la      a0, .Lc6_adv_data
     li      a1, C6_ADV_DATA_LEN
     la      a2, g_c6_srsp_buf
@@ -778,6 +794,7 @@ hal_ble_poll:
     lw      t1, 0(t0)
     addi    t1, t1, -1
     sw      t1, 0(t0)
+    bnez    t1, .Lhp_drain_tx       /* keep draining queued notifies while LL has room */
 
 .Lhp_ret:
     lw      s1, 276(sp)
@@ -849,9 +866,22 @@ hal_ble_send_frame:
     mv      s1, a1
     beqz    s1, .Lsf_drop
     li      t0, C6_BLE_MAX_PAYLOAD
-    bleu    s1, t0, 1f
-    mv      s1, t0
-1:  la      t0, g_c6_txq_count
+    bgtu    s1, t0, .Lsf_drop
+    call    c6_ll_is_connected
+    beqz    a0, .Lsf_drop
+
+    /* Match Xtensa/ARM: require authenticated + CCCD enabled + len + 3 <= MTU */
+    la      t1, g_c6_ble_host
+    lbu     t0, BLE_OFF_AUTH(t1)
+    beqz    t0, .Lsf_drop
+    lhu     t0, BLE_OFF_CCCD(t1)
+    andi    t0, t0, 1
+    beqz    t0, .Lsf_drop
+    lhu     t0, BLE_OFF_MTU(t1)
+    addi    t2, s1, 3
+    bltu    t0, t2, .Lsf_drop
+
+    la      t0, g_c6_txq_count
     lw      t1, 0(t0)
     li      t2, C6_TXQ_SLOTS
     bgeu    t1, t2, .Lsf_drop
@@ -894,10 +924,25 @@ hal_ble_send_frame:
     .globl hal_ble_tx_has_room
     .type hal_ble_tx_has_room, @function
 hal_ble_tx_has_room:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    call    c6_ll_is_connected
+    beqz    a0, 1f
+    la      t1, g_c6_ble_host
+    lbu     t0, BLE_OFF_AUTH(t1)
+    beqz    t0, 2f
+    lhu     t0, BLE_OFF_CCCD(t1)
+    andi    t0, t0, 1
+    beqz    t0, 2f
     la      t0, g_c6_txq_count
     lw      t0, 0(t0)
     li      t1, C6_TXQ_SLOTS
-    sltu    a0, t0, t1
+    bgeu    t0, t1, 2f
+1:  li      a0, 1
+    j       3f
+2:  li      a0, 0
+3:  lw      ra, 12(sp)
+    addi    sp, sp, 16
     ret
     .size hal_ble_tx_has_room, .-hal_ble_tx_has_room
 

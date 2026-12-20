@@ -14,11 +14,7 @@
 extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pkt, void *out_ack_pkt);
 extern void mc_timesync_rx_packet(void *node, const void *pkt);
-#if defined(ARCH_XTENSA)
-extern u32  mc_region_filter_check(const void *rtbl, u16 tc);
-#else
 extern u32  mc_region_filter_check(const void *rtbl, const void *pkt);
-#endif
 extern void hal_sensors_init(void *node);
 extern void mc_ble_init(void *host, const u8 *pub32, u32 passkey);
 
@@ -110,13 +106,14 @@ static void rptr_dispatch_frame(void) {
             if (clen > 19u) clen = 19u;
             memcpy(p + 60, ver_tmp + off, clen);
         }
-        p[80] = 1u; /* repeat_enabled */
+        p[80] = (u8)(rd_le16(g_node + NODE_OFF_FLAGS) & 1u);
+        p[81] = (u8)((rd_le16(g_node + NODE_OFF_FLAGS) >> NODE_FLAG_HASH_MODE_SHIFT) & 3u);
         rptr_send_bin(p, 82u);
         return;
     }
 
-    if (cmd == MCRS_OPCODE) {
-        u32 n = mc_mcrs_handle_cmd(g_node, g_frm_in + 3, plen, g_frm_out + 3, 256u);
+    if (cmd == MCEP_OPCODE) {
+        u32 n = mc_mcep_handle_cmd(g_node, g_frm_in + 3, plen, g_frm_out + 3, 256u);
         if (n > 0) rptr_send_bin(g_frm_out + 3, n);
         return;
     }
@@ -191,12 +188,7 @@ static void rptr_handle_radio_rx(const u8 *buf, u32 len) {
     g_pkt[PKT_OFF_SNR]  = (u8)snr_x4;
     g_pkt[PKT_OFF_RSSI] = (u8)(-(int)rssi_dbm);
 
-    /* Match the production role's per-ISA ABI before exercising its receive path. */
-#if defined(ARCH_XTENSA)
-    if (!mc_region_filter_check(g_rtbl, rd_le16(g_pkt + PKT_OFF_TC0))) return;
-#else
     if (!mc_region_filter_check(g_rtbl, g_pkt)) return;
-#endif
 
     u8 orig_plen = g_pkt[PKT_OFF_PATH_LEN];
     u32 route = mc_mesh_route_rx(g_node, g_pkt);

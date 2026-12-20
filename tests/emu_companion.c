@@ -29,7 +29,6 @@ typedef struct {
     void (*rx)(void);
     void (*led)(u32);
     void (*log)(const u8 *, u32);
-    u32 (*lbt)(void);
 } EmuCompTxOps;
 
 static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
@@ -222,6 +221,7 @@ static void comp_handle_radio_rx(const u8 *buf, u32 len) {
 
 int emu_main(void) {
     emu_node_init_defaults(g_node, DEFAULT_SEED, "EmuCompanion", MC_ADV_TYPE_CHAT);
+    mc_comp_txq_init(g_comp_txq);
     mc_companion_init_channels();
     emu_ota_init(g_ota_sess);
     mc_ble_init(g_ble_host, g_node + NODE_OFF_PUB_KEY, 123456u);

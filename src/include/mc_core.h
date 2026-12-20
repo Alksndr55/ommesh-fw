@@ -8,6 +8,8 @@
 #include "mc_consts.h"
 #include "mc_types.h"
 
+enum { MC_ID_EMPTY = 0u, MC_ID_OK = 1u, MC_ID_HOLD = 2u };
+
 typedef struct {
     u32 freq_hz;
     u32 bw_hz;
@@ -144,8 +146,8 @@ _Static_assert(offsetof(NodeState, neighbor_count)     == NODE_OFF_NEIGHBOR_COUN
 _Static_assert(offsetof(NodeState, neighbors)          == NODE_OFF_NEIGHBORS,          "NODE_OFF_NEIGHBORS");
 _Static_assert(offsetof(NodeState, pass_win_ms)        == NODE_OFF_PASS_WIN_MS,        "NODE_OFF_PASS_WIN_MS");
 _Static_assert(offsetof(NodeState, pass_fails)         == NODE_OFF_PASS_FAILS,         "NODE_OFF_PASS_FAILS");
-_Static_assert(offsetof(NodeState, seen_size)          == 1002,                       "NODE_OFF_SEEN_SIZE");
-_Static_assert(offsetof(NodeState, flood_ttl)          == 1004,                       "NODE_OFF_FLOOD_TTL");
+_Static_assert(offsetof(NodeState, seen_size)          == NODE_OFF_SEEN_SIZE,          "NODE_OFF_SEEN_SIZE");
+_Static_assert(offsetof(NodeState, flood_ttl)          == NODE_OFF_FLOOD_TTL,          "NODE_OFF_FLOOD_TTL");
 _Static_assert(offsetof(NodeState, temp_valid)         == NODE_OFF_TEMP_VALID,         "NODE_OFF_TEMP_VALID");
 _Static_assert(offsetof(NodeState, flood_max_unscoped) == NODE_OFF_FLOOD_MAX_UNSCOPED, "NODE_OFF_FLOOD_MAX_UNSCOPED");
 _Static_assert(offsetof(NodeState, flood_max_advert)   == NODE_OFF_FLOOD_MAX_ADVERT,   "NODE_OFF_FLOOD_MAX_ADVERT");
@@ -156,6 +158,18 @@ _Static_assert(offsetof(NodeState, gps_period_s)       == NODE_OFF_GPS_PERIOD_S,
 _Static_assert(offsetof(NodeState, temp_dc)            == NODE_OFF_TEMP_DC,            "NODE_OFF_TEMP_DC");
 _Static_assert(offsetof(NodeState, seen)               == NODE_OFF_SEEN,               "NODE_OFF_SEEN");
 _Static_assert(sizeof(NodeState)                       == NODE_STRUCT_SIZE,            "NODE_STRUCT_SIZE");
+
+/* Apply a fresh MCU temperature HAL sample: MC_TEMP_INVALID clears validity
+ * (preserving temp_dc as last-good), any other sample updates value+validity. */
+static inline void mc_node_temp_sample(NodeState *node, i32 temp_dc) {
+    if (!node) return;
+    if (temp_dc == (i32)MC_TEMP_INVALID) {
+        node->temp_valid = 0u;
+    } else {
+        node->temp_dc    = (i16)temp_dc;
+        node->temp_valid = 1u;
+    }
+}
 
 /* Crypto (ASM) */
 void mc_sha256(const u8 *data, u32 len, u8 *out32);
@@ -177,11 +191,6 @@ u8  mc_radio_dynamic_cr(const RadioParams *cfg, i8 snr_x4);
 u32 mc_radio_match_bw_hz(u32 bw_hz);
 u32 mc_radio_snap_bw_hz(u32 bw_hz);
 u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt);
-
-/* Software LBT (upstream MeshCore parity): IRQ-based "receiving" + RSSI int.thresh */
-u32 mc_radio_is_receiving(void);
-i32 mc_radio_rssi_inst(void);
-u32 mc_radio_lbt_busy(u32 int_thresh);
 
 /* RTC time math: 1024 Hz counter -> monotonic milliseconds (mod 2^32) */
 u32 mc_rtc_to_ms(u32 epoch_ms, u32 counter);
@@ -296,6 +305,29 @@ _Static_assert(sizeof(GpsCliCfg) == 24, "GpsCliCfg size");
 
 extern GpsCliCfg g_gps_cli_cfg;
 
+typedef struct {
+    i32 lat_udeg;
+    i32 lon_udeg;
+    i32 alt_mm;
+    u32 utc_sec;
+    u32 rmc_at_ms;
+    u32 fix_at_ms;
+    u8  valid;
+    u8  sats;
+    u8  has_utc;
+    u8  last_rmc;
+    u32 rmc_cnt;
+    u32 gga_cnt;
+} GpsState;
+
+_Static_assert(offsetof(GpsState, valid) == 24, "GpsState valid offset");
+_Static_assert(sizeof(GpsState) == 36, "GpsState size");
+
+u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms);
+u32 mc_gps_get_fresh_utc(const GpsState *g, u32 now_ms);
+u32 mc_gps_consume_fresh_utc(const GpsState *g, u32 now_ms, u32 *last_rmc_cnt);
+u32 mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
+
 u32 mc_gps_periodic_tick(u32 now_ms, u32 has_valid_fix, u32 time_synced);
 u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 
@@ -321,6 +353,8 @@ u32  mc_telem_handle_sub(NodeState *node, const u8 *acl_slot, const u8 *payload,
 u32  mc_telem_handle_unsub(NodeState *node, const u8 *acl_slot, u8 *reply_after_ts);
 u32  mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
                          u8 *out_pub32, u8 *out_resp, u32 out_cap);
+u32  mc_telem_push_poll(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
+                        u32 can_send, Packet *out_pkt);
 
 /* Flash HAL vtable (used by storage_fs, ota, repeater_storage, companion) */
 typedef struct {
@@ -352,6 +386,8 @@ extern u8  g_rptr_ota_owners[128];
 extern u8  g_rptr_wifi_ssid[36];
 extern u8  g_rptr_wifi_pwd[68];
 extern u32 g_rptr_wifi_en;
+extern u32 g_rptr_wifi_ps;
+extern u32 g_rptr_ble_en;
 extern u8  g_rptr_mqtt_iata[16];
 extern u32 g_rptr_mqtt_brokers;
 
@@ -403,7 +439,8 @@ extern u8            g_rptr_hash_dirty;
 
 u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
-u32 mc_cli_format_mcrs(NodeState *node, u8 *resp, u32 cap);
+u32 mc_cli_format_mcep(NodeState *node, u8 *resp, u32 cap);
+u32 mc_cli_format_mcep_features(NodeState *node, u8 *resp, u32 cap);
 u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
 u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login);
 u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
@@ -479,7 +516,16 @@ typedef struct {
     u32 temp_radio_deadline_ms;
     u32 discover_tag;          /* last sent discover.neighbors tag */
     RadioParams saved_radio;
+    /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
+    u8 comp_local_2m, comp_flood_h;
+    u8 comp_advert_rearm; /* volatile bit mask; not serialized */
+    u8 ble_apply_req;     /* volatile: 0=none, 1=start BLE, 2=stop BLE; not serialized */
+    u16 screen_timeout_s; /* auto-off screen timeout in seconds (5..300, default 15) */
+    u8  screen_home;      /* favorite/home screen page index (0..pages-1, default 0) */
 } CliPrefs;
+
+#define MC_COMP_ADV_LOCAL 1u
+#define MC_COMP_ADV_FLOOD 2u
 
 extern CliPrefs g_cli_prefs;
 
@@ -491,6 +537,11 @@ bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
 bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
 bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);
+bool mc_cli_parse_screen_home(const u8 *s, u32 len, u32 is_comp, u8 *out_page);
+const char *mc_cli_screen_home_name(u8 page, u32 is_comp);
+#define UI_SCREEN_TIMEOUT_DEFAULT_S 15u
+#define UI_SCREEN_TIMEOUT_MIN_S     5u
+#define UI_SCREEN_TIMEOUT_MAX_S     300u
 #define BATT_CUTOFF_DEFAULT_MV  3000u
 #define BATT_CUTOFF_MIN_MV      2700u
 #define BATT_CUTOFF_MAX_MV      3400u
@@ -539,6 +590,7 @@ typedef struct {
     u8     cad_retries;
     u8     active;
     u8     sending_attempts; /* 0 = primary TX, 1..3 = PR #2670 resend attempt */
+    u8     cr;               /* queued packet effective CR (0 = configured base CR) */
 } McTxItem;
 
 typedef struct {
@@ -565,7 +617,6 @@ typedef struct {
     void (*radio_set_rx)(void);
     void (*led_set)(u32 on);
     void (*log_write)(const u8 *buf, u32 len);
-    u32  (*radio_lbt_busy)(void);   /* software LBT: 1 = receiving / channel above int.thresh */
 } McTxOps;
 
 extern u32 g_rptr_txq_len;
@@ -574,6 +625,11 @@ u32  mc_rptr_get_af(void);
 u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 void mc_txq_init(McTxQueue *q);
 void mc_txq_set_resend_busy_cb(McTxQueue *q, u32 (*cb)(void));
+void mc_txq_set_rx_busy_cb(u32 (*cb)(u32 now_ms));
+void mc_txq_set_rssi_cb(i32 (*cb)(void));
+/* Transactional CR transmission: callback must restore configured base CR and RX
+ * even on failure. Used only for forwarded packets with a queued dynamic CR. */
+void mc_txq_set_tx_cr_cb(u32 (*cb)(const u8 *buf, u32 len, u8 cr));
 u32  mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt);
 u32  mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act, u32 enc_len);
 u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
@@ -597,13 +653,12 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
  * and uses active CLI dutycycle/af setting (#29). */
 #define MC_COMP_TXQ_CAP         8u
 #define MC_COMP_TXQ_TEXT_MS     60000u
-#define MC_COMP_FRAME_IN_MAX   180u /* fixed BLE host RX buffers */
-#define MC_COMP_TXQ_HISTORY    32u
-#define MC_COMP_TX_UNKNOWN     0u
-#define MC_COMP_TX_WAITING     1u
-#define MC_COMP_TX_SENT        2u
-#define MC_COMP_TX_EXPIRED     3u
-#define MC_COMP_TX_FAILED      4u
+#define MC_COMP_TXQ_HISTORY     32u
+#define MC_COMP_TX_UNKNOWN      0u
+#define MC_COMP_TX_WAITING      1u
+#define MC_COMP_TX_SENT         2u
+#define MC_COMP_TX_EXPIRED      3u
+#define MC_COMP_TX_FAILED       4u
 
 typedef struct {
     Packet items[MC_COMP_TXQ_CAP];
@@ -626,21 +681,27 @@ typedef struct {
     u32    retry_at_ms;
     u32    cad_since_ms;             /* first non-clear scan for the current queue head */
     void  *duty_st;                  /* bound DutyState for read-only queue wait estimation (#33) */
+    u8     periodic_head; /* kind bit; periodic adverts enter an empty queue only */
 } McCompTxQueue;
+
+void mc_comp_txq_cancel_periodic(McCompTxQueue *q, u32 kinds);
 
 void mc_comp_txq_init(McCompTxQueue *q);
 u32  mc_comp_txq_non_ack_full(const McCompTxQueue *q);
 u8   mc_comp_txq_status(const McCompTxQueue *q, u32 token);
 u32  mc_comp_txq_tracked_ack_pending(const McCompTxQueue *q, u32 ack);
-
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
+u32  mc_comp_txq_est_timeout_ms(const McCompTxQueue *q, const NodeState *node, const Packet *pkt);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
 u32  mc_comp_txq_push_delayed(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms);
 u32  mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks);
 u32  mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt);
 u32  mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                       const McTxOps *ops, const Packet *staged_pkt);
+u32  mc_radio_apply_pending(NodeState *node,
+                            u32 (*init_fn)(const RadioParams *),
+                            u32 (*rx_fn)(void));
 
 void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
                     const Packet *pkt, u32 raw_len, i16 rssi_dbm);
@@ -684,5 +745,160 @@ u32  mc_wifi_autostart_tick(u32 now_ms, u32 *state,
                                                 const u8 *pwd, u32 pwd_len));
 u32  mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                        const u8 *cmd, u32 len, u8 *resp, u32 cap);
+
+/* ============================================================================
+ * Canonical P4a Proto / Storage / LPP / Bridge / Room / MCEP ABIs (All 3 ISAs)
+ * ============================================================================ */
+
+/* Storage, Log, Crash Record & Noise Floor (src/proto/storage_fs.c) */
+typedef struct {
+    u32 start_addr;
+    u32 end_addr;
+    u32 head_addr;
+    u32 next_seq;
+    u32 latest_start;
+    u32 latest_end;
+    u32 commit_addr;
+    u32 commit_end;
+} McLogState;
+
+typedef struct {
+    u32 magic;
+    u32 code;
+    u32 pc;
+    u32 lr;
+    u32 cfsr;
+    u32 extra;
+    u32 release;
+    u32 _pad;
+} McCrashRecord;
+
+typedef struct {
+    i16 floor;
+    u16 samples;
+    i32 sum;
+    u32 state;    /* 0=open, 1=closed, 2=reopen */
+    u32 rejected;
+} McNoiseFloor;
+
+extern McCrashRecord g_crash_record;
+
+u32  mc_log_append_safe(const FlashOps *fl, McLogState *st, const u8 *data, u32 len);
+i32  mc_log_read_latest(const FlashOps *fl, u32 start_addr, u32 end_addr, u8 *out, u32 out_cap);
+i32  mc_log_find_latest_addr(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 *out_data_addr);
+u32  mc_storage_save_pair_safe(const FlashOps *fl, u32 sec_a, u32 sec_b, const u8 *data, u32 len);
+i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 sec_a, u32 sec_b, u8 *out, u32 out_cap);
+u32  mc_storage_log_append_stream(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 len,
+                                  void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
+                                  void *sctx);
+i32  mc_storage_log_find_latest(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 *out_data_addr);
+u32  mc_lfs_read_upstream_key(const u8 *lfs, u32 size, u8 *out_pub32, u8 *out_prv64);
+void mc_crash_record(McCrashRecord *rec, u32 code, u32 pc, u32 lr, u32 cfsr, u32 extra, u32 release);
+u32  mc_crash_format(const McCrashRecord *rec, u8 *out, u32 out_cap);
+u32  mc_noise_floor_update(McNoiseFloor *nf, i16 rssi_dbm);
+
+/* CayenneLPP & I2C Sensor Decoders (src/proto/lpp_sensors.c) */
+typedef struct {
+    u8  i2c_addr;
+    u8  reg_addr;
+    u8  width;
+    u8  flags;
+    i32 scale_num;
+    i32 scale_den;
+    i32 offset;
+    u8  lpp_kind;
+    u8  channel;
+    u8  _pad[6];
+} SensorDesc;
+
+u32 mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
+u32 mc_lpp_add_hum(u8 *b, u32 cap, u32 pos, u8 ch, u32 h2);
+u32 mc_lpp_add_baro(u8 *b, u32 cap, u32 pos, u8 ch, u32 p10);
+u32 mc_lpp_add_volt(u8 *b, u32 cap, u32 pos, u8 ch, i32 mv);
+u32 mc_lpp_add_curr(u8 *b, u32 cap, u32 pos, u8 ch, i32 ma);
+u32 mc_lpp_add_power(u8 *b, u32 cap, u32 pos, u8 ch, i32 w);
+u32 mc_lpp_add_gps(u8 *b, u32 cap, u32 pos, u8 ch, i32 lat_udeg, i32 lon_udeg, i32 alt_mm);
+u32 mc_sensor_decode_ina219(const u8 *regs6, u16 cfg, i32 *out3);
+u32 mc_sensor_decode_ina226(const u8 *regs6, u16 die_id, u16 cfg, i32 *out3);
+u32 mc_sensor_decode_bme280(const u8 *cal33, const u8 *d8, i32 *out4);
+u32 mc_sensor_decode_sht3x_4x(const u8 *raw6, u32 is_sht4x, i32 *out2);
+u32 mc_sensor_decode_ds3231(const u8 *cal7, u8 ctrl, u8 status, u32 *out_epoch);
+u32 mc_sensor_eval_descriptor(const SensorDesc *desc, const u8 *raw, u32 raw_len, i32 *out_val);
+
+/* ESP-NOW Bridge, Fletcher-16, WebSocket & Base64url (src/proto/bridge_net.c) */
+typedef struct {
+    SeenTable seen;
+    u32       sec_len;
+    u8        secret[32];
+} McBridgeState;
+
+u16  mc_fletcher16(const u8 *data, u32 len);
+void mc_bridge_init(McBridgeState *b, const u8 *sec, u32 slen);
+i32  mc_bridge_wrap(McBridgeState *b, const Packet *pkt, u8 *out, u32 cap);
+u32  mc_bridge_unwrap(McBridgeState *b, const u8 *frame, u32 flen, Packet *out_pkt);
+u32  mc_ws_frame_encode(u8 opcode, const u8 *pay, u32 plen, const u8 *mask4, u8 *out, u32 cap);
+u32  mc_base64url_encode(const u8 *src, u32 len, u8 *dst);
+
+/* Regions & Room Server (src/proto/region_room.c) */
+typedef struct {
+    u8  wildcard_flags;
+    u8  count;
+    u16 _pad;
+    struct {
+        u8  key16[16];
+        u16 code;
+        u8  flags;
+        u8  active;
+    } slots[16];
+} McRegionTable;
+
+typedef struct {
+    u8  pub_key[32];
+    u32 sync_since;
+    u32 pending_ack;
+    u32 push_ts;
+    u8  perm;
+    u8  failures;
+    u8  _pad[2];
+} McRoomSub;
+
+typedef struct {
+    u32 author_pub4;
+    u32 timestamp;
+    u32 text_len;
+    u8  text[152];
+} McRoomPost;
+
+typedef struct {
+    u32        next_post;
+    u32        post_count;
+    u32        sub_count;
+    u32        push_count;
+    u32        clock_sec;
+    McRoomSub  subs[8];
+    McRoomPost posts[16];
+} McRoomState;
+
+void mc_region_transport_key(const u8 *name, u32 len, u8 *key16);
+u16  mc_region_transport_code(const u8 *name, u32 len);
+u16  mc_region_pkt_code(const u8 *key16, const Packet *pkt);
+u32  mc_region_table_add(McRegionTable *tbl, const u8 *name, u32 len, u8 flags);
+u32  mc_region_filter_check(const McRegionTable *tbl, const Packet *pkt);
+void mc_room_init(McRoomState *r, const u8 *seed32);
+u32  mc_room_add_sub(McRoomState *r, const u8 *pub32, u8 perm);
+u32  mc_room_handle_post(McRoomState *r, const u8 *author32, u32 ts, const u8 *text, u32 text_len);
+u32  mc_room_push_next(McRoomState *r, u32 sub_idx, u8 *out, u32 out_cap);
+u32  mc_room_ack_push(McRoomState *r, u32 ack);
+u32  mc_room_cli(McRoomState *r, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+
+/* MCEP v4, ACK Table, ACL & Flood Guard (src/proto/mcep_ext.c) */
+void mc_ack_table_init(void *tbl);
+void mc_mcep_queue_reset(void);
+void mc_acl_clear(void);
+u32  mc_acl_add(const u8 *pub6, u8 perm);
+void mc_flood_guard_init(void *fg);
+extern u32 g_mcep_acl_count;
+extern u32 g_mcep_last_dgram_len;
+extern u8  g_mcep_last_dgram[192];
 
 #endif /* MC_CORE_H */

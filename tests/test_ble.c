@@ -23,37 +23,16 @@ extern void mc_ble_init(void *h, const u8 *addr6, u32 passkey);
 extern u32  mc_ble_handle_att(void *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap);
 extern u32  mc_ble_handle_smp(void *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap);
 extern u32  mc_ble_build_notify(const void *h, const u8 *data, u32 len, u8 *out, u32 out_cap);
-#if defined(ARCH_RV32)
-extern i32  mc_ble_match_rpa(const void *h, u8 peer_type, const u8 *addr6_air);
-static i32  ble_match_rpa(const void *h, const u8 *addr6_air) { return mc_ble_match_rpa(h, 1, addr6_air); }
-#else
 extern i32  mc_ble_match_rpa(const void *h, const u8 *addr6_air);
 static i32  ble_match_rpa(const void *h, const u8 *addr6_air) { return mc_ble_match_rpa(h, addr6_air); }
-#endif
 
-/* Arch-specific internal BleHost fields (header bytes 0..23 are unified in ble_consts.inc!) */
-#if defined(ARCH_ARM)
-static u32 ble_rx_len(const u8 *h)        { return rd_le16(h + 64); }
-static const u8 *ble_rx_buf(const u8 *h)  { return h + 532; }
-static u32 ble_bond_cnt(const u8 *h)      { return h[71]; }
-static u32 ble_fail_cnt(const u8 *h)      { return h[69]; }
-static u32 ble_lockout(const u8 *h)       { return rd_le32(h + 72); }
-static const u8 *ble_ltk(const u8 *h)     { return h + 300; }
-#elif defined(ARCH_RV32)
-static u32 ble_rx_len(const u8 *h)        { return rd_le32(h + 336); }
-static const u8 *ble_rx_buf(const u8 *h)  { return h + 340; }
-static u32 ble_bond_cnt(const u8 *h)      { return rd_le32(h + 520); }
-static u32 ble_fail_cnt(const u8 *h)      { return rd_le32(h + 52); }
-static u32 ble_lockout(const u8 *h)       { return rd_le32(h + 56); }
-static const u8 *ble_ltk(const u8 *h)     { return h + 288; }
-#else /* ARCH_XTENSA */
-static u32 ble_rx_len(const u8 *h)        { return rd_le32(h + 252); }
-static const u8 *ble_rx_buf(const u8 *h)  { return h + 256; }
-static u32 ble_bond_cnt(const u8 *h)      { return h[30]; }
-static u32 ble_fail_cnt(const u8 *h)      { return rd_le32(h + 32); }
-static u32 ble_lockout(const u8 *h)       { return rd_le32(h + 36); }
-static const u8 *ble_ltk(const u8 *h)     { return h + 220; }
-#endif
+/* Canonical BleHost internal fields (identical across ARM, RV32, Xtensa!) */
+static u32 ble_rx_len(const u8 *h)        { return rd_le32(h + BLE_HOST_OFF_RX_LEN); }
+static const u8 *ble_rx_buf(const u8 *h)  { return h + BLE_HOST_OFF_RX_BUF; }
+static u32 ble_bond_cnt(const u8 *h)      { return h[BLE_HOST_OFF_BOND_COUNT]; }
+static u32 ble_fail_cnt(const u8 *h)      { return rd_le32(h + BLE_HOST_OFF_FAIL_COUNT); }
+static u32 ble_lockout(const u8 *h)       { return rd_le32(h + BLE_HOST_OFF_LOCKOUT); }
+static const u8 *ble_ltk(const u8 *h)     { return h + BLE_HOST_OFF_LTK; }
 
 /* Bluetooth Core Spec v5.3 Vol 2 Part G 7.1.2 Set 1 & Set 2 + Appendix D vectors */
 static const u8 P256_S1_SKA[32] = {
@@ -134,6 +113,88 @@ static ALIGN4 u8 g_ble[800];
 
 static void rev_copy(u8 *dst, const u8 *src, u32 n) {
     for (u32 i = 0; i < n; i++) dst[i] = src[n - 1 - i];
+}
+
+static void check_prepare(const u8 *pdu, u32 len) {
+    u8 rsp[23];
+    CHECK_EQ(mc_ble_handle_att(g_ble, pdu, len, rsp, sizeof(rsp)), len, "att_prepare_length");
+    CHECK_EQ(rsp[0], 0x17, "att_prepare_response");
+    CHECK_MEM(rsp + 1, pdu + 1, len - 1, "att_prepare_echo");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_prepare_no_partial_frame");
+}
+
+static void test_queued_write(const u8 *addr) {
+    /* Peer GATT server indication (0x1D) must get Confirmation (0x1E); 0x1B/0x23 ignored. */
+    u8 rsp[23];
+    const u8 ind[] = { 0x1D, 0x05, 0x00, 0x01, 0x00, 0xFF, 0xFF };
+    const u8 ntf[] = { 0x1B, 0x05, 0x00, 0xAA };
+    mc_ble_init(g_ble, addr, 123456u);
+    CHECK(mc_ble_handle_att(g_ble, ind, sizeof(ind), rsp, sizeof(rsp)) == 1u && rsp[0] == 0x1Eu,
+          "att_indication_confirm");
+    CHECK_EQ(mc_ble_handle_att(g_ble, ntf, sizeof(ntf), rsp, sizeof(rsp)), 0u,
+             "att_notification_ignore");
+
+    /* A 22-byte APP_START fits in two Prepare Writes at the default MTU. */
+    u8 first[23] = { 0x16, 9, 0, 0, 0, CMD_APP_START, 3, 0, 0, 0, 0,
+                     'a','b','c','d','e','f','g','h','i','j','k','l' };
+    const u8 last[] = { 0x16, 9, 0, 18, 0, 'm','n','o','p' };
+    const u8 execute[] = { 0x18, 1 }, cancel[] = { 0x18, 0 }, bad[] = { 0x18, 2 };
+    CHECK_EQ(rd_le16(g_ble + BLE_OFF_MTU), 23, "att_prepare_default_mtu");
+    u32 n = mc_ble_handle_att(g_ble, first, sizeof(first), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x16 && rsp[4] == ATT_ERR_INSUFF_AUTH, "att_prepare_auth");
+    g_ble[BLE_OFF_AUTH] = 1;
+    first[1] = 12; /* CCCD is writable, but not a queued NUS RX target. */
+    n = mc_ble_handle_att(g_ble, first, sizeof(first), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x16 && rd_le16(rsp + 2) == 12, "att_prepare_wrong_handle");
+    first[1] = 9;
+    check_prepare(first, sizeof(first));
+    g_ble[BLE_OFF_AUTH] = 0;
+    n = mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x18 && rsp[4] == ATT_ERR_INSUFF_AUTH, "att_execute_auth");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_auth_lost_no_frame");
+    g_ble[BLE_OFF_AUTH] = 1;
+    n = mc_ble_handle_att(g_ble, last, sizeof(last), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[4] == ATT_ERR_INVALID_OFFSET, "att_prepare_gap");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_rejected_prepare_no_frame");
+
+    check_prepare(first, sizeof(first));
+    check_prepare(last, sizeof(last));
+    n = mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK(n == 1 && rsp[0] == 0x19, "att_execute_response");
+    CHECK_EQ(ble_rx_len(g_ble), 22, "att_execute_frame_length");
+    CHECK_MEM(ble_rx_buf(g_ble), first + 5, 18, "att_execute_first");
+    CHECK_MEM(ble_rx_buf(g_ble) + 18, last + 5, 4, "att_execute_last");
+    wr_le32(g_ble + 252, 0); /* Simulate the consumer draining RX. */
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_execute_no_replay");
+
+    check_prepare(first, sizeof(first));
+    n = mc_ble_handle_att(g_ble, cancel, sizeof(cancel), rsp, sizeof(rsp));
+    CHECK(n == 1 && rsp[0] == 0x19, "att_cancel_response");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_cancel_no_frame");
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_cancel_clears_queue");
+
+    check_prepare(first, sizeof(first));
+    n = mc_ble_handle_att(g_ble, bad, sizeof(bad), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x18 && rsp[4] == ATT_ERR_INVALID_PDU, "att_execute_bad_flag");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_bad_flag_no_frame");
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_bad_flag_clears_queue");
+
+    /* Keep every fragment within MTU, exceeding only the assembled frame limit. */
+    u32 off = 0;
+    for (; off + 18 <= COMP_MAX_FRAME_SIZE; off += 18) {
+        wr_le16(first + 3, (u16)off);
+        check_prepare(first, sizeof(first));
+    }
+    wr_le16(first + 3, (u16)off);
+    n = mc_ble_handle_att(g_ble, first, sizeof(first), rsp, sizeof(rsp));
+    CHECK(n == 5 && rsp[0] == 1 && rsp[4] == ATT_ERR_INVALID_LEN, "att_prepare_oversize");
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_oversize_no_frame");
+    mc_ble_handle_att(g_ble, execute, sizeof(execute), rsp, sizeof(rsp));
+    CHECK_EQ(ble_rx_len(g_ble), 0, "att_oversize_clears_queue");
+    t_pass("att_authenticated_queued_nus_rx_mtu23");
 }
 
 int test_main(void) {
@@ -236,6 +297,8 @@ int test_main(void) {
     CHECK(rlen >= 8 && rsp[0] == 0x11, "att_primary_svc_disc");
     t_pass("att_nus_discovery_mtu_and_auth_gate");
 
+    test_queued_write(loc_addr);
+
     /* 6. Full 20-round SMP LESC Passkey handshake + authenticated NUS RX/TX/Notify */
     mc_ble_init(g_ble, loc_addr, 654321u);
     g_ble[BLE_OFF_PEER_TYPE] = 1;
@@ -243,15 +306,18 @@ int test_main(void) {
 
     /* Step A: PAIRING_REQ (op=0x01, io=KeyboardOnly(2), oob=0, auth=0x0D(bond|mitm|sc), maxk=16, ikd=3, rkd=3) */
     const u8 smp_preq[7] = { 0x01, 0x02, 0x00, 0x0D, 0x10, 0x03, 0x03 };
+    /* Verify Public BD_ADDR (local_addr_type == 0) suppresses responder IRK/ID_ADDR distribution */
+    g_ble[BLE_OFF_LOCAL_TYPE] = 0;
+    rlen = mc_ble_handle_smp(g_ble, 1000, smp_preq, 7, rsp, sizeof(rsp));
+    CHECK(rlen == 7 && rsp[0] == 0x02 && rsp[6] == 0x00u, "smp_rsp_resp_kdist_public_zero");
+    /* Re-init with static random local address (local_addr_type == 1) for full pairing handshake */
+    mc_ble_init(g_ble, loc_addr, 654321u);
+    g_ble[BLE_OFF_PEER_TYPE] = 1;
+    memcpy(g_ble + BLE_OFF_PEER_ADDR, peer_addr, 6);
     rlen = mc_ble_handle_smp(g_ble, 1000, smp_preq, 7, rsp, sizeof(rsp));
     CHECK(rlen == 7 && rsp[0] == 0x02, "smp_pairing_rsp");
     CHECK_EQ(rsp[5], 0x02u, "smp_rsp_init_kdist");
-#if defined(ARCH_XTENSA)
-    /* ESP32-S3 uses a fixed Public BD_ADDR and does not send responder IRK/ID_ADDR. */
-    CHECK_EQ(rsp[6], 0x00u, "smp_rsp_resp_kdist_s3_zero");
-#else
     CHECK_EQ(rsp[6], 0x02u, "smp_rsp_resp_kdist");
-#endif
     u8 rsp_iocap[3] = { rsp[1], rsp[2], rsp[3] }; /* io, oob, auth */
     (void)rsp_iocap;
 
@@ -336,13 +402,13 @@ int test_main(void) {
 
     /* Only negotiated queue SEND can use the fixed 180-byte RX buffer's
      * final four bytes. A maximum length 160-byte DM takes 179 bytes. */
-    u8 tracked[184] = {0x12, 0x09, 0x00, MCRS_OPCODE, MCRS_SUB_TX_QUEUE_SEND};
+    u8 tracked[184] = {0x12, 0x09, 0x00, MCEP_OPCODE, MCEP_SUB_TX_QUEUE_SEND};
     rlen = mc_ble_handle_att(g_ble, tracked, 182u, rsp, sizeof(rsp));
     CHECK(rlen == 1 && rsp[0] == 0x13 && ble_rx_len(g_ble) == 179u, "att_queue_send_179");
-    tracked[4] = MCRS_SUB_TX_QUEUE;
+    tracked[4] = MCEP_SUB_TX_QUEUE;
     rlen = mc_ble_handle_att(g_ble, tracked, 182u, rsp, sizeof(rsp));
     CHECK(rlen == 5 && rsp[4] == 0x0Du, "att_legacy_limit_176");
-    tracked[4] = MCRS_SUB_TX_QUEUE_SEND;
+    tracked[4] = MCEP_SUB_TX_QUEUE_SEND;
     rlen = mc_ble_handle_att(g_ble, tracked, 184u, rsp, sizeof(rsp));
     CHECK(rlen == 5 && rsp[4] == 0x0Du, "att_queue_limit_180");
 

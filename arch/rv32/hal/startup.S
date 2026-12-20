@@ -33,6 +33,9 @@ g_esp_app_desc:
     .weak c6_ble_mac_isr
     .weak hal_cpu_power_init
 
+.include "board_desc_consts.inc"
+.weak g_board_desc
+
 .section .trap, "ax", @progbits
 .align 8                                /* 256-byte alignment required for mtvec */
 .option push
@@ -138,13 +141,33 @@ _trap_vector:
     addi    sp, sp, -16
     sw      t0, 0(sp)
     sw      t1, 4(sp)
+    sw      t2, 8(sp)
+    sw      t3, 12(sp)
     li      t0, 0x60091000              /* GPIO_BASE */
-    li      t1, ((1 << 1) | (1 << 9))
-    sw      t1, 0x4C(t0)                /* GPIO_STATUS_W1TC = DIO11 | BOOT */
-    sw      zero, 0x78(t0)              /* GPIO_PIN[1] disable INT */
-    sw      zero, 0x98(t0)              /* GPIO_PIN[9] disable INT */
-    lw      t0, 0(sp)
+    lw      t2, 0x44(t0)                /* GPIO_STATUS (latch wake pin mask before W1TC) */
+    la      t1, g_rv_gpio_wake_mask
+    lw      t3, 0(t1)
+    or      t3, t3, t2
+    sw      t3, 0(t1)
+    li      t1, -1
+    sw      t1, 0x4C(t0)                /* GPIO_STATUS_W1TC = clear all pending GPIO IRQs */
+    la      t1, g_board_desc
+    beqz    t1, 2f
+    lbu     t2, BDESC_RADIO_DIO_IRQ(t1)
+    li      t3, 31
+    bgeu    t2, t3, 1f
+    slli    t2, t2, 2
+    add     t2, t2, t0
+    sw      zero, 0x74(t2)              /* GPIO_PIN[dio] disable INT */
+1:  lbu     t2, BDESC_BTN_PIN(t1)
+    bgeu    t2, t3, 2f
+    slli    t2, t2, 2
+    add     t2, t2, t0
+    sw      zero, 0x74(t2)              /* GPIO_PIN[btn] disable INT */
+2:  lw      t3, 12(sp)
+    lw      t2, 8(sp)
     lw      t1, 4(sp)
+    lw      t0, 0(sp)
     addi    sp, sp, 16
     mret
 
@@ -161,6 +184,12 @@ _trap_vector:
     addi    sp, sp, 16
     mret
 .size _trap_vector, .-_trap_vector
+
+.section .bss.rv_irq, "aw", @nobits
+.balign 4
+.globl g_rv_gpio_wake_mask
+g_rv_gpio_wake_mask:
+    .space 4
 
 .section .init, "ax", @progbits
 .balign 4

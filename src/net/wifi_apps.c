@@ -7,11 +7,23 @@
 static const char k_wa_hex[] = "0123456789abcdef";
 static const char k_wa_ota_html[] =
     "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-    "<h1>ommesh-fw OTA</h1><form method=POST action=/update>"
-    "<input type=file name=f><button>Flash</button></form>\n";
+    "<h1>ommesh-fw OTA</h1><form method=POST action=/update?code=123456 enctype=\"multipart/form-data\""
+    " onsubmit=\"this.action='/update?code='+this.code.value\">"
+    "Code: <input name=code value=123456> <input type=file name=f><button>Flash</button></form>\n";
 static const char k_wa_http_403[] = "HTTP/1.0 403 Forbidden\r\nConnection: close\r\n\r\nBad code\n";
+static const char k_wa_http_400[] = "HTTP/1.0 400 Bad Request\r\nConnection: close\r\n\r\nBad request\n";
 static const char k_wa_http_200[] = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nOK\n";
 static const u8   k_wa_bcast[6]   = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+
+static u8  g_wa_ota_hdr[2048];
+static u16 g_wa_ota_hdr_len;
+static u8  g_wa_ota_mp_mode;     /* 0=raw, 1=seeking file part hdr, 2=streaming file, 3=done */
+static u8  g_wa_ota_mp_bdy[72];  /* "\r\n--" + boundary */
+static u8  g_wa_ota_mp_blen;
+static u8  g_wa_ota_mp_buf[160]; /* overlap tail for boundary detection */
+static u16 g_wa_ota_mp_buflen;
+static u32 g_wa_ota_mp_skip;     /* leading multipart part-header bytes before file data */
+static u32 g_wa_ota_last_flen;   /* computed file len preserved across final reset */
 
 static i32 wa_find(const u8 *hay, u32 hlen, const char *needle, u32 nlen) {
     if (hlen < nlen) return -1;
@@ -24,9 +36,43 @@ static i32 wa_find(const u8 *hay, u32 hlen, const char *needle, u32 nlen) {
     return -1;
 }
 
+static i32 wa_find_ci(const u8 *hay, u32 hlen, const char *needle_lower, u32 nlen) {
+    if (hlen < nlen) return -1;
+    u32 max_i = hlen - nlen;
+    for (u32 i = 0; i <= max_i; i++) {
+        u32 j = 0;
+        while (j < nlen) {
+            u8 c = hay[i + j];
+            if (c >= (u8)'A' && c <= (u8)'Z') c = (u8)(c + 32u);
+            if (c != (u8)needle_lower[j]) break;
+            j++;
+        }
+        if (j == nlen) return (i32)i;
+    }
+    return -1;
+}
+
+static void wa_ota_reset_parser(void) {
+    g_wa_ota_hdr_len   = 0u;
+    g_wa_ota_mp_mode   = 0u;
+    g_wa_ota_mp_blen   = 0u;
+    g_wa_ota_mp_buflen = 0u;
+    g_wa_ota_mp_skip   = 0u;
+}
+
+u32 mc_wapp_ota_file_len(const WifiAppState *app) {
+    if (!app) return 0u;
+    if (g_wa_ota_mp_mode == 0u) {
+        return (app->ota_done_ok != 0u && g_wa_ota_last_flen != 0u) ? g_wa_ota_last_flen : app->ota_content_len;
+    }
+    if (g_wa_ota_mp_mode == 1u) return 0u;
+    u32 overhead = g_wa_ota_mp_skip + (u32)g_wa_ota_mp_blen + 4u; /* leading hdr + "\r\n--bdy--\r\n" */
+    return (app->ota_content_len > overhead) ? (app->ota_content_len - overhead) : 0u;
+}
+
 static u32 wa_parse_u32(const u8 *p, u32 len) {
     u32 idx = 0, val = 0;
-    while (idx < len && p[idx] == ' ') idx++;
+    while (idx < len && (p[idx] == ' ' || p[idx] == '\t')) idx++;
     while (idx < len) {
         u32 d = (u32)p[idx] - (u32)'0';
         if (d >= 10u) break;
@@ -38,6 +84,7 @@ static u32 wa_parse_u32(const u8 *p, u32 len) {
 
 void mc_wapp_init(WifiAppState *app) {
     memset(app, 0, sizeof(*app));
+    wa_ota_reset_parser();
     app->ota_sock         = 0xFFu;
     app->broker0.sock     = 0xFFu;
     app->broker1.sock     = 0xFFu;
@@ -49,11 +96,22 @@ void mc_wapp_init(WifiAppState *app) {
 
 /* --- 1. Wi-Fi OTA HTTP Server --- */
 void mc_wapp_ota_start(WifiAppState *app, u32 code, u32 now_ms) {
+    wa_ota_reset_parser();
+    g_wa_ota_last_flen   = 0u;
     app->ota_code        = code;
     app->ota_bad         = 0u;
     app->ota_active      = 1u;
     app->ota_phase       = 0u;
     app->ota_start_ms    = now_ms;
+    app->ota_content_len = 0u;
+    app->ota_rx_bytes    = 0u;
+    app->ota_done_ok     = 0u;
+}
+
+void mc_wapp_ota_abort_conn(WifiAppState *app) {
+    wa_ota_reset_parser();
+    if (!app) return;
+    app->ota_phase       = 0u;
     app->ota_content_len = 0u;
     app->ota_rx_bytes    = 0u;
     app->ota_done_ok     = 0u;
@@ -71,6 +129,88 @@ u32 mc_wapp_ota_check_code(WifiAppState *app, const u8 *req, u32 req_len) {
     return 0u;
 }
 
+static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u32 *chunk_len_out, u32 is_eof) {
+    u32 out_pos = *chunk_len_out;
+    while (in_len > 0u && g_wa_ota_mp_mode != 3u) {
+        if (g_wa_ota_mp_mode == 1u) {
+            /* Buffer multipart part headers until "filename=" ... "\r\n\r\n" */
+            u32 room = (u32)sizeof(g_wa_ota_hdr) - (u32)g_wa_ota_hdr_len;
+            u32 take = (in_len < room) ? in_len : room;
+            if (take == 0u) { g_wa_ota_mp_mode = 3u; break; }
+            memcpy(g_wa_ota_hdr + g_wa_ota_hdr_len, in, take);
+            g_wa_ota_hdr_len = (u16)(g_wa_ota_hdr_len + take);
+            in     += take;
+            in_len -= take;
+
+            i32 fn = wa_find_ci(g_wa_ota_hdr, g_wa_ota_hdr_len, "filename=", 9u);
+            if (fn >= 0) {
+                i32 ph = wa_find(g_wa_ota_hdr + fn, g_wa_ota_hdr_len - (u32)fn, "\r\n\r\n", 4u);
+                if (ph >= 0) {
+                    u32 start = (u32)fn + (u32)ph + 4u;
+                    u32 rem = g_wa_ota_hdr_len - start;
+                    g_wa_ota_mp_skip   = start;
+                    g_wa_ota_mp_mode   = 2u;
+                    g_wa_ota_mp_buflen = 0u;
+                    if (rem > 0u) {
+                        /* Feed leftover bytes after part header into mode 2 */
+                        u8 tmp[256];
+                        u32 pos = start;
+                        while (pos < g_wa_ota_hdr_len && g_wa_ota_mp_mode == 2u) {
+                            u32 n = g_wa_ota_hdr_len - pos;
+                            if (n > sizeof(tmp)) n = sizeof(tmp);
+                            memcpy(tmp, g_wa_ota_hdr + pos, n);
+                            pos += n;
+                            wa_ota_extract_multipart(tmp, n, chunk_out, &out_pos, 0u);
+                        }
+                    }
+                    g_wa_ota_hdr_len = 0u;
+                }
+            }
+            continue;
+        }
+
+        /* g_wa_ota_mp_mode == 2: stream payload while holding back (blen - 1) bytes for boundary */
+        u32 hold = (g_wa_ota_mp_blen > 1u) ? (u32)(g_wa_ota_mp_blen - 1u) : 0u;
+        u32 room = (u32)sizeof(g_wa_ota_mp_buf) - (u32)g_wa_ota_mp_buflen;
+        u32 take = (in_len < room) ? in_len : room;
+        memcpy(g_wa_ota_mp_buf + g_wa_ota_mp_buflen, in, take);
+        g_wa_ota_mp_buflen = (u16)(g_wa_ota_mp_buflen + take);
+        in     += take;
+        in_len -= take;
+
+        i32 bpos = wa_find(g_wa_ota_mp_buf, g_wa_ota_mp_buflen,
+                           (const char *)g_wa_ota_mp_bdy, g_wa_ota_mp_blen);
+        if (bpos >= 0) {
+            if (bpos > 0) {
+                memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, (u32)bpos);
+                out_pos += (u32)bpos;
+            }
+            g_wa_ota_mp_buflen = 0u;
+            g_wa_ota_mp_mode   = 3u;
+            break;
+        }
+        if ((u32)g_wa_ota_mp_buflen > hold) {
+            u32 emit = (u32)g_wa_ota_mp_buflen - hold;
+            memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, emit);
+            out_pos += emit;
+            if (hold > 0u) memmove(g_wa_ota_mp_buf, g_wa_ota_mp_buf + emit, hold);
+            g_wa_ota_mp_buflen = (u16)hold;
+        }
+    }
+    if (is_eof && g_wa_ota_mp_mode == 2u && g_wa_ota_mp_buflen > 0u) {
+        i32 bpos = wa_find(g_wa_ota_mp_buf, g_wa_ota_mp_buflen,
+                           (const char *)g_wa_ota_mp_bdy, g_wa_ota_mp_blen);
+        u32 emit = (bpos >= 0) ? (u32)bpos : (u32)g_wa_ota_mp_buflen;
+        if (emit > 0u) {
+            memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, emit);
+            out_pos += emit;
+        }
+        g_wa_ota_mp_buflen = 0u;
+        g_wa_ota_mp_mode   = 3u;
+    }
+    *chunk_len_out = out_pos;
+}
+
 i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now_ms,
                             u8 *http_rsp, u32 *rsp_len_out,
                             u8 *chunk_out, u32 *chunk_len_out) {
@@ -79,48 +219,125 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
 
     if ((u32)(now_ms - app->ota_start_ms) >= WAPP_OTA_IDLE_MS_LIMIT) {
         app->ota_active = 0u;
+        wa_ota_reset_parser();
         return -2;
     }
 
     if (app->ota_phase == 0u) {
-        if (wa_find(rx, rx_len, "GET ", 4u) == 0) {
+        u32 prev_len = g_wa_ota_hdr_len;
+        if (prev_len + rx_len > (u32)sizeof(g_wa_ota_hdr)) {
+            /* Only header bytes belong in g_wa_ota_hdr; copy up to capacity to locate \r\n\r\n */
+            u32 room = (u32)sizeof(g_wa_ota_hdr) - prev_len;
+            if (room > 0u) {
+                memcpy(g_wa_ota_hdr + prev_len, rx, room);
+                g_wa_ota_hdr_len = (u16)sizeof(g_wa_ota_hdr);
+            }
+        } else {
+            memcpy(g_wa_ota_hdr + prev_len, rx, rx_len);
+            g_wa_ota_hdr_len = (u16)(prev_len + rx_len);
+        }
+
+        i32 hend = wa_find(g_wa_ota_hdr, g_wa_ota_hdr_len, "\r\n\r\n", 4u);
+        if (hend < 0) {
+            if (g_wa_ota_hdr_len >= (u16)sizeof(g_wa_ota_hdr)) {
+                u32 n = (u32)(sizeof(k_wa_http_400) - 1u);
+                memcpy(http_rsp, k_wa_http_400, n);
+                *rsp_len_out = n;
+                wa_ota_reset_parser();
+                return -1;
+            }
+            return 0; /* wait for rest of split HTTP header */
+        }
+
+        u32 hlen = (u32)hend + 4u;
+        if (wa_find(g_wa_ota_hdr, hlen, "GET ", 4u) == 0) {
             u32 n = (u32)(sizeof(k_wa_ota_html) - 1u);
             memcpy(http_rsp, k_wa_ota_html, n);
             *rsp_len_out = n;
+            wa_ota_reset_parser();
             return 1;
         }
-        if (!mc_wapp_ota_check_code(app, rx, rx_len)) {
+        if (!mc_wapp_ota_check_code(app, g_wa_ota_hdr, hlen)) {
             u32 n = (u32)(sizeof(k_wa_http_403) - 1u);
             memcpy(http_rsp, k_wa_http_403, n);
             *rsp_len_out = n;
+            wa_ota_reset_parser();
             return 2;
         }
-        i32 cl = wa_find(rx, rx_len, "Content-Length:", 15u);
+        app->ota_content_len = 0u;
+        i32 cl = wa_find_ci(g_wa_ota_hdr, hlen, "content-length:", 15u);
         if (cl >= 0) {
             u32 off = (u32)cl + 15u;
-            app->ota_content_len = wa_parse_u32(rx + off, rx_len - off);
+            app->ota_content_len = wa_parse_u32(g_wa_ota_hdr + off, hlen - off);
         }
-        i32 hend = wa_find(rx, rx_len, "\r\n\r\n", 4u);
-        if (hend < 0) return 0;
-        u32 skip = (u32)hend + 4u;
+        if (app->ota_content_len == 0u) {
+            u32 n = (u32)(sizeof(k_wa_http_400) - 1u);
+            memcpy(http_rsp, k_wa_http_400, n);
+            *rsp_len_out = n;
+            wa_ota_reset_parser();
+            return -1;
+        }
+
+        /* Detect optional multipart/form-data boundary */
+        g_wa_ota_mp_mode   = 0u;
+        g_wa_ota_mp_blen   = 0u;
+        g_wa_ota_mp_buflen = 0u;
+        i32 mp = wa_find_ci(g_wa_ota_hdr, hlen, "multipart/form-data", 19u);
+        if (mp >= 0) {
+            i32 bp = wa_find_ci(g_wa_ota_hdr + mp, hlen - (u32)mp, "boundary=", 9u);
+            if (bp >= 0) {
+                const u8 *b = g_wa_ota_hdr + (u32)mp + (u32)bp + 9u;
+                u32 rem = hlen - ((u32)mp + (u32)bp + 9u);
+                if (rem > 0u && *b == (u8)'"') { b++; rem--; }
+                u32 bl = 0u;
+                while (bl < rem && bl < 64u && b[bl] != '\r' && b[bl] != '\n' && b[bl] != ';' && b[bl] != '"') {
+                    bl++;
+                }
+                if (bl > 0u) {
+                    g_wa_ota_mp_bdy[0] = (u8)'\r';
+                    g_wa_ota_mp_bdy[1] = (u8)'\n';
+                    g_wa_ota_mp_bdy[2] = (u8)'-';
+                    g_wa_ota_mp_bdy[3] = (u8)'-';
+                    memcpy(g_wa_ota_mp_bdy + 4u, b, bl);
+                    g_wa_ota_mp_blen = (u8)(bl + 4u);
+                    g_wa_ota_mp_mode = 1u;
+                }
+            }
+        }
+
+        /* Advance rx past the portion of headers that came from this segment */
+        u32 skip = (hlen > prev_len) ? (hlen - prev_len) : 0u;
+        if (skip > rx_len) skip = rx_len;
         rx     += skip;
         rx_len -= skip;
+        g_wa_ota_hdr_len  = 0u;
         app->ota_phase    = 1u;
         app->ota_rx_bytes = 0u;
     }
 
+    u32 will_done = (app->ota_content_len != 0u && app->ota_rx_bytes + rx_len >= app->ota_content_len) ? 1u : 0u;
     if (rx_len > 0u) {
-        memcpy(chunk_out, rx, rx_len);
-        *chunk_len_out     = rx_len;
-        app->ota_rx_bytes += rx_len;
+        u32 use = rx_len;
+        if (app->ota_content_len != 0u && app->ota_rx_bytes + use > app->ota_content_len) {
+            use = app->ota_content_len - app->ota_rx_bytes;
+        }
+        app->ota_rx_bytes += use;
+        if (g_wa_ota_mp_mode != 0u) {
+            wa_ota_extract_multipart(rx, use, chunk_out, chunk_len_out, will_done);
+        } else {
+            memcpy(chunk_out, rx, use);
+            *chunk_len_out = use;
+        }
     }
 
-    if (app->ota_content_len != 0u && app->ota_rx_bytes >= app->ota_content_len) {
+    if (will_done) {
         u32 n = (u32)(sizeof(k_wa_http_200) - 1u);
         memcpy(http_rsp, k_wa_http_200, n);
-        *rsp_len_out     = n;
-        app->ota_done_ok = 1u;
-        app->ota_phase   = 0u;
+        *rsp_len_out       = n;
+        g_wa_ota_last_flen = mc_wapp_ota_file_len(app);
+        app->ota_done_ok   = 1u;
+        app->ota_phase     = 0u;
+        wa_ota_reset_parser();
         return 4;
     }
     return 3;
@@ -164,7 +381,7 @@ u32 mc_wapp_fwstream_build_req(const u8 *path, u32 path_len,
 i32 mc_wapp_fwstream_feed(WifiAppState *app, const u8 *rx, u32 rx_len, u8 *chunk_out) {
     if (app->fs_hdr_done == 0u) {
         if (wa_find(rx, rx_len, " 200 ", 5u) < 0) return -1;
-        i32 cl = wa_find(rx, rx_len, "Content-Length:", 15u);
+        i32 cl = wa_find_ci(rx, rx_len, "content-length:", 15u);
         if (cl >= 0) {
             u32 off = (u32)cl + 15u;
             app->fs_content_len = wa_parse_u32(rx + off, rx_len - off);
@@ -206,6 +423,22 @@ u32 mc_wapp_mqtt_check_connack(const u8 *rx, u32 rx_len) {
     if (rx_len < 4u) return 0u;
     if (rx[0] != 0x20u || rx[1] != 0x02u || rx[3] != 0x00u) return 0u;
     return 1u;
+}
+
+/* Streaming CONNACK accumulator across arbitrary TCP segment boundaries (D1):
+ * Returns: 0 = need more bytes (<4), 1 = valid CONNACK accepted, -1 = invalid/refused. */
+i32 mc_wapp_mqtt_feed_connack(u8 buf4[4], u8 *io_len, const u8 *rx, u32 rx_len) {
+    if (!buf4 || !io_len) return -1;
+    u32 have = *io_len;
+    if (have > 4u) have = 4u;
+    for (u32 i = 0u; i < rx_len && have < 4u; i++) {
+        buf4[have++] = rx[i];
+    }
+    *io_len = (u8)have;
+    if (have >= 1u && buf4[0] != 0x20u) return -1;
+    if (have >= 2u && buf4[1] != 0x02u) return -1;
+    if (have < 4u) return 0;
+    return (buf4[3] == 0x00u) ? 1 : -1;
 }
 
 u32 mc_wapp_mqtt_build_connect_jwt(const u8 *prv64, const u8 *pub32,

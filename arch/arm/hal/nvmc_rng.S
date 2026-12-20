@@ -46,10 +46,7 @@
     .equ SCB_AIRCR,             0xE000ED0C
     .equ AIRCR_SYSRESET,        0x05FA0004
 
-    .equ BCFG_BATT_AIN,         21
-    .equ BCFG_BATT_EN,          22
-    .equ BCFG_BATT_GAIN,        23
-    .equ BCFG_BATT_MV_X1000,    24
+    .include "board_desc_consts.inc"
 
     .bss
     .align 2
@@ -172,7 +169,7 @@ _nvmc_wait_ready:
     beq     1b
     bx      lr
 
-/* void hal_flash_read(u32 addr, u8 *dst, u32 len) */
+/* u32 hal_flash_read(u32 addr, u8 *dst, u32 len) -> 0=ok, non-zero=err */
     .global hal_flash_read
     .type hal_flash_read, %function
     .thumb_func
@@ -184,14 +181,19 @@ hal_flash_read:
 .Lfr_internal:
     cmp     r2, #0
     beq     2f
-    cmp     r0, #0x00100000
+    ldr     r3, =0x00100000
+    cmp     r0, r3
     bhs     .Lfr_oob
+    subs    r3, r3, r0
+    cmp     r2, r3
+    bhi     .Lfr_oob
 1:
     ldrb    r3, [r0], #1
     strb    r3, [r1], #1
     subs    r2, r2, #1
     bne     1b
 2:
+    movs    r0, #0
     bx      lr
 .Lfr_oob:
     movs    r3, #0xFF
@@ -199,9 +201,14 @@ hal_flash_read:
     strb    r3, [r1], #1
     subs    r2, r2, #1
     bne     3b
+    movs    r0, #1
     bx      lr
 
-/* void hal_flash_erase_page(u32 page_addr) */
+/* u32 hal_flash_erase_page / hal_flash_erase_sector(u32 page_addr) -> 0=ok */
+    .global hal_flash_erase_sector
+    .type hal_flash_erase_sector, %function
+    .thumb_func
+hal_flash_erase_sector:
     .global hal_flash_erase_page
     .type hal_flash_erase_page, %function
     .thumb_func
@@ -211,14 +218,17 @@ hal_flash_erase_page:
     sub     r0, r0, #0x01000000
     b       hal_qspi_erase_sector
 .Lfe_internal:
-    push    {r4-r5, lr}
+    cmp     r0, #0x00100000
+    bhs     .Lfe_oob
+    push    {r4-r6, lr}
     mov     r4, r0
     bl      sd_is_enabled
     cmp     r0, #0
     beq     1f
     mov     r0, r4
     bl      sd_flash_erase_sync
-    pop     {r4-r5, pc}
+    eor     r0, r0, #1              /* SD 1=OK/0=error to HAL 0=OK/1=error */
+    pop     {r4-r6, pc}
 1:
     ldr     r5, =NRF_NVMC_BASE
     bl      _nvmc_wait_ready
@@ -230,9 +240,14 @@ hal_flash_erase_page:
     movs    r0, #0                  /* REN = Read-Only */
     str     r0, [r5, #NVMC_CONFIG]
     bl      _nvmc_wait_ready
-    pop     {r4-r5, pc}
+    movs    r0, #0
+    pop     {r4-r6, pc}
+.Lfe_oob:
+    movs    r0, #1
+    bx      lr
 
-/* void hal_flash_write(u32 addr, const u8 *src, u32 len) (4-byte aligned words) */
+/* u32 hal_flash_write(u32 addr, const u8 *src, u32 len) (4-byte aligned words)
+ * -> 0=ok, non-zero=err */
     .global hal_flash_write
     .type hal_flash_write, %function
     .thumb_func
@@ -242,9 +257,15 @@ hal_flash_write:
     sub     r0, r0, #0x01000000
     b       hal_qspi_write
 .Lfw_internal:
-    push    {r4-r7, lr}
+    push    {r4-r8, lr}
     mov     r4, r0                  /* dst flash addr */
     mov     r5, r1                  /* src */
+    ldr     r3, =0x00100000
+    cmp     r4, r3
+    bhs     .Lfw_oob
+    subs    r3, r3, r4
+    cmp     r2, r3
+    bhi     .Lfw_oob
     lsrs    r6, r2, #2              /* word count */
     cmp     r6, #0
     beq     2f
@@ -255,7 +276,8 @@ hal_flash_write:
     mov     r1, r5
     mov     r2, r6
     bl      sd_flash_write_sync
-    pop     {r4-r7, pc}
+    eor     r0, r0, #1              /* SD 1=OK/0=error to HAL 0=OK/1=error */
+    pop     {r4-r8, pc}
 3:
     ldr     r7, =NRF_NVMC_BASE
     bl      _nvmc_wait_ready
@@ -272,25 +294,47 @@ hal_flash_write:
     str     r0, [r7, #NVMC_CONFIG]
     bl      _nvmc_wait_ready
 2:
-    pop     {r4-r7, pc}
+    movs    r0, #0
+    pop     {r4-r8, pc}
+.Lfw_oob:
+    movs    r0, #1
+    pop     {r4-r8, pc}
+
+/* u32 hal_is_sim(void) -> 1 if g_nrf_sim_flash_ptr != 0, else 0 */
+    .weak g_nrf_sim_flash_ptr
+    .section .text.hal_is_sim, "ax", %progbits
+    .global hal_is_sim
+    .type hal_is_sim, %function
+    .thumb_func
+hal_is_sim:
+    ldr     r0, =g_nrf_sim_flash_ptr
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    it      ne
+    movne   r0, #1
+1:  bx      lr
+    .size hal_is_sim, . - hal_is_sim
+    .text
 
 
 /* ----------------------------------------------------------------------------
  * u32 hal_read_batt_mv()
- * Reads 12-bit SAADC sample from board_config battery pin and scales to mV.
+ * Reads 12-bit SAADC sample from g_board_desc battery pin and scales to mV.
  * ---------------------------------------------------------------------------- */
     .global hal_read_batt_mv
     .type hal_read_batt_mv, %function
     .thumb_func
 hal_read_batt_mv:
     push    {r4-r6, lr}
-    ldr     r4, =board_config
-    ldrb    r5, [r4, #BCFG_BATT_AIN]
+    ldr     r4, =g_board_desc
+    ldrb    r5, [r4, #BDESC_BATT_AIN]
     cmp     r5, #0
     beq     .Lbatt_zero
 
     /* Enable battery voltage divider if board has batt_en_pin */
-    ldrb    r0, [r4, #BCFG_BATT_EN]
+    ldrb    r0, [r4, #BDESC_BATT_EN_PIN]
     cmp     r0, #0xFF
     beq     1f
     movs    r1, #1
@@ -310,7 +354,7 @@ hal_read_batt_mv:
     str     r0, [r6, #SAADC_CH0_PSELN]
 
     /* CH0.CONFIG: GAIN=(batt_gain << 8), REFSEL=Internal(0), TACQ=40us(5<<16), BURST=1(1<<24) */
-    ldrb    r0, [r4, #BCFG_BATT_GAIN]
+    ldrb    r0, [r4, #BDESC_BATT_GAIN]
     lsls    r0, r0, #8
     orr     r0, r0, #(5 << 16)
     orr     r0, r0, #(1 << 24)
@@ -380,7 +424,7 @@ hal_read_batt_mv:
     str     r0, [r6, #SAADC_ENABLE]
 
     /* Disable divider pin */
-    ldrb    r0, [r4, #BCFG_BATT_EN]
+    ldrb    r0, [r4, #BDESC_BATT_EN_PIN]
     cmp     r0, #0xFF
     beq     9f
     movs    r1, #0
@@ -400,9 +444,9 @@ hal_read_batt_mv:
     beq     .Lbatt_def_scale
 
     /* Custom adc.multiplier (divider ratio x1000): compute pin_mv from 12-bit
-     * SAADC sample and BCFG_BATT_GAIN (600 mV internal ref: gain 0..5 -> V_fs = (6-gain)*600 mV),
+     * SAADC sample and BDESC_BATT_GAIN (600 mV internal ref: gain 0..5 -> V_fs = (6-gain)*600 mV),
      * then batt_mv = (pin_mv * adc_mult_x1000 + 500) / 1000. */
-    ldrb    r1, [r4, #BCFG_BATT_GAIN]
+    ldrb    r1, [r4, #BDESC_BATT_GAIN]
     cmp     r1, #5
     it      hi
     movhi   r1, #0                  /* guard invalid gain -> GAIN1_6 (3600 mV) */
@@ -419,7 +463,7 @@ hal_read_batt_mv:
     b       .Lbatt_ema_chk
 
 .Lbatt_def_scale:
-    ldrh    r1, [r4, #BCFG_BATT_MV_X1000]
+    ldrh    r1, [r4, #BDESC_BATT_SCALE]
     mul     r0, r0, r1
     movw    r1, #1000
     udiv    r0, r0, r1

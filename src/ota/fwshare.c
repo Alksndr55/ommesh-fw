@@ -9,10 +9,11 @@
 #include "mc_core.h"
 #include "mc_ota.h"
 
-#define FWS_MISS_SECS     600u
-#define FWS_REFRESH_SECS  300u   /* Rust fwstore.rs REFRESH_SECS */
-#define FWS_FAIL_SECS     600u
-#define FWS_STALE_SECS    3600u
+#define FWS_MISS_SECS            600u
+#define FWS_REFRESH_SECS         300u   /* Rust fwstore.rs REFRESH_SECS */
+#define FWS_FAIL_SECS            600u
+#define FWS_TRANSIENT_FAIL_SECS  45u    /* short retry for transient net/transport errors */
+#define FWS_STALE_SECS           3600u
 #define FWS_FETCH_RETRY_S 30u    /* Rust fwstore.rs FETCH_RETRY_SECS */
 #define FWS_MAX_MISSES    8u
 #define FWS_MAX_REFRESH   8u
@@ -86,23 +87,23 @@ static FwStoreState g_fwstore;
  * ============================================================================ */
 const char *mc_fwshare_board_name(u8 board) {
     switch (board) {
-        case MCRS_BOARD_HELTEC_V4:          return "heltec-v4";
-        case MCRS_BOARD_HELTEC_V3:          return "heltec-v3";
-        case MCRS_BOARD_XIAO_C6:            return "xiao-c6";
-        case MCRS_BOARD_T_ECHO:             return "t-echo";
-        case MCRS_BOARD_PROMICRO:           return "promicro";
-        case MCRS_BOARD_HELTEC_PAPER:       return "heltec-paper";
-        case MCRS_BOARD_HELTEC_T114:        return "heltec-t114";
-        case MCRS_BOARD_T3S3:               return "t3s3";
-        case MCRS_BOARD_HELTEC_T096:        return "heltec-t096";
-        case MCRS_BOARD_HELTEC_MESH_POCKET: return "heltec-mesh-pocket";
+        case MCEP_BOARD_HELTEC_V4:          return "heltec-v4";
+        case MCEP_BOARD_HELTEC_V3:          return "heltec-v3";
+        case MCEP_BOARD_XIAO_C6:            return "xiao-c6";
+        case MCEP_BOARD_T_ECHO:             return "t-echo";
+        case MCEP_BOARD_PROMICRO:           return "promicro";
+        case MCEP_BOARD_HELTEC_PAPER:       return "heltec-paper";
+        case MCEP_BOARD_HELTEC_T114:        return "heltec-t114";
+        case MCEP_BOARD_T3S3:               return "t3s3";
+        case MCEP_BOARD_HELTEC_T096:        return "heltec-t096";
+        case MCEP_BOARD_HELTEC_MESH_POCKET: return "heltec-mesh-pocket";
         default:                            return "?";
     }
 }
 
 const char *mc_fwshare_role_name(u8 role) {
-    if (role == MCRS_ROLE_REPEATER)  return "repeater";
-    if (role == MCRS_ROLE_COMPANION) return "companion";
+    if (role == MCEP_ROLE_REPEATER)  return "repeater";
+    if (role == MCEP_ROLE_COMPANION) return "companion";
     return "?";
 }
 
@@ -305,6 +306,14 @@ u32 mc_fwstore_any_active_transfer(u32 now_sec) {
     return 0u;
 }
 
+void mc_fwstore_clear_cache(void) {
+    memset(g_fwstore.slots, 0, sizeof(g_fwstore.slots));
+    memset(g_fwstore.misses, 0, sizeof(g_fwstore.misses));
+    memset(g_fwstore.refreshed, 0, sizeof(g_fwstore.refreshed));
+    g_fwstore.failed_until_sec = 0u;
+    g_fwstore.last_err[0]      = '\0';
+}
+
 void mc_fwstore_refresh(const FwQuery *q, u32 now_sec) {
     if (!q) return;
     FwKey k;
@@ -464,14 +473,36 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
     }
 
     FwDeltaHeader dh;
-    if (!mc_fwshare_parse_delta_header(head, hlen, &dh)) {
+    ReleaseManifest full_m;
+    const ReleaseManifest *m = NULL;
+    u32 env_len = 0u;
+    u32 is_delta = 0u;
+
+    if (mc_fwshare_parse_delta_header(head, hlen, &dh) &&
+        dh.base_len == job->query.base_len &&
+        memcmp(dh.base_sha256, job->query.base_sha8, 8u) == 0) {
+        m       = &dh.manifest;
+        env_len = dh.envelope_len;
+        is_delta = 1u;
+    } else if (mc_release_parse_manifest(head, hlen, &full_m)) {
+        u32 mlen = full_m.manifest_wire_len;
+        if (mlen < hlen) {
+            u32 nsig = head[mlen];
+            u32 el = mlen + 1u + nsig * 96u;
+            if (nsig <= (u32)MCFW_MAX_SIGNATURES && el <= (u32)OTA_MAX_ENVELOPE &&
+                el <= hlen && full_m.image_len > 64u && file_len == el + full_m.image_len) {
+                m       = &full_m;
+                env_len = el;
+            }
+        }
+    }
+
+    if (!m) {
         mc_fwstore_record_fail(job, now_sec, "not a delta");
         return 0u;
     }
-    const ReleaseManifest *m = &dh.manifest;
-    if (m->board != job->query.board || m->role != job->query.role ||
-        dh.base_len != job->query.base_len ||
-        memcmp(dh.base_sha256, job->query.base_sha8, 8u) != 0) {
+    (void)is_delta;
+    if (m->board != job->query.board || m->role != job->query.role) {
         mc_fwstore_record_fail(job, now_sec, "wrong image");
         return 0u;
     }
@@ -481,7 +512,7 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
         mc_fwstore_record_fail(job, now_sec, "wrong channel");
         return 0u;
     }
-    if (!mc_fwshare_envelope_has_owner8(head, dh.envelope_len, job->query.owner8)) {
+    if (!mc_fwshare_envelope_has_owner8(head, env_len, job->query.owner8)) {
         mc_fwstore_record_fail(job, now_sec, "wrong owner");
         return 0u;
     }
@@ -534,11 +565,24 @@ void mc_fwstore_record_miss(const FwFetchJob *job, u32 now_sec) {
     }
 }
 
+static u32 fws_err_eq(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        if (*a++ != *b++) return 0u;
+    }
+    return (*a == '\0' && *b == '\0') ? 1u : 0u;
+}
+
+static u32 fws_is_transient_err(const char *e) {
+    return (fws_err_eq(e, "conn") || fws_err_eq(e, "timeout") || fws_err_eq(e, "sock") ||
+            fws_err_eq(e, "dns")  || fws_err_eq(e, "arp")     || fws_err_eq(e, "rst")  ||
+            fws_err_eq(e, "eof")  || fws_err_eq(e, "wifi")    || fws_err_eq(e, "stop")) ? 1u : 0u;
+}
+
 void mc_fwstore_record_fail(const FwFetchJob *job, u32 now_sec, const char *err) {
     u8 was_self = g_fwstore.pending_self;
     const char *e = err ? err : "error";
     g_fwstore.fetching = 0u;
-    g_fwstore.failed_until_sec = now_sec + FWS_FAIL_SECS;
+    g_fwstore.failed_until_sec = now_sec + (fws_is_transient_err(e) ? FWS_TRANSIENT_FAIL_SECS : FWS_FAIL_SECS);
     u32 i = 0u;
     while (e[i] != '\0' && i < sizeof(g_fwstore.last_err) - 1u) {
         g_fwstore.last_err[i] = e[i];
